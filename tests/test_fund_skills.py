@@ -12,6 +12,20 @@ from gateway import app as app_mod
 from gateway import config, efund, fund_skills, htbr, yingmi
 
 
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    original = config.ROOT
+    monkeypatch.setattr(config, 'ROOT', tmp_path)
+    (tmp_path / 'config.json').write_text((original / 'config.example.json').read_text())
+    (tmp_path / '.env').write_text(
+        'TUSHARE_TOKEN="tushare-test"\nWIND_API_KEY="wind-test"\n'
+        'IFIND_API_KEY="ifind-test"\nTDX_API_KEY="tdx-test"\n'
+        'CHOICE_MX_KEY="choice-test"\nHTBR_API_KEY="htbr-test"\n'
+        'EFUND_API_KEY="efund-test"\nYINGMI_API_KEY="yingmi-test"\n'
+    )
+    return tmp_path
+
+
 class _FakeAsyncClient:
     """Minimal httpx.AsyncClient drop-in for deterministic unit tests."""
 
@@ -151,7 +165,7 @@ def test_efund_wrappers_whitelist_and_csv_truncation(monkeypatch, tmp_path):
         asyncio.run(efund.invoke('GET', '/skill/v3/evil/path'))
 
 
-def test_fund_skills_rest_endpoints(monkeypatch):
+def test_fund_skills_rest_endpoints(home, monkeypatch):
     client = TestClient(app_mod.app, raise_server_exceptions=True)
 
     r_cat = client.get('/api/fund-skills/catalog')
