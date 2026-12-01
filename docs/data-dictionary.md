@@ -2,7 +2,7 @@
 
 由 `gateway/data/dictionary.json` 生成。该 JSON 同时驱动实际取数；不要直接编辑本表。
 
-现有 702 个分类字段：daily_prices 7 项、valuations 17 项、financials 169 项、technical_indicators 401 项、basic_info 56 项、cb_basic 21 项、cb_daily 19 项、cb_clauses 12 项。跨类别同名字段分开计数。空缺项明确保留，不等于来源永远不支持。
+现有 735 个分类字段：daily_prices 7 项、valuations 17 项、financials 169 项、technical_indicators 401 项、basic_info 56 项、cb_basic 21 项、cb_daily 19 项、cb_clauses 12 项、etf_basic 18 项、etf_daily 15 项。跨类别同名字段分开计数。空缺项明确保留，不等于来源永远不支持。
 
 修改 JSON 后下一次查询自动加载；运行 `python scripts/render_dictionary.py` 更新本表。各来源覆盖是当前实现配置，并非所有字段均经过全市场验证。
 
@@ -5007,6 +5007,257 @@
 | `redemption_progress` | ifind | — | — | 未验证公告日期及事件表；合同原文属于cb_basic，不能当作公告事件或强赎进度。 |
 | `redemption_progress` | tdx | — | — | 固定K线未提供；tdx_indicator_select仅支持AG/ZS/JJ，实测转债实体返回400未找到相关实体。 |
 | `redemption_progress` | choice | — | — | 已询问妙想 MCP；返回的是合同条款快照或赎回强度计数，不是公告事件明细，暂不接入。 |
+
+## etf_basic
+
+当前档案快照（含跟踪指数、管理人、托管人、管理/托管费率与上市/退市日期），不接受历史时点或复权参数。
+
+| 字段 | 名称 | 单位 | 含义与单位说明 |
+| --- | --- | --- | --- |
+| `name` | ETF简称 | 文本 | ETF 证券简称（交易简称）  |
+| `extname` | 扩位简称 | 文本 | 交易所公布的 ETF 扩位简称  |
+| `full_name` | 基金全称 | 文本 | ETF 基金中文全称  |
+| `index_code` | 跟踪指数代码 | 代码 | ETF 跟踪标的指数代码  |
+| `index_name` | 跟踪指数名称 | 文本 | ETF 跟踪标的指数中文名称  |
+| `etf_type` | ETF类别 | 文本 | 境内/跨境等 ETF 分类  |
+| `fund_type` | 基金类型 | 文本 | 股票型/债券型/货币型/商品型等  |
+| `invest_type` | 投资风格 | 文本 | 被动指数型/增强指数型等投资风格  |
+| `exchange` | 交易所 | 文本 | 上市交易所（SH/SZ）  |
+| `list_status` | 上市状态 | 文本 | L 在市 / D 退市 / P 暂停  |
+| `setup_date` | 成立日期 | 日期 | 基金设立/成立日期（YYYY-MM-DD）  |
+| `list_date` | 上市日期 | 日期 | 交易所上市交易日期（YYYY-MM-DD）  |
+| `delist_date` | 退市日期 | 日期 | 终止上市/退市日期（在市为空）  |
+| `mgr_name` | 基金管理人 | 文本 | 基金管理公司名称  |
+| `custod_name` | 基金托管人 | 文本 | 基金托管银行名称  |
+| `mgt_fee` | 管理费率 | % | 年化基金管理费率（百分数，如 0.15 表示 0.15%）  |
+| `custod_fee` | 托管费率 | % | 年化基金托管费率（百分数，如 0.05 表示 0.05%）  |
+| `benchmark` | 业绩比较基准 | 文本 | 基金合同载明的业绩比较基准  |
+
+| 字段 | 来源 | 取数方案 → 方法 | 返回列／问句指标 | 转换／说明 |
+| --- | --- | --- | --- | --- |
+| `name` | tushare | `tushare_etf_basic` → `etf_basic` | csname / name | 原单位：文本；×1；Tushare etf_basic.csname / fund_basic.name |
+| `name` | akshare | `akshare_etf_basic` → `fund_etf_category_sina` | 名称 | 原单位：文本；×1；AKShare 新浪 ETF 列表 |
+| `name` | wind | `wind_etf_basic` → `get_stock_basicinfo` | 证券简称 / 基金简称 | 原单位：文本；×1；Wind get_stock_basicinfo |
+| `name` | ifind | `ifind_etf_basic` → `get_security_indicators` | 基金简称 / 证券简称 | 原单位：文本；×1；iFinD 基金市场指标 |
+| `name` | tdx | `tdx_etf_basic` → `tdx_kline` | name | 原单位：文本；×1；通达信 K 线标题简称 |
+| `name` | choice | `choice_etf_basic` → `mx_fund_finance_data` | 基金简称 | 原单位：文本；×1；妙想 mx_fund_finance_data |
+| `extname` | tushare | `tushare_etf_basic` → `etf_basic` | extname | 原单位：文本；×1；Tushare etf_basic.extname |
+| `extname` | akshare | — | — | 尚未确认同口径取法 |
+| `extname` | wind | — | — | 尚未确认同口径取法 |
+| `extname` | ifind | — | — | 尚未确认同口径取法 |
+| `extname` | tdx | — | — | 尚未确认同口径取法 |
+| `extname` | choice | — | — | 尚未确认同口径取法 |
+| `full_name` | tushare | `tushare_etf_basic` → `etf_basic` | cname | 原单位：文本；×1；Tushare etf_basic.cname |
+| `full_name` | akshare | — | — | 尚未确认同口径取法 |
+| `full_name` | wind | `wind_etf_basic` → `get_stock_basicinfo` | 基金全称 | 原单位：文本；×1；Wind get_stock_basicinfo |
+| `full_name` | ifind | `ifind_etf_basic` → `get_security_indicators` | 基金全称 | 原单位：文本；×1；iFinD 基金市场指标 |
+| `full_name` | tdx | — | — | 尚未确认同口径取法 |
+| `full_name` | choice | `choice_etf_basic` → `mx_fund_finance_data` | 基金全称 | 原单位：文本；×1；妙想 mx_fund_finance_data |
+| `index_code` | tushare | `tushare_etf_basic` → `etf_basic` | index_code | 原单位：代码；×1；Tushare etf_basic.index_code |
+| `index_code` | akshare | — | — | 尚未确认同口径取法 |
+| `index_code` | wind | — | — | 尚未确认同口径取法 |
+| `index_code` | ifind | — | — | 尚未确认同口径取法 |
+| `index_code` | tdx | — | — | 尚未确认同口径取法 |
+| `index_code` | choice | — | — | 尚未确认同口径取法 |
+| `index_name` | tushare | `tushare_etf_basic` → `etf_basic` | index_name | 原单位：文本；×1；Tushare etf_basic.index_name |
+| `index_name` | akshare | — | — | 尚未确认同口径取法 |
+| `index_name` | wind | `wind_etf_basic` → `get_stock_basicinfo` | 跟踪指数名称 | 原单位：文本；×1；Wind get_stock_basicinfo |
+| `index_name` | ifind | `ifind_etf_basic` → `get_security_indicators` | 跟踪指数名称 | 原单位：文本；×1；iFinD 基金市场指标 |
+| `index_name` | tdx | — | — | 尚未确认同口径取法 |
+| `index_name` | choice | `choice_etf_basic` → `mx_fund_finance_data` | 跟踪指数名称 | 原单位：文本；×1；妙想 mx_fund_finance_data |
+| `etf_type` | tushare | `tushare_etf_basic` → `etf_basic` | etf_type | 原单位：文本；×1；Tushare etf_basic.etf_type |
+| `etf_type` | akshare | — | — | 尚未确认同口径取法 |
+| `etf_type` | wind | — | — | 尚未确认同口径取法 |
+| `etf_type` | ifind | — | — | 尚未确认同口径取法 |
+| `etf_type` | tdx | — | — | 尚未确认同口径取法 |
+| `etf_type` | choice | — | — | 尚未确认同口径取法 |
+| `fund_type` | tushare | `tushare_etf_basic` → `etf_basic` | fund_type | 原单位：文本；×1；Tushare fund_basic.fund_type |
+| `fund_type` | akshare | — | — | 尚未确认同口径取法 |
+| `fund_type` | wind | — | — | 尚未确认同口径取法 |
+| `fund_type` | ifind | — | — | 尚未确认同口径取法 |
+| `fund_type` | tdx | — | — | 尚未确认同口径取法 |
+| `fund_type` | choice | — | — | 尚未确认同口径取法 |
+| `invest_type` | tushare | `tushare_etf_basic` → `etf_basic` | invest_type | 原单位：文本；×1；Tushare fund_basic.invest_type |
+| `invest_type` | akshare | — | — | 尚未确认同口径取法 |
+| `invest_type` | wind | — | — | 尚未确认同口径取法 |
+| `invest_type` | ifind | — | — | 尚未确认同口径取法 |
+| `invest_type` | tdx | — | — | 尚未确认同口径取法 |
+| `invest_type` | choice | — | — | 尚未确认同口径取法 |
+| `exchange` | tushare | `tushare_etf_basic` → `etf_basic` | exchange | 原单位：文本；×1；Tushare etf_basic.exchange |
+| `exchange` | akshare | `akshare_etf_basic` → `fund_etf_category_sina` | exchange | 原单位：文本；×1；由代码后缀推导 |
+| `exchange` | wind | — | — | 尚未确认同口径取法 |
+| `exchange` | ifind | — | — | 尚未确认同口径取法 |
+| `exchange` | tdx | `tdx_etf_basic` → `tdx_kline` | exchange | 原单位：文本；×1；由代码后缀推导 |
+| `exchange` | choice | — | — | 尚未确认同口径取法 |
+| `list_status` | tushare | `tushare_etf_basic` → `etf_basic` | list_status | 原单位：文本；×1；Tushare etf_basic.list_status |
+| `list_status` | akshare | `akshare_etf_basic` → `fund_etf_category_sina` | list_status | 原单位：文本；×1；在市列表默认 L |
+| `list_status` | wind | — | — | 尚未确认同口径取法 |
+| `list_status` | ifind | — | — | 尚未确认同口径取法 |
+| `list_status` | tdx | — | — | 尚未确认同口径取法 |
+| `list_status` | choice | — | — | 尚未确认同口径取法 |
+| `setup_date` | tushare | `tushare_etf_basic` → `etf_basic` | setup_date / found_date | 原单位：日期；×1；Tushare etf_basic.setup_date |
+| `setup_date` | akshare | — | — | 尚未确认同口径取法 |
+| `setup_date` | wind | — | — | 尚未确认同口径取法 |
+| `setup_date` | ifind | `ifind_etf_basic` → `get_security_indicators` | 基金成立日 | 原单位：日期；×1；iFinD 基金市场指标 |
+| `setup_date` | tdx | — | — | 尚未确认同口径取法 |
+| `setup_date` | choice | `choice_etf_basic` → `mx_fund_finance_data` | 基金成立日 | 原单位：日期；×1；妙想 mx_fund_finance_data |
+| `list_date` | tushare | `tushare_etf_basic` → `etf_basic` | list_date | 原单位：日期；×1；Tushare etf_basic.list_date |
+| `list_date` | akshare | — | — | 尚未确认同口径取法 |
+| `list_date` | wind | `wind_etf_basic` → `get_stock_basicinfo` | 上市日期 | 原单位：日期；×1；Wind get_stock_basicinfo |
+| `list_date` | ifind | `ifind_etf_basic` → `get_security_indicators` | 上市日期 | 原单位：日期；×1；iFinD 基金市场指标 |
+| `list_date` | tdx | — | — | 尚未确认同口径取法 |
+| `list_date` | choice | `choice_etf_basic` → `mx_fund_finance_data` | 上市日期 | 原单位：日期；×1；妙想 mx_fund_finance_data |
+| `delist_date` | tushare | `tushare_etf_basic` → `etf_basic` | delist_date | 原单位：日期；×1；Tushare fund_basic.delist_date |
+| `delist_date` | akshare | — | — | 尚未确认同口径取法 |
+| `delist_date` | wind | — | — | 尚未确认同口径取法 |
+| `delist_date` | ifind | — | — | 尚未确认同口径取法 |
+| `delist_date` | tdx | — | — | 尚未确认同口径取法 |
+| `delist_date` | choice | — | — | 尚未确认同口径取法 |
+| `mgr_name` | tushare | `tushare_etf_basic` → `etf_basic` | mgr_name / management | 原单位：文本；×1；Tushare etf_basic.mgr_name |
+| `mgr_name` | akshare | — | — | 尚未确认同口径取法 |
+| `mgr_name` | wind | `wind_etf_basic` → `get_stock_basicinfo` | 基金管理人 | 原单位：文本；×1；Wind get_stock_basicinfo |
+| `mgr_name` | ifind | `ifind_etf_basic` → `get_security_indicators` | 基金管理人 | 原单位：文本；×1；iFinD 基金市场指标 |
+| `mgr_name` | tdx | — | — | 尚未确认同口径取法 |
+| `mgr_name` | choice | `choice_etf_basic` → `mx_fund_finance_data` | 基金管理人 | 原单位：文本；×1；妙想 mx_fund_finance_data |
+| `custod_name` | tushare | `tushare_etf_basic` → `etf_basic` | custod_name / custodian | 原单位：文本；×1；Tushare etf_basic.custod_name |
+| `custod_name` | akshare | — | — | 尚未确认同口径取法 |
+| `custod_name` | wind | — | — | 尚未确认同口径取法 |
+| `custod_name` | ifind | `ifind_etf_basic` → `get_security_indicators` | 基金托管人 | 原单位：文本；×1；iFinD 基金市场指标 |
+| `custod_name` | tdx | — | — | 尚未确认同口径取法 |
+| `custod_name` | choice | `choice_etf_basic` → `mx_fund_finance_data` | 基金托管人 | 原单位：文本；×1；妙想 mx_fund_finance_data |
+| `mgt_fee` | tushare | `tushare_etf_basic` → `etf_basic` | mgt_fee / m_fee | 原单位：%；×1；Tushare etf_basic.mgt_fee |
+| `mgt_fee` | akshare | — | — | 尚未确认同口径取法 |
+| `mgt_fee` | wind | — | — | 尚未确认同口径取法 |
+| `mgt_fee` | ifind | `ifind_etf_basic` → `get_security_indicators` | 管理费率 | 原单位：%；×1；iFinD 基金市场指标 |
+| `mgt_fee` | tdx | — | — | 尚未确认同口径取法 |
+| `mgt_fee` | choice | `choice_etf_basic` → `mx_fund_finance_data` | 管理费率 | 原单位：%；×1；妙想 mx_fund_finance_data |
+| `custod_fee` | tushare | `tushare_etf_basic` → `etf_basic` | c_fee | 原单位：%；×1；Tushare fund_basic.c_fee |
+| `custod_fee` | akshare | — | — | 尚未确认同口径取法 |
+| `custod_fee` | wind | — | — | 尚未确认同口径取法 |
+| `custod_fee` | ifind | `ifind_etf_basic` → `get_security_indicators` | 托管费率 | 原单位：%；×1；iFinD 基金市场指标 |
+| `custod_fee` | tdx | — | — | 尚未确认同口径取法 |
+| `custod_fee` | choice | `choice_etf_basic` → `mx_fund_finance_data` | 托管费率 | 原单位：%；×1；妙想 mx_fund_finance_data |
+| `benchmark` | tushare | `tushare_etf_basic` → `etf_basic` | benchmark | 原单位：文本；×1；Tushare fund_basic.benchmark |
+| `benchmark` | akshare | — | — | 尚未确认同口径取法 |
+| `benchmark` | wind | — | — | 尚未确认同口径取法 |
+| `benchmark` | ifind | — | — | 尚未确认同口径取法 |
+| `benchmark` | tdx | — | — | 尚未确认同口径取法 |
+| `benchmark` | choice | — | — | 尚未确认同口径取法 |
+
+## etf_daily
+
+按交易日/净值日返回历史行情（支持不复权/前复权/后复权）、单位净值、累计净值与场内份额；成交量统一为手，成交额统一为元，份额统一为万份。
+
+| 字段 | 名称 | 单位 | 含义与单位说明 |
+| --- | --- | --- | --- |
+| `open` | 开盘价 | 元 | ETF 交易日开盘价（支持不复权/前复权/后复权）  |
+| `high` | 最高价 | 元 | ETF 交易日最高价  |
+| `low` | 最低价 | 元 | ETF 交易日最低价  |
+| `close` | 收盘价 | 元 | ETF 交易日收盘价  |
+| `pre_close` | 昨收盘价 | 元 | 前一交易日收盘价  |
+| `change` | 涨跌额 | 元 | 较前收盘价的涨跌额  |
+| `pct_change` | 涨跌幅 | % | 交易日涨跌幅（百分数）  |
+| `volume` | 成交量 | 手 | 成交量，统一换算为手（100 份/手）  |
+| `amount` | 成交额 | 元 | 成交金额，统一换算为元（Tushare 千元已×1000）  |
+| `turnover_rate` | 换手率 | % | 日换手率（百分数）  |
+| `adj_factor` | 复权因子 | 倍数 | ETF 历史复权因子  |
+| `unit_nav` | 单位净值 | 元 | 基金份额单位净值（按净值日期对齐）  |
+| `accum_nav` | 累计单位净值 | 元 | 含历史分红的累计单位净值  |
+| `adj_nav` | 复权单位净值 | 元 | 分红再投资复权单位净值  |
+| `fund_share` | 基金份额 | 万份 | ETF 场内流通份额（统一换算为万份）  |
+
+| 字段 | 来源 | 取数方案 → 方法 | 返回列／问句指标 | 转换／说明 |
+| --- | --- | --- | --- | --- |
+| `open` | tushare | `tushare_etf_daily` → `fund_daily` | open | 原单位：元；×1；Tushare fund_daily (开盘价) |
+| `open` | akshare | `akshare_etf_daily` → `fund_etf_hist_em` | open | 原单位：元；×1；AKShare fund_etf_hist_em / sina (开盘价) |
+| `open` | wind | `wind_etf_daily` → `get_stock_kline` | open | 原单位：元；×1；Wind get_stock_kline (开盘价) |
+| `open` | ifind | `ifind_etf_daily` → `get_security_indicators` | open | 原单位：元；×1；iFinD 基金市场指标 (开盘价) |
+| `open` | tdx | `tdx_etf_daily` → `tdx_kline` | open | 原单位：元；×1；通达信 tdx_kline (开盘价) |
+| `open` | choice | `choice_etf_daily` → `mx_fund_finance_data` | open | 原单位：元；×1；妙想 mx_fund_finance_data (开盘价) |
+| `high` | tushare | `tushare_etf_daily` → `fund_daily` | high | 原单位：元；×1；Tushare fund_daily (最高价) |
+| `high` | akshare | `akshare_etf_daily` → `fund_etf_hist_em` | high | 原单位：元；×1；AKShare fund_etf_hist_em / sina (最高价) |
+| `high` | wind | `wind_etf_daily` → `get_stock_kline` | high | 原单位：元；×1；Wind get_stock_kline (最高价) |
+| `high` | ifind | `ifind_etf_daily` → `get_security_indicators` | high | 原单位：元；×1；iFinD 基金市场指标 (最高价) |
+| `high` | tdx | `tdx_etf_daily` → `tdx_kline` | high | 原单位：元；×1；通达信 tdx_kline (最高价) |
+| `high` | choice | `choice_etf_daily` → `mx_fund_finance_data` | high | 原单位：元；×1；妙想 mx_fund_finance_data (最高价) |
+| `low` | tushare | `tushare_etf_daily` → `fund_daily` | low | 原单位：元；×1；Tushare fund_daily (最低价) |
+| `low` | akshare | `akshare_etf_daily` → `fund_etf_hist_em` | low | 原单位：元；×1；AKShare fund_etf_hist_em / sina (最低价) |
+| `low` | wind | `wind_etf_daily` → `get_stock_kline` | low | 原单位：元；×1；Wind get_stock_kline (最低价) |
+| `low` | ifind | `ifind_etf_daily` → `get_security_indicators` | low | 原单位：元；×1；iFinD 基金市场指标 (最低价) |
+| `low` | tdx | `tdx_etf_daily` → `tdx_kline` | low | 原单位：元；×1；通达信 tdx_kline (最低价) |
+| `low` | choice | `choice_etf_daily` → `mx_fund_finance_data` | low | 原单位：元；×1；妙想 mx_fund_finance_data (最低价) |
+| `close` | tushare | `tushare_etf_daily` → `fund_daily` | close | 原单位：元；×1；Tushare fund_daily (收盘价) |
+| `close` | akshare | `akshare_etf_daily` → `fund_etf_hist_em` | close | 原单位：元；×1；AKShare fund_etf_hist_em / sina (收盘价) |
+| `close` | wind | `wind_etf_daily` → `get_stock_kline` | close | 原单位：元；×1；Wind get_stock_kline (收盘价) |
+| `close` | ifind | `ifind_etf_daily` → `get_security_indicators` | close | 原单位：元；×1；iFinD 基金市场指标 (收盘价) |
+| `close` | tdx | `tdx_etf_daily` → `tdx_kline` | close | 原单位：元；×1；通达信 tdx_kline (收盘价) |
+| `close` | choice | `choice_etf_daily` → `mx_fund_finance_data` | close | 原单位：元；×1；妙想 mx_fund_finance_data (收盘价) |
+| `pre_close` | tushare | `tushare_etf_daily` → `fund_daily` | pre_close | 原单位：元；×1；Tushare fund_daily.pre_close |
+| `pre_close` | akshare | — | — | 尚未确认同口径取法 |
+| `pre_close` | wind | `wind_etf_daily` → `get_stock_kline` | PRE_CLOSE | 原单位：元；×1；Wind get_stock_kline |
+| `pre_close` | ifind | `ifind_etf_daily` → `get_security_indicators` | 前收盘价 | 原单位：元；×1；iFinD 基金市场指标 |
+| `pre_close` | tdx | — | — | 尚未确认同口径取法 |
+| `pre_close` | choice | `choice_etf_daily` → `mx_fund_finance_data` | 前收盘价 | 原单位：元；×1；妙想 mx_fund_finance_data |
+| `change` | tushare | `tushare_etf_daily` → `fund_daily` | change | 原单位：元；×1；Tushare fund_daily.change |
+| `change` | akshare | `akshare_etf_daily` → `fund_etf_hist_em` | 涨跌额 | 原单位：元；×1；AKShare fund_etf_hist_em |
+| `change` | wind | — | — | 尚未确认同口径取法 |
+| `change` | ifind | — | — | 尚未确认同口径取法 |
+| `change` | tdx | — | — | 尚未确认同口径取法 |
+| `change` | choice | — | — | 尚未确认同口径取法 |
+| `pct_change` | tushare | `tushare_etf_daily` → `fund_daily` | pct_chg | 原单位：%；×1；Tushare fund_daily (涨跌幅) |
+| `pct_change` | akshare | `akshare_etf_daily` → `fund_etf_hist_em` | pct_chg | 原单位：%；×1；AKShare fund_etf_hist_em / sina (涨跌幅) |
+| `pct_change` | wind | `wind_etf_daily` → `get_stock_kline` | pct_chg | 原单位：%；×1；Wind get_stock_kline (涨跌幅) |
+| `pct_change` | ifind | `ifind_etf_daily` → `get_security_indicators` | pct_chg | 原单位：%；×1；iFinD 基金市场指标 (涨跌幅) |
+| `pct_change` | tdx | `tdx_etf_daily` → `tdx_kline` | pct_chg | 原单位：%；×1；通达信 tdx_kline (涨跌幅) |
+| `pct_change` | choice | `choice_etf_daily` → `mx_fund_finance_data` | pct_chg | 原单位：%；×1；妙想 mx_fund_finance_data (涨跌幅) |
+| `volume` | tushare | `tushare_etf_daily` → `fund_daily` | vol | 原单位：手；×1；Tushare fund_daily (统一换算为手) |
+| `volume` | akshare | `akshare_etf_daily` → `fund_etf_hist_em` | vol | 原单位：手；×1；AKShare fund_etf_hist_em / sina (统一换算为手) |
+| `volume` | wind | `wind_etf_daily` → `get_stock_kline` | vol | 原单位：手；×1；Wind get_stock_kline (统一换算为手) |
+| `volume` | ifind | `ifind_etf_daily` → `get_security_indicators` | vol | 原单位：手；×1；iFinD 基金市场指标 (统一换算为手) |
+| `volume` | tdx | `tdx_etf_daily` → `tdx_kline` | vol | 原单位：手；×1；通达信 tdx_kline (统一换算为手) |
+| `volume` | choice | `choice_etf_daily` → `mx_fund_finance_data` | vol | 原单位：手；×1；妙想 mx_fund_finance_data (统一换算为手) |
+| `amount` | tushare | `tushare_etf_daily` → `fund_daily` | amount | 原单位：元；×1；Tushare fund_daily (统一换算为元) |
+| `amount` | akshare | `akshare_etf_daily` → `fund_etf_hist_em` | amount | 原单位：元；×1；AKShare fund_etf_hist_em / sina (统一换算为元) |
+| `amount` | wind | `wind_etf_daily` → `get_stock_kline` | amount | 原单位：元；×1；Wind get_stock_kline (统一换算为元) |
+| `amount` | ifind | `ifind_etf_daily` → `get_security_indicators` | amount | 原单位：元；×1；iFinD 基金市场指标 (统一换算为元) |
+| `amount` | tdx | `tdx_etf_daily` → `tdx_kline` | amount | 原单位：元；×1；通达信 tdx_kline (统一换算为元) |
+| `amount` | choice | `choice_etf_daily` → `mx_fund_finance_data` | amount | 原单位：元；×1；妙想 mx_fund_finance_data (统一换算为元) |
+| `turnover_rate` | tushare | — | — | 尚未确认同口径取法 |
+| `turnover_rate` | akshare | `akshare_etf_daily` → `fund_etf_hist_em` | 换手率 | 原单位：%；×1；AKShare fund_etf_hist_em |
+| `turnover_rate` | wind | — | — | 尚未确认同口径取法 |
+| `turnover_rate` | ifind | — | — | 尚未确认同口径取法 |
+| `turnover_rate` | tdx | — | — | 尚未确认同口径取法 |
+| `turnover_rate` | choice | — | — | 尚未确认同口径取法 |
+| `adj_factor` | tushare | `tushare_etf_daily` → `fund_daily` | adj_factor | 原单位：倍数；×1；Tushare fund_adj.adj_factor |
+| `adj_factor` | akshare | — | — | 尚未确认同口径取法 |
+| `adj_factor` | wind | — | — | 尚未确认同口径取法 |
+| `adj_factor` | ifind | — | — | 尚未确认同口径取法 |
+| `adj_factor` | tdx | — | — | 尚未确认同口径取法 |
+| `adj_factor` | choice | — | — | 尚未确认同口径取法 |
+| `unit_nav` | tushare | `tushare_etf_daily` → `fund_daily` | unit_nav | 原单位：元；×1；Tushare fund_nav.unit_nav |
+| `unit_nav` | akshare | — | — | 尚未确认同口径取法 |
+| `unit_nav` | wind | — | — | 尚未确认同口径取法 |
+| `unit_nav` | ifind | `ifind_etf_daily` → `get_security_indicators` | 单位净值 | 原单位：元；×1；iFinD 基金市场指标 |
+| `unit_nav` | tdx | `tdx_etf_daily` → `tdx_kline` | 单位净值 | 原单位：元；×1；通达信 tdx_indicator_select (JJ) |
+| `unit_nav` | choice | `choice_etf_daily` → `mx_fund_finance_data` | 单位净值 | 原单位：元；×1；妙想 mx_fund_finance_data |
+| `accum_nav` | tushare | `tushare_etf_daily` → `fund_daily` | accum_nav | 原单位：元；×1；Tushare fund_nav.accum_nav |
+| `accum_nav` | akshare | — | — | 尚未确认同口径取法 |
+| `accum_nav` | wind | — | — | 尚未确认同口径取法 |
+| `accum_nav` | ifind | `ifind_etf_daily` → `get_security_indicators` | 累计单位净值 | 原单位：元；×1；iFinD 基金市场指标 |
+| `accum_nav` | tdx | — | — | 尚未确认同口径取法 |
+| `accum_nav` | choice | `choice_etf_daily` → `mx_fund_finance_data` | 累计单位净值 | 原单位：元；×1；妙想 mx_fund_finance_data |
+| `adj_nav` | tushare | `tushare_etf_daily` → `fund_daily` | adj_nav | 原单位：元；×1；Tushare fund_nav.adj_nav |
+| `adj_nav` | akshare | — | — | 尚未确认同口径取法 |
+| `adj_nav` | wind | — | — | 尚未确认同口径取法 |
+| `adj_nav` | ifind | — | — | 尚未确认同口径取法 |
+| `adj_nav` | tdx | — | — | 尚未确认同口径取法 |
+| `adj_nav` | choice | — | — | 尚未确认同口径取法 |
+| `fund_share` | tushare | `tushare_etf_daily` → `fund_daily` | fd_share | 原单位：万份；×1；Tushare fund_share.fd_share |
+| `fund_share` | akshare | — | — | 尚未确认同口径取法 |
+| `fund_share` | wind | — | — | 尚未确认同口径取法 |
+| `fund_share` | ifind | `ifind_etf_daily` → `get_security_indicators` | 基金份额 | 原单位：万份；×1；iFinD 基金市场指标（亿份已×10000换算为万份） |
+| `fund_share` | tdx | — | — | 尚未确认同口径取法 |
+| `fund_share` | choice | `choice_etf_daily` → `mx_fund_finance_data` | 基金份额 | 原单位：万份；×1；妙想 mx_fund_finance_data（统一换算为万份） |
 
 ## 取数方案详情
 
@@ -11326,5 +11577,173 @@
     "东方财富妙想 MCP 数据浏览器；日期与单位取自返回表，不从请求补写。采用来源原生口径。",
     "参数按来源默认，不映射通达信/iFinD/Tushare 分量。"
   ]
+}
+```
+
+### tushare_etf_basic
+
+```json
+{
+  "provider": "tushare",
+  "kind": "sdk",
+  "method": "etf_basic",
+  "handler": "etf",
+  "label": "Tushare ETF 基本档案 (etf_basic + fund_basic)",
+  "params": {},
+  "dataset": "etf_basic"
+}
+```
+
+### akshare_etf_basic
+
+```json
+{
+  "provider": "akshare",
+  "kind": "sdk",
+  "method": "fund_etf_category_sina",
+  "handler": "etf",
+  "label": "AKShare ETF 当前简称 (fund_etf_category_sina)",
+  "params": {},
+  "dataset": "etf_basic"
+}
+```
+
+### wind_etf_basic
+
+```json
+{
+  "provider": "wind",
+  "kind": "mcp",
+  "method": "get_stock_basicinfo",
+  "handler": "etf",
+  "label": "Wind ETF 基本信息",
+  "params": {},
+  "dataset": "etf_basic"
+}
+```
+
+### ifind_etf_basic
+
+```json
+{
+  "provider": "ifind",
+  "kind": "mcp",
+  "method": "get_security_indicators",
+  "handler": "etf",
+  "label": "iFinD ETF 基本信息 (基金)",
+  "params": {},
+  "dataset": "etf_basic"
+}
+```
+
+### tdx_etf_basic
+
+```json
+{
+  "provider": "tdx",
+  "kind": "mcp",
+  "method": "tdx_kline",
+  "handler": "etf",
+  "label": "通达信 ETF 当前简称",
+  "params": {},
+  "dataset": "etf_basic"
+}
+```
+
+### choice_etf_basic
+
+```json
+{
+  "provider": "choice",
+  "kind": "mcp",
+  "method": "mx_fund_finance_data",
+  "handler": "etf",
+  "label": "妙想 ETF 基本信息",
+  "params": {},
+  "dataset": "etf_basic"
+}
+```
+
+### tushare_etf_daily
+
+```json
+{
+  "provider": "tushare",
+  "kind": "sdk",
+  "method": "fund_daily",
+  "handler": "etf",
+  "label": "Tushare ETF 日线/复权/净值/份额",
+  "params": {},
+  "dataset": "etf_daily"
+}
+```
+
+### akshare_etf_daily
+
+```json
+{
+  "provider": "akshare",
+  "kind": "sdk",
+  "method": "fund_etf_hist_em",
+  "handler": "etf",
+  "label": "AKShare ETF 日线 (东财主源 + 新浪回退)",
+  "params": {},
+  "dataset": "etf_daily"
+}
+```
+
+### wind_etf_daily
+
+```json
+{
+  "provider": "wind",
+  "kind": "mcp",
+  "method": "get_stock_kline",
+  "handler": "etf",
+  "label": "Wind ETF 日K线",
+  "params": {},
+  "dataset": "etf_daily"
+}
+```
+
+### ifind_etf_daily
+
+```json
+{
+  "provider": "ifind",
+  "kind": "mcp",
+  "method": "get_security_indicators",
+  "handler": "etf",
+  "label": "iFinD ETF 日线/净值/份额 (基金)",
+  "params": {},
+  "dataset": "etf_daily"
+}
+```
+
+### tdx_etf_daily
+
+```json
+{
+  "provider": "tdx",
+  "kind": "mcp",
+  "method": "tdx_kline",
+  "handler": "etf",
+  "label": "通达信 ETF 日K线 (分页 + 基金截面)",
+  "params": {},
+  "dataset": "etf_daily"
+}
+```
+
+### choice_etf_daily
+
+```json
+{
+  "provider": "choice",
+  "kind": "mcp",
+  "method": "mx_fund_finance_data",
+  "handler": "etf",
+  "label": "妙想 ETF 日线/净值/份额",
+  "params": {},
+  "dataset": "etf_daily"
 }
 ```
