@@ -1,29 +1,32 @@
-# 羊毛伞 · A 股与可转债数据网关
+# 羊毛伞 · A 股、可转债与 ETF 数据网关
 
-> **一个 MCP 接入六家数据源。** Agent 只需连一个端点，就能查 A 股和可转债的量价、估值、财务和技术指标——Tushare、AKShare、Wind、iFinD、通达信、东方财富妙想，缺字段自动向后补齐，每个值标明来源。
+> **一个 MCP 接入「6 大核心行情源 + 3 家公募/财富管理扩展源」。** Agent 只需连一个本机端点，就能查 A 股、可转债与 ETF 的量价、复权、估值、财务、技术指标、PCF 申赎清单、资金流、股票反查 ETF、市场温度计与基金组合诊断——Tushare、AKShare、Wind、iFinD、通达信、东方财富妙想，叠加华泰柏瑞、易方达、盈米（且慢），缺字段自动向后补齐，每个值标明来源。
 
 ```
-┌─────────────┐    ┌────────────────────┐    ┌──────────────────┐
-│  你的 Agent  │───▶│  羊毛伞 (本机网关)  │───▶│  Tushare         │
-│  本地网页    │    │                    │    │  AKShare         │
-│  Python/HTTP │    │  统一查询核心       │    │  Wind MCP        │
-│              │    │  路由 → 补齐 → 标注 │    │  iFinD MCP       │
-└─────────────┘    └────────────────────┘    │  通达信 MCP      │
-                                             │  东方财富妙想 MCP │
-                                             └──────────────────┘
+┌─────────────┐    ┌────────────────────┐    ┌──────────────────────────┐
+│  你的 Agent  │───▶│  羊毛伞 (本机网关)  │───▶│  6 大核心行情源           │
+│  本地网页    │    │                    │    │  Tushare / AKShare       │
+│  Python/HTTP │    │  统一查询核心       │    │  Wind / iFinD MCP        │
+│              │    │  路由 → 补齐 → 标注 │    │  通达信 / 东方财富妙想 MCP │
+└─────────────┘    └────────────────────┘    ├──────────────────────────┤
+                                             │  3 家公募/财富管理扩展源  │
+                                             │  华泰柏瑞 ETF Skill (67)  │
+                                             │  易方达 Index-Hub (46)   │
+                                             │  盈米 MCP · 且慢 (71)    │
+                                             └──────────────────────────┘
 ```
 
 ## ✨ 核心价值
 
 | 能力 | 说明 |
 |------|------|
-| **统一接口** | 网页、Python、HTTP、MCP 共用一个查询核心，Agent 只接一个端点 |
-| **六家来源** | 按你的账户权限选择，不需要全部开通 |
+| **统一接口** | 网页、Python、HTTP、MCP 共用一个查询核心，Agent 只接一个端点（共 **40 个 MCP 工具**） |
+| **A 股 + 转债 + ETF 全覆盖** | 六家核心源均已支持 A 股、可转债与 ETF 日线、基础档案、全市场截面/时序与 **前/后复权（qfq/hfq）** |
+| **公募与投顾扩展源** | 独立接入 **华泰柏瑞（67 接口）**、**易方达（46 接口）**、**盈米（71 工具）**，补齐 PCF、ETF 资金流、股票反查 ETF、温度计、Brinson/Campisi 归因与组合诊断 |
 | **逐字段补齐** | 优先来源缺的字段自动从下一家补，已有值不动，每个值标明来源 |
-| **574 个内置字段** | 量价、估值、财务、技术指标已预置取法、单位转换和跨源映射 |
-| **路由可调** | 网页拖拽排序来源优先级，下次查询生效 |
-| **探索 + 个人字典** | 字典没有的指标让 Agent 探索，成功后保存取法，之后像内置字段一样复用 |
-| **密钥本机管理** | 所有密钥、配置、结果存在你的电脑，不经第三方 |
+| **574+ 内置字段与多源探针** | 常用字段预置映射；字典未命中时用 `explore_field` 并发探查六家来源并一键入库个人字典 |
+| **防爆 Token 机制** | 大表（截面、时序、PCF、全市场名单等）仅返回前 50 行预览 + `describe` 摘要 + 本地 `csv_path` |
+| **密钥本机管理** | 所有密钥、配置、官网同步会话、结果全部存在本机，返回与日志自动脱敏 |
 
 ## 🚀 60 秒启动
 
@@ -73,25 +76,45 @@ MCP 端点：`http://127.0.0.1:8765/mcp`。端口冲突加 `--port 8766`。
 
 ## 📡 MCP 工具速查
 
-**单券查询**
+**单券查询（A 股 / 可转债 / ETF）**
 
 | 工具 | 用途 |
 |------|------|
-| `query_daily_prices` | 日线量价 |
+| `query_daily_prices` | A 股历史日线（支持 `none/qfq/hfq`） |
 | `query_valuations` | 估值与每日指标 |
 | `query_financials` | 基础财务 |
 | `query_technical_indicators` | 技术指标 |
 | `query_basic_info` | 公司与证券档案 |
-| `data_catalog` | 查字典定义 |
-| `search_metrics` | 按中文名/代码搜索字段 |
+| `query_convertible_bond_basic` / `_daily` / `_clauses` | 可转债档案与条款原文、历史日线估值、条款公告事件 |
+| `query_etf_basic` / `query_etf_daily` | ETF 档案与跟踪基准、历史日线/复权因子/净值/场内份额（六家来源均支持前/后复权） |
+| `data_catalog` / `search_metrics` | 查字典定义、按中文名或代码搜索字段 |
+
+**公募与财富管理扩展源（华泰柏瑞 + 易方达 + 盈米）**
+
+> 独立于六家核心行情源，专供 PCF 申赎清单、ETF 资金流/两融、股票反查 ETF、多因子选基、市场温度计、基金归因与组合诊断。详细能力对比与错位价值见 [ETF 与扩展源全景梳理](docs/etf-skills-overview.html)。
+
+| 工具 | 来源 | 用途 |
+|------|------|------|
+| `etf_search_by_stock` | 易方达 | 按 1~多只股票代码反查持有该股的 ETF 及持仓权重 |
+| `etf_screen_advanced` | 易方达 | 服务端多因子 ETF 筛选（规模/PE·PB分位/资金流入/费率/跟踪误差/股息率） |
+| `etf_detail_and_holdings` | 易方达 | 批量 ETF 深度档案（最多 20 只）与前十大重仓股（最多 10 只） |
+| `etf_pcf_data` | 华泰柏瑞 | ETF 最新含权重申赎清单（`etf-pr-components`）或历史多日原始 15 列 PCF（`etf-pcf-data`） |
+| `etf_capital_flow` | 华泰柏瑞 | 全市场 ETF 分类净流入统计 / 单只 ETF 分层资金流 / 单只 ETF 资金报表 |
+| `etf_margin_data` | 华泰柏瑞 | 单只 ETF 融资融券明细（日/周/月/季/年） |
+| `fund_return_risk` | 华泰柏瑞 | 基金/ETF 多周期风险收益指标（夏普/卡玛/IR/最大回撤）与全市场同类排名 |
+| `market_temperature` | 盈米（且慢） | 全市场与核心指数估值温度计（低估/正常/高估评级） |
+| `fund_diagnosis` | 盈米（且慢） | 单只基金/ETF 一站式诊断 + 可选股票 Brinson / 债券 Campisi 收益归因 |
+| `portfolio_diagnosis` | 盈米（且慢） | 基金组合资产配置穿透、历史回测、相关性矩阵与三维评分 |
+| `fund_research_content` | 盈米（且慢） | 财经资讯、基金经理行业观点、实时 AI 解读、市场热点榜、投顾专栏 |
+| `fund_skill_invoke` | 三家通用 | 直调三家全部 **184 个原生接口**（`action="catalog"` 查看完整清单） |
 
 **基础辅助函数**（独立于单券查询的公共基础能力，多源自动路由，不锁定 Tushare）
 
 | 工具 | 用途 |
 |---|---|
 | `helper_trade_calendar` | 拉取 A 股交易日历（优先 Tushare / AKShare 原生，自动回退 Wind / 通达信 / 东方财富妙想 / iFinD 上证指数历史交易日） |
-| `helper_market_symbols` | 拉取全市场 A 股（`stock`）或可转债（`convertible_bond`）代码列表与简称、上市／退市日期（覆盖六家来源，截断明确标注） |
-| `helper_search_securities` | 双向搜索 A 股与可转债：输入名称/简称搜代码，或输入代码反查名称与类型（`scope="all|stock|convertible_bond"`） |
+| `helper_market_symbols` | 拉取全市场 A 股（`stock`）、可转债（`convertible_bond`）或 ETF（`etf`）代码列表与简称、上市／退市日期（覆盖六家来源，截断明确标注） |
+| `helper_search_securities` | 双向搜索 A 股、可转债与 ETF：输入名称/简称搜代码，或输入代码反查名称与类型（`scope="all|stock|convertible_bond|etf"`） |
 | `helper_capabilities` | 查看辅助函数在六家数据源上的实测能力矩阵与边界 |
 
 HTTP：`GET /api/helpers/capabilities`、`POST /api/helpers/trade-calendar`、`POST /api/helpers/market-symbols`、`POST /api/helpers/search-securities`。网页端也在主导航提供独立的「辅助函数」工作台。
@@ -170,11 +193,12 @@ HTTP：`POST /api/query`（单券）、`POST /api/market/universe|daily|returns`
 - `.env`：真实密钥。`config.json`：来源开关、地址、鉴权、超时及路由。两者只保存在本机，已忽略于 Git。
 - `market`：跨券批量、并发、请求间隔、总时限、最大代码数和证券×交易日上限；旧配置自动使用默认值，无需迁移。
 - `local/results/`：原始结果和完整标准表；每次查询独立保存，无自动清理。
-- `local/account_status.json`：连接状态、本地查询次数、手动额度记录。次数是网关查询次数，一次查询可能调用多个上游工具，不能代表扣费次数。
-- **官方余额自动刷新尚未实现**。刷新入口会提示登录官网核实，允许手动记录并标明时间。
+- `local/account_status.json`：连接状态、本地查询次数、官网同步或手动记录的账户积分/额度。次数是网关查询次数，一次查询可能调用多个上游工具，不能代表扣费次数。
+- **官方额度同步**：数据源管理页支持 Tushare 积分直刷，以及 Wind / iFinD / 通达信 / 东方财富妙想通过本机受限官网会话（Copy as cURL 导入或登录绑定）自动同步真实余额/剩余次数与套餐明细；也支持手动记录。
+- **公募与财富管理扩展源密钥**：在 `.env` 或数据源页底部扩展源卡片中按需填写 `HTBR_API_KEY`（华泰柏瑞）、`EFUND_API_KEY`（易方达）、`YINGMI_API_KEY`（盈米）。
 - 服务仅监听本机，检查 Host、来源和连接地址；配置读取不返回完整密钥。不要将服务直接暴露到公网。
 
-官方入口：[Wind](https://market.windalice.com/)、[iFinD](https://mcp.51ifind.com/)、[通达信](https://vip.tdx.com.cn/)、[东方财富妙想](https://mxapi.eastmoney.com/mxds/doc/mcp-install.md)、[Tushare](https://tushare.pro/)。
+官方入口：[Wind](https://market.windalice.com/)、[iFinD](https://mcp.51ifind.com/)、[通达信](https://vip.tdx.com.cn/)、[东方财富妙想](https://choice.eastmoney.com/mcp/case)、[Tushare](https://tushare.pro/)、[华泰柏瑞](https://esa.huatai-pb.com/)、[易方达](https://www.etf.com.cn/)、[盈米 AI 开放平台](https://ai.yingmi.com/)。
 
 </details>
 
