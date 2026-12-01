@@ -112,6 +112,30 @@ TUSHARE_BASELINE_APIS = [
     {'api_name': 'cb_rate', 'title': '可转债票面利率', 'category': 'convertible_bond', 'params': ['ts_code'],
      'fields': ['ts_code', 'rate_freq', 'rate_start_date', 'rate_end_date', 'coupon_rate'],
      'description': '可转债各年度票面利率与付息周期'},
+    {'api_name': 'etf_basic', 'title': 'ETF基本信息', 'category': 'etf', 'params': ['ts_code', 'index_code', 'list_status', 'exchange'],
+     'fields': ['ts_code', 'csname', 'extname', 'cname', 'index_code', 'index_name', 'setup_date', 'list_date', 'list_status', 'exchange', 'mgr_name', 'custod_name', 'mgt_fee', 'etf_type'],
+     'description': 'ETF代码、简称、扩位简称、全称、跟踪指数、管理人、托管人、管理费率、上市日期、跨境分类'},
+    {'api_name': 'fund_basic', 'title': '公募基金列表(含场内ETF)', 'category': 'etf', 'params': ['ts_code', 'market', 'status'],
+     'fields': ['ts_code', 'name', 'management', 'custodian', 'fund_type', 'found_date', 'list_date', 'delist_date', 'm_fee', 'c_fee', 'benchmark', 'invest_type'],
+     'description': '场内ETF与公募基金档案、管理费率、托管费率、业绩比较基准、退市日期'},
+    {'api_name': 'fund_daily', 'title': '场内基金/ETF日线行情', 'category': 'etf', 'params': ['ts_code', 'trade_date', 'start_date', 'end_date'],
+     'fields': ['ts_code', 'trade_date', 'pre_close', 'open', 'high', 'low', 'close', 'change', 'pct_chg', 'vol', 'amount'],
+     'description': 'ETF与场内基金未复权日线开高低收涨跌幅成交量成交额'},
+    {'api_name': 'fund_adj', 'title': '基金/ETF复权因子', 'category': 'etf', 'params': ['ts_code', 'trade_date', 'start_date', 'end_date'],
+     'fields': ['ts_code', 'trade_date', 'adj_factor'],
+     'description': 'ETF与场内基金历史复权因子'},
+    {'api_name': 'fund_nav', 'title': '基金/ETF每日净值', 'category': 'etf', 'params': ['ts_code', 'nav_date', 'start_date', 'end_date'],
+     'fields': ['ts_code', 'ann_date', 'nav_date', 'unit_nav', 'accum_nav', 'accum_div', 'net_asset', 'adj_nav'],
+     'description': 'ETF单位净值、累计单位净值、复权单位净值、资产净值'},
+    {'api_name': 'fund_share', 'title': '基金/ETF规模与份额', 'category': 'etf', 'params': ['ts_code', 'trade_date', 'start_date', 'end_date'],
+     'fields': ['ts_code', 'trade_date', 'fd_share', 'fund_type', 'market'],
+     'description': 'ETF场内每日流通份额、基金规模变动'},
+    {'api_name': 'fund_div', 'title': '基金/ETF分红数据', 'category': 'etf', 'params': ['ts_code', 'ann_date', 'ex_date'],
+     'fields': ['ts_code', 'ann_date', 'imp_anndate', 'base_date', 'div_proc', 'record_date', 'ex_date', 'pay_date', 'cash_div'],
+     'description': 'ETF与公募基金分红派息、除息日、派息日、每份分红金额'},
+    {'api_name': 'fund_portfolio', 'title': '基金/ETF持仓明细', 'category': 'etf', 'params': ['ts_code', 'ann_date', 'start_date', 'end_date', 'period'],
+     'fields': ['ts_code', 'ann_date', 'end_date', 'symbol', 'mkv', 'amount', 'stk_mkv_ratio', 'stk_float_ratio'],
+     'description': 'ETF与公募基金季度/半年报重仓股持仓明细与占比'},
     {'api_name': 'index_daily', 'title': '指数日线行情', 'category': 'index', 'params': ['ts_code', 'trade_date', 'start_date', 'end_date'],
      'fields': ['ts_code', 'trade_date', 'close', 'open', 'high', 'low', 'pre_close', 'change', 'pct_chg', 'vol', 'amount'],
      'description': '指数日线开高低收涨跌幅成交量成交额'},
@@ -185,7 +209,9 @@ def sync_tushare_skills_catalog(timeout: int = 20) -> dict:
                     if api_name in {'api_name', 'name', 'field', 'param', 'type', 'string', 'float', 'int'}:
                         continue
                     cat = 'convertible_bond' if api_name.startswith('cb_') or '转债' in title else (
-                        'index' if api_name.startswith('index_') else 'stock'
+                        'etf' if api_name.startswith(('etf_', 'fund_')) or 'etf' in title.lower() else (
+                            'index' if api_name.startswith('index_') else 'stock'
+                        )
                     )
                     entry = merged.setdefault(api_name, {
                         'api_name': api_name, 'title': title, 'category': cat,
@@ -249,8 +275,10 @@ def load_akshare_catalog(force_refresh: bool = False) -> list[dict]:
         summary = first_line[:160]
         doc_head = ' '.join(ln.strip() for ln in doc.splitlines()[:6] if ln.strip())[:320]
         cat = 'convertible_bond' if ('cov' in name or '转债' in doc_head) else (
-            'stock' if name.startswith('stock_') else (
-                'bond' if name.startswith('bond_') else 'other'
+            'etf' if ('etf' in name or name.startswith('fund_etf') or 'ETF' in doc_head.upper()) else (
+                'stock' if name.startswith('stock_') else (
+                    'bond' if name.startswith('bond_') else 'other'
+                )
             )
         )
         apis.append({
@@ -318,12 +346,17 @@ def search_sdk_candidates(provider: str, query: str, scope: str = 'stock', limit
         if scope == 'convertible_bond':
             if cat == 'convertible_bond':
                 score += 40.0
-            elif cat == 'stock':
+            elif cat in {'stock', 'etf'}:
+                score *= 0.3
+        elif scope == 'etf':
+            if cat == 'etf':
+                score += 40.0
+            elif cat in {'stock', 'convertible_bond'}:
                 score *= 0.3
         elif scope == 'stock':
             if cat == 'stock':
                 score += 20.0
-            elif cat == 'convertible_bond':
+            elif cat in {'convertible_bond', 'etf'}:
                 score *= 0.3
         scored.append((score, item))
     scored.sort(key=lambda x: (-x[0], x[1]['api_name']))

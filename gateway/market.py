@@ -13,11 +13,11 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from . import config, core
-from .market_provider import CAPABILITIES, MARKET_FIELDS, normalize_symbol
+from .market_provider import CAPABILITIES, MARKET_FIELDS, is_cb_symbol, is_etf_symbol, normalize_symbol
 
 
 Provider = Literal['auto', 'tushare', 'akshare', 'wind', 'ifind', 'tdx', 'choice']
-Scope = Literal['stock', 'convertible_bond']
+Scope = Literal['stock', 'convertible_bond', 'etf']
 
 FIELD_META = {
     'open': ('开盘价', '元'), 'high': ('最高价', '元'), 'low': ('最低价', '元'), 'close': ('收盘价', '元'),
@@ -44,7 +44,11 @@ def _iso(value):
 
 
 def _is_cb(symbol):
-    return (symbol.startswith('11') and symbol.endswith('.SH')) or (symbol.startswith('12') and symbol.endswith('.SZ'))
+    return is_cb_symbol(symbol)
+
+
+def _is_etf(symbol):
+    return is_etf_symbol(symbol)
 
 
 def _scope_symbols(scope, symbols):
@@ -60,8 +64,12 @@ def _scope_symbols(scope, symbols):
             raise ValueError(f'证券代码格式不正确：{value}')
         if scope == 'convertible_bond' and not _is_cb(symbol):
             raise ValueError(f'{symbol}不是网关支持的可转债代码')
+        if scope == 'etf' and not _is_etf(symbol):
+            raise ValueError(f'{symbol}不是网关支持的ETF代码')
         if scope == 'stock' and _is_cb(symbol):
             raise ValueError(f'{symbol}是转债，请使用convertible_bond范围')
+        if scope == 'stock' and _is_etf(symbol):
+            raise ValueError(f'{symbol}是ETF，请使用etf范围')
         if symbol not in output:
             output.append(symbol)
     return output
@@ -176,7 +184,7 @@ async def _invoke_limited(name, query, timeout, deadline, settings):
 def _route(c, scope, provider):
     if provider != 'auto':
         return [provider]
-    dataset = 'daily_prices' if scope == 'stock' else 'cb_daily'
+    dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily'}[scope]
     route = c['routes'].get(dataset, c.get('global_route', config.PROVIDERS))
 
     def priority(name):
@@ -462,7 +470,7 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
     raws = list(calendar_raws)
     adjustment_anchor_date = None
     tushare = c['providers'].get('tushare', {})
-    if (request.scope == 'stock' and request.adjust == 'qfq'
+    if (request.scope in {'stock', 'etf'} and request.adjust == 'qfq'
             and 'tushare' in _route(c, request.scope, request.provider)
             and core.available('tushare', tushare)):
         today = date.today().isoformat()
@@ -635,7 +643,7 @@ async def query_market_returns(request):
     actual_end = window[-1]
     daily_request = MarketDailyRequest(scope=request.scope, symbols=request.symbols, provider=request.provider,
                                        start_date=baseline, end_date=actual_end, fields=['close'],
-                                       adjust='qfq' if request.scope == 'stock' else 'none', sort_by='date')
+                                       adjust='qfq' if request.scope in {'stock', 'etf'} else 'none', sort_by='date')
     # A close-to-close return needs only its baseline and end, not every row
     # in between. The full trading window remains in response metadata.
     daily = await _daily_data(daily_request, c, deadline, settings, only_dates=[baseline, actual_end])
@@ -666,7 +674,7 @@ async def query_market_returns(request):
         provider = next(iter(providers))
         output.append({'symbol': symbol, 'date': actual_end,
                        'return_pct': 100 * (end / base - 1),
-                       'return_method': 'close_to_close_qfq' if request.scope == 'stock' else 'close_to_close_none',
+                       'return_method': 'close_to_close_qfq' if request.scope in {'stock', 'etf'} else 'close_to_close_none',
                        'window_start': window[0], 'window_end': window[-1], 'baseline_date': baseline,
                        'close_baseline': base, 'close_end': end, 'provider': provider})
     output.sort(key=lambda row: row['symbol'])

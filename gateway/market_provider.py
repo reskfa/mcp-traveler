@@ -26,7 +26,7 @@ CAPABILITIES = {
 }
 
 MARKET_FIELDS = ('open', 'high', 'low', 'close', 'volume', 'amount', 'turnover_rate', 'pre_close', 'pct_change')
-IDENTITY_COLUMNS = ('symbol', 'ts_code', 'code', 'security_code', '证券代码', '股票代码', '债券代码', '代码', 'Wind代码')
+IDENTITY_COLUMNS = ('symbol', 'ts_code', 'code', 'security_code', '证券代码', '股票代码', '债券代码', '基金代码', '代码', 'Wind代码')
 DATE_COLUMNS = ('date', 'trade_date', '日期', '交易日期', '数据日期')
 SOURCE_COLUMNS = {
     'open': ('open',), 'high': ('high',), 'low': ('low',), 'close': ('close',),
@@ -73,9 +73,20 @@ def symbol_for_row(row):
     return next(iter(symbols)) if len(symbols) == 1 else None
 
 
+def is_cb_symbol(symbol):
+    return bool(re.fullmatch(r'(?:11\d{4}\.SH|12\d{4}\.SZ)', str(symbol or '').upper()))
+
+
+def is_etf_symbol(symbol):
+    return bool(re.fullmatch(r'(?:5[1-8]\d{4}\.SH|15\d{4}\.SZ)', str(symbol or '').upper()))
+
+
 def symbol_matches_scope(symbol, scope):
-    is_cb = bool(re.fullmatch(r'(?:11\d{4}\.SH|12\d{4}\.SZ)', symbol))
-    return is_cb if scope == 'convertible_bond' else not is_cb
+    if scope == 'convertible_bond':
+        return is_cb_symbol(symbol)
+    if scope == 'etf':
+        return is_etf_symbol(symbol)
+    return not is_cb_symbol(symbol) and not is_etf_symbol(symbol)
 
 
 def _result(data, raw, strategy, complete=True, **extra):
@@ -112,6 +123,30 @@ def _tushare_universe(sdk, scope, call):
             raw[status] = part
             rows.extend(part)
             truncated |= len(part) >= 6000
+    elif scope == 'etf':
+        delist_map = {}
+        try:
+            df_del = sdk.fund_basic(market='E', status='D', fields='ts_code,delist_date')
+            for item in records(df_del):
+                sym = normalize_symbol(item.get('ts_code'))
+                dd = norm_date(item.get('delist_date'))
+                if sym and dd:
+                    delist_map[sym] = dd
+        except Exception:
+            pass
+        for status in ('L', 'D'):
+            frame = sdk.etf_basic(list_status=status, fields='ts_code,csname,list_date,list_status')
+            part = records(frame)
+            raw[status] = part
+            for item in part:
+                sym = normalize_symbol(item.get('ts_code'))
+                rows.append({
+                    'ts_code': item.get('ts_code'),
+                    'name': item.get('csname'),
+                    'list_date': item.get('list_date'),
+                    'delist_date': delist_map.get(sym) if status == 'D' else None,
+                })
+            truncated |= len(part) >= 5000
     else:
         frame = sdk.cb_basic(fields='ts_code,bond_short_name,list_date,delist_date')
         rows = records(frame)
@@ -285,8 +320,9 @@ def _ifind_calendar(remote, call):
 
 
 def _tushare_daily(sdk, scope, call):
-    dataset = 'daily_prices' if scope == 'stock' else 'cb_daily'
-    method = sdk.daily if scope == 'stock' else sdk.cb_daily
+    dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily'}[scope]
+    method = getattr(sdk, {'stock': 'daily', 'convertible_bond': 'cb_daily', 'etf': 'fund_daily'}[scope])
+    adj_method = getattr(sdk, 'adj_factor', None) if scope == 'stock' else (getattr(sdk, 'fund_adj', None) if scope == 'etf' else None)
     limit = 6000 if scope == 'stock' else 2000
     fields = list(call['fields'])
     source_fields = ['ts_code', 'trade_date'] + list(dict.fromkeys(
@@ -297,6 +333,7 @@ def _tushare_daily(sdk, scope, call):
     raw = []
     truncated = False
     adjust = call.get('adjust', 'none')
+    supports_adj = scope in {'stock', 'etf'}
     factor_rows_by_date = {}
     for day in call.get('trade_dates') or [call['start_date']]:
         args = {'trade_date': day.replace('-', ''), 'fields': ','.join(source_fields)}
@@ -304,9 +341,9 @@ def _tushare_daily(sdk, scope, call):
         truncated |= hit_limit
         entry = {'trade_date': day, 'rows': evidence}
         factors = {}
-        if adjust != 'none' and scope == 'stock':
+        if adjust != 'none' and supports_adj and adj_method is not None:
             factor_rows, factor_evidence, hit_limit = _paged(
-                sdk.adj_factor,
+                adj_method,
                 {'trade_date': day.replace('-', ''), 'fields': 'ts_code,trade_date,adj_factor'},
                 6000)
             entry['factors'] = factor_evidence
@@ -325,16 +362,16 @@ def _tushare_daily(sdk, scope, call):
                 if value is not None and field == 'volume' and scope == 'stock':
                     value *= 100
                 if value is not None and field == 'amount':
-                    value *= 1000 if scope == 'stock' else 10000
+                    value *= 1000 if scope in {'stock', 'etf'} else 10000
                 row[field] = value
-            if adjust != 'none' and scope == 'stock':
+            if adjust != 'none' and supports_adj:
                 factor, _ = factors.get(symbol, (None, None))
                 if factor is None:
                     raise RuntimeError(f'{symbol}在{actual}缺少复权因子')
                 row['_adj_factor'] = factor
             rows.append(row)
         raw.append(entry)
-    if adjust != 'none' and scope == 'stock':
+    if adjust != 'none' and supports_adj and adj_method is not None:
         grouped = defaultdict(list)
         for row in rows:
             grouped[row['symbol']].append(row)
@@ -346,7 +383,7 @@ def _tushare_daily(sdk, scope, call):
             anchor_rows = factor_rows_by_date.get(anchor_date)
             if anchor_rows is None:
                 anchor_rows, evidence, hit_limit = _paged(
-                    sdk.adj_factor,
+                    adj_method,
                     {'trade_date': anchor_date.replace('-', ''), 'fields': 'ts_code,trade_date,adj_factor'},
                     6000)
                 raw.append({'adjustment_anchor_date': anchor_date, 'factors': evidence})
@@ -362,7 +399,7 @@ def _tushare_daily(sdk, scope, call):
                 # Delisted securities may be absent from the latest all-market factor table.
                 # Full per-symbol history also gives hfq its true first-factor anchor.
                 history, evidence, hit_limit = _paged(
-                    sdk.adj_factor, {'ts_code': symbol, 'fields': 'ts_code,trade_date,adj_factor'}, 6000)
+                    adj_method, {'ts_code': symbol, 'fields': 'ts_code,trade_date,adj_factor'}, 6000)
                 raw.append({'symbol': symbol, 'adjustment_anchor_date': anchor_date, 'factor_history': evidence})
                 truncated |= hit_limit
                 factors = sorted(
@@ -407,7 +444,7 @@ def _custom_field(row, units, names):
 
 
 def _choice_question(scope, call):
-    market = 'A股' if scope == 'stock' else '可转债'
+    market = {'stock': 'A股', 'convertible_bond': '可转债', 'etf': 'ETF基金'}[scope]
     symbols = call.get('symbols')
     entity = '全部' + market if not symbols else market + '证券' + '、'.join(symbols)
     labels = {'open': '开盘价', 'high': '最高价', 'low': '最低价', 'close': '收盘价', 'volume': '成交量',
@@ -419,11 +456,11 @@ def _choice_question(scope, call):
 
 
 def _choice_daily(remote, scope, call):
-    raw = remote.call('mx_ashare_finance_data' if scope == 'stock' else 'mx_bond_finance_data',
-                      {'query': _choice_question(scope, call)})
+    tool = {'stock': 'mx_ashare_finance_data', 'convertible_bond': 'mx_bond_finance_data', 'etf': 'mx_fund_finance_data'}[scope]
+    raw = remote.call(tool, {'query': _choice_question(scope, call)})
     data = []
     skipped = 0
-    dataset = 'daily_prices' if scope == 'stock' else 'cb_daily'
+    dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily'}[scope]
     expected_dates = sorted(call.get('trade_dates') or ([call['start_date']] if call.get('start_date') == call.get('end_date') else []))
     default_date = expected_dates[0] if len(expected_dates) == 1 else None
     requested_fields = list(call['fields'])
@@ -558,7 +595,7 @@ def _ifind_batch_daily(remote, scope, call):
         query = f'{sym_text} 在{start_date}的{field_text}'
     else:
         query = f'{sym_text} {start_date}至{end_date} 每日{field_text}'
-    market = 'A股' if scope == 'stock' else '债券'
+    market = {'stock': 'A股', 'convertible_bond': '债券', 'etf': '基金'}[scope]
     raw = remote.call('get_security_indicators', {'market': market, 'query': query})
     _extract_ifind_payload(raw)
     data = []
@@ -581,14 +618,15 @@ def _ifind_batch_daily(remote, scope, call):
 def _tdx_batch_cross_section(remote, scope, call):
     symbols = list(call.get('symbols') or [])
     start_date, end_date = call['start_date'], call['end_date']
-    if scope != 'stock' or start_date != end_date or not symbols:
-        raise MarketUnsupported('通达信批量截面仅支持单日 A 股查询')
+    if scope not in {'stock', 'etf'} or start_date != end_date or not symbols:
+        raise MarketUnsupported('通达信批量截面仅支持单日 A 股或 ETF 查询')
     fields = list(call['fields'])
     labels = {'open': '开盘价', 'high': '最高价', 'low': '最低价', 'close': '收盘价', 'volume': '成交量',
               'amount': '成交额', 'turnover_rate': '换手率', 'pre_close': '前收盘价', 'pct_change': '涨跌幅'}
     codes = [s.split('.')[0] for s in symbols]
     query = f'{"、".join(codes)}在{start_date}的{"、".join(labels.get(f, f) for f in fields)}'
-    raw = remote.call('tdx_indicator_select', {'message': query, 'rang': 'AG'})
+    rang = 'AG' if scope == 'stock' else 'JJ'
+    raw = remote.call('tdx_indicator_select', {'message': query, 'rang': rang})
     market_map = {'1': 'SH', '0': 'SZ', '2': 'BJ'}
     data = []
     for source, units in tables(raw):
@@ -606,7 +644,11 @@ def _tdx_batch_cross_section(remote, scope, call):
 
 
 def _choice_universe(remote, scope, call):
-    market = 'A股（包括当前上市、暂停上市和已退市股票）' if scope == 'stock' else '可转债（包括当前上市和历史已摘牌转债）'
+    market = {
+        'stock': 'A股（包括当前上市、暂停上市和已退市股票）',
+        'convertible_bond': '可转债（包括当前上市和历史已摘牌转债）',
+        'etf': 'ETF基金（包括当前上市和历史已退市ETF）',
+    }[scope]
     question = (f'查询全部{market}名单。返回逐证券完整表，每行包含证券代码、证券简称、上市日期、退市或摘牌日期；'
                 '不要只给当前上市证券，不要只返回前若干条。若无法提供历史证券或日期，请明确说明。')
     raw = remote.call('mx_stocks_screener', {'query': question})
@@ -697,6 +739,17 @@ def _akshare_universe(sdk, scope, call):
                        universe_complete=complete, current_complete=bool(data) and exchange_ok == 4,
                        conflicts=[], notes=notes, upstream='AKShare 交易所证券名单')
 
+    if scope == 'etf':
+        part = records(sdk.fund_etf_category_sina(symbol='ETF基金'))
+        raw['fund_etf_category_sina'] = {'count': len(part), 'sample': part[:3]}
+        for item in part:
+            add_row(item.get('代码'), item.get('名称'))
+        notes.append('AKShare 新浪 ETF 列表覆盖全部当前在市 ETF，不含上市/退市日期与已退市 ETF。')
+        data = sorted(merged.values(), key=lambda row: row['symbol'])
+        return _result(data, raw, 'native_full', bool(data), truncated=False,
+                       universe_complete=False, current_complete=bool(data),
+                       conflicts=[], notes=notes, upstream='AKShare fund_etf_category_sina')
+
     # Convertible bonds
     upstream = 'AKShare bond_zh_cov'
     try:
@@ -719,7 +772,7 @@ def _akshare_universe(sdk, scope, call):
 
 
 def _tdx_universe(remote, scope, call):
-    if scope != 'stock':
+    if scope not in {'stock', 'etf'}:
         raise MarketUnsupported('通达信 MCP tdx_screener 不支持可转债全市场名单')
     from .parsing import markdown_rows
     market_map = {'1': 'SH', '0': 'SZ', '2': 'BJ'}
@@ -727,8 +780,10 @@ def _tdx_universe(remote, scope, call):
     raw_pages = []
     total_reported = None
     page_size = 500
+    msg = '全部A股' if scope == 'stock' else '全部ETF'
+    rang = 'AG' if scope == 'stock' else 'JJ'
     for page in range(1, 21):
-        raw = remote.call('tdx_screener', {'message': '全部A股', 'rang': 'AG', 'pageNo': page, 'pageSize': page_size})
+        raw = remote.call('tdx_screener', {'message': msg, 'rang': rang, 'pageNo': page, 'pageSize': page_size})
         text = '\n'.join(c.get('text', '') for c in (raw.get('content') or []) if isinstance(c, dict))
         raw_pages.append({'page': page, 'length': len(text), 'head': text[:200]})
         if total_reported is None:
@@ -742,7 +797,7 @@ def _tdx_universe(remote, scope, call):
             code = str(row.get('sec_code') or '').strip()
             mkt = market_map.get(str(row.get('market') or '').strip())
             symbol = normalize_symbol(f'{code}.{mkt}' if mkt and code else code)
-            if not symbol or not symbol_matches_scope(symbol, 'stock'):
+            if not symbol or not symbol_matches_scope(symbol, scope):
                 continue
             merged[symbol] = {
                 'symbol': symbol,
@@ -756,7 +811,8 @@ def _tdx_universe(remote, scope, call):
             break
     data = sorted(merged.values(), key=lambda row: row['symbol'])
     current_complete = bool(data) and (total_reported is None or len(data) >= total_reported)
-    notes = ['通达信 MCP tdx_screener 返回当前在市 A 股名单，不含上市日期、退市日期及已退市证券。']
+    kind_label = 'A 股' if scope == 'stock' else 'ETF'
+    notes = [f'通达信 MCP tdx_screener 返回当前在市 {kind_label} 名单，不含上市日期、退市日期及已退市证券。']
     return _result(data, raw_pages, 'native_paged', current_complete,
                    truncated=not current_complete, source_reported_rows=total_reported or len(data),
                    universe_complete=False, current_complete=current_complete,
@@ -822,8 +878,8 @@ def _add_ifind_rows(merged, rows, scope):
             continue
         merged[symbol] = {
             'symbol': symbol,
-            'name': pick(row, ('股票简称', '债券简称', '代码简称', '证券简称', '简称', 'name')),
-            'list_date': next((d for k in ('新股上市日期', '上市日期', 'list_date') if (d := norm_date(row.get(k)))), None),
+            'name': pick(row, ('股票简称', '债券简称', '基金简称', '代码简称', '证券简称', '简称', 'name')),
+            'list_date': next((d for k in ('新股上市日期', '基金@上市日期', '上市日期', 'list_date') if (d := norm_date(row.get(k)))), None),
             'delist_date': next((d for k in ('退市日期', '摘牌日期', 'delist_date') if (d := norm_date(row.get(k)))), None),
         }
 
@@ -832,6 +888,24 @@ def _ifind_universe(remote, scope, call):
     import time
     merged = {}
     notes = []
+    if scope == 'etf':
+        raw = remote.call('search_securities', {'market': '基金', 'query': '全部上市ETF基金代码、简称、上市日期'})
+        reported, csv_url, _ = _extract_ifind_payload(raw)
+        csv_rows = None
+        if csv_url:
+            csv_rows = _fetch_ifind_csv(csv_url)
+            _add_ifind_rows(merged, csv_rows, scope)
+            notes.append(f'已通过 iFinD 官方导出 CSV 获取全量 ETF 记录（原始 {len(csv_rows)} 行，标准 ETF 代码 {len(merged)} 只）。')
+        else:
+            _add_ifind_rows(merged, [row for row, _ in tables(raw)], scope)
+        data = sorted(merged.values(), key=lambda row: row['symbol'])
+        full_fetched = bool(csv_rows is not None and data)
+        return _result(data, {'csv_url': csv_url, 'csv_row_count': len(csv_rows) if csv_rows is not None else 0, 'raw': raw},
+                       'csv_export' if csv_rows is not None else 'partial_mcp', full_fetched,
+                       truncated=not full_fetched, source_reported_rows=reported or len(data),
+                       universe_complete=False, current_complete=full_fetched,
+                       conflicts=[], notes=notes, upstream='iFinD MCP search_securities (基金 CSV 导出)')
+
     if scope == 'convertible_bond':
         raw = remote.call('market_statistics', {'market': '债券', 'query': '全部上市可转债代码、简称、上市日期、摘牌日期'})
         reported, csv_url, _ = _extract_ifind_payload(raw)
@@ -914,8 +988,7 @@ def _filter_search_candidates(rows, query, scope, limit):
         symbol = normalize_symbol(row.get('symbol'))
         if not symbol:
             continue
-        is_cb = bool(re.fullmatch(r'(?:11\d{4}\.SH|12\d{4}\.SZ)', symbol))
-        row_scope = 'convertible_bond' if is_cb else 'stock'
+        row_scope = 'convertible_bond' if is_cb_symbol(symbol) else ('etf' if is_etf_symbol(symbol) else 'stock')
         if scope != 'all' and row_scope != scope:
             continue
         name = (row.get('name') or '').strip() or None
@@ -964,7 +1037,7 @@ def _tushare_search_securities(sdk, scope, call):
     query = call['query']
     limit = int(call.get('limit') or 20)
     include_delisted = bool(call.get('include_delisted'))
-    scopes = ['stock', 'convertible_bond'] if scope == 'all' else [scope]
+    scopes = ['stock', 'convertible_bond', 'etf'] if scope == 'all' else [scope]
     candidates = []
     raw = {}
     for sc in scopes:
@@ -979,6 +1052,19 @@ def _tushare_search_securities(sdk, scope, call):
                         'list_date': norm_date(item.get('list_date')),
                         'delist_date': norm_date(item.get('delist_date')),
                     })
+        elif sc == 'etf':
+            statuses = ('L', 'D') if include_delisted else ('L',)
+            for st in statuses:
+                part = records(sdk.etf_basic(list_status=st, fields='ts_code,csname,extname,list_date'))
+                raw[f'etf_{st}'] = len(part)
+                for item in part:
+                    aliases = [item['extname']] if item.get('extname') and item.get('extname') != item.get('csname') else []
+                    candidates.append({
+                        'symbol': item.get('ts_code'), 'name': item.get('csname'),
+                        'list_date': norm_date(item.get('list_date')),
+                        'delist_date': 'delisted' if st == 'D' else None,
+                        'aliases': aliases,
+                    })
         else:
             part = records(sdk.cb_basic(fields='ts_code,bond_short_name,list_date,delist_date'))
             raw['cb_basic'] = len(part)
@@ -991,14 +1077,14 @@ def _tushare_search_securities(sdk, scope, call):
                     'delist_date': norm_date(item.get('delist_date')),
                 })
     matched, total = _filter_search_candidates(candidates, query, scope, limit)
-    return _result(matched, raw, 'directory_search', True, total_matches=total, upstream='Tushare stock_basic / cb_basic')
+    return _result(matched, raw, 'directory_search', True, total_matches=total, upstream='Tushare stock_basic / cb_basic / etf_basic')
 
 
 def _akshare_search_securities(sdk, scope, call):
     query = call['query']
     limit = int(call.get('limit') or 20)
     include_delisted = bool(call.get('include_delisted'))
-    scopes = ['stock', 'convertible_bond'] if scope == 'all' else [scope]
+    scopes = ['stock', 'convertible_bond', 'etf'] if scope == 'all' else [scope]
     candidates = []
     raw = {}
     notes = []
@@ -1015,6 +1101,11 @@ def _akshare_search_securities(sdk, scope, call):
                 for item in part:
                     candidates.append({'symbol': item.get('code'), 'name': item.get('name'),
                                        'list_date': None, 'delist_date': None})
+        elif sc == 'etf':
+            uni = _akshare_universe(sdk, 'etf', {'include_delisted': include_delisted})
+            candidates.extend(uni['data'])
+            raw['etf_universe'] = len(uni['data'])
+            notes.extend(uni.get('notes') or [])
         else:
             uni = _akshare_universe(sdk, 'convertible_bond', {'include_delisted': include_delisted})
             candidates.extend(uni['data'])
@@ -1022,7 +1113,7 @@ def _akshare_search_securities(sdk, scope, call):
             notes.extend(uni.get('notes') or [])
     matched, total = _filter_search_candidates(candidates, query, scope, limit)
     return _result(matched, raw, 'directory_search', True, total_matches=total, notes=notes,
-                   upstream='AKShare stock_info_a_code_name / bond_zh_cov')
+                   upstream='AKShare stock_info_a_code_name / bond_zh_cov / fund_etf_category_sina')
 
 
 def _wind_search_securities(remote, scope, call):
@@ -1038,6 +1129,8 @@ def _wind_search_securities(remote, scope, call):
             questions.append(f'名称包含{query}的上市A股')
         if scope in {'all', 'convertible_bond'}:
             questions.append(f'名称包含{query}的可转债')
+        if scope in {'all', 'etf'}:
+            questions.append(f'名称包含{query}的ETF基金')
     candidates = []
     raws = []
     for q in questions:
@@ -1049,7 +1142,7 @@ def _wind_search_securities(remote, scope, call):
                 continue
             candidates.append({
                 'symbol': symbol,
-                'name': pick(row, ('证券简称', '股票简称', '债券简称', '简称', 'name')),
+                'name': pick(row, ('证券简称', '股票简称', '债券简称', '基金简称', '简称', 'name')),
                 'list_date': next((d for k in ('上市日期', 'list_date') if (d := norm_date(row.get(k)))), None),
                 'delist_date': next((d for k in ('退市日期', '摘牌日期', 'delist_date') if (d := norm_date(row.get(k)))), None),
             })
@@ -1063,33 +1156,41 @@ def _tdx_search_securities(remote, scope, call):
     query = call['query'].strip()
     limit = int(call.get('limit') or 20)
     clean_query = re.sub(r'\.(?:SH|SZ|BJ)$', '', query.upper()) if _is_code_query(query) else query
-    raw = remote.call('tdx_lookup_stock', {'query': clean_query, 'range': 'AG'})
-    text = '\n'.join(c.get('text', '') for c in (raw.get('content') or []) if isinstance(c, dict))
+    ranges = ['AG', 'JJ'] if scope == 'all' else (['JJ'] if scope == 'etf' else ['AG'])
     market_map = {'1': 'SH', '0': 'SZ', '2': 'BJ'}
     candidates = []
-    blocks = re.split(r'(?m)^\s*\d+\.\s*', text)
-    for block in blocks[1:]:
-        head = re.search(r'【(\d{6})】\s*([^\n]+)', block)
-        meta = re.search(r'类型:\s*([^\|\n]+)\|\s*setcode:\s*(\d+)', block)
-        if not head or not meta:
-            continue
-        kind = meta.group(1).strip()
-        setcode = meta.group(2).strip()
-        if 'A股' not in kind or setcode not in market_map:
-            continue
-        code, name = head.group(1), head.group(2).strip()
-        alias_match = re.search(r'别名:\s*([^\n]+)', block)
-        aliases = [a.strip().rstrip('.') for a in alias_match.group(1).split(',') if a.strip()] if alias_match else []
-        candidates.append({
-            'symbol': f'{code}.{market_map[setcode]}',
-            'name': name,
-            'list_date': None,
-            'delist_date': None,
-            'aliases': aliases,
-        })
-    notes = ['通达信 MCP tdx_lookup_stock 仅支持 A 股检索，不含可转债。'] if scope == 'all' else []
-    matched, total = _filter_search_candidates(candidates, query, 'stock', limit)
-    return _result(matched, raw, 'native_search', True, total_matches=total, notes=notes,
+    raws = []
+    for rng in ranges:
+        raw = remote.call('tdx_lookup_stock', {'query': clean_query, 'range': rng})
+        raws.append({'range': rng, 'raw': raw})
+        text = '\n'.join(c.get('text', '') for c in (raw.get('content') or []) if isinstance(c, dict))
+        blocks = re.split(r'(?m)^\s*\d+\.\s*', text)
+        for block in blocks[1:]:
+            head = re.search(r'【(\d{6})】\s*([^\n]+)', block)
+            meta = re.search(r'类型:\s*([^\|\n]+)\|\s*setcode:\s*(\d+)', block)
+            if not head or not meta:
+                continue
+            kind = meta.group(1).strip()
+            setcode = meta.group(2).strip()
+            if setcode not in market_map:
+                continue
+            if rng == 'AG' and 'A股' not in kind:
+                continue
+            if rng == 'JJ' and '基金' not in kind:
+                continue
+            code, name = head.group(1), head.group(2).strip()
+            alias_match = re.search(r'别名:\s*([^\n]+)', block)
+            aliases = [a.strip().rstrip('.') for a in alias_match.group(1).split(',') if a.strip()] if alias_match else []
+            candidates.append({
+                'symbol': f'{code}.{market_map[setcode]}',
+                'name': name,
+                'list_date': None,
+                'delist_date': None,
+                'aliases': aliases,
+            })
+    notes = ['通达信 MCP tdx_lookup_stock 支持 A 股与 ETF 基金检索，不含可转债。'] if scope == 'all' else []
+    matched, total = _filter_search_candidates(candidates, query, scope if scope != 'all' else 'all', limit)
+    return _result(matched, raws, 'native_search', True, total_matches=total, notes=notes,
                    upstream='通达信 MCP tdx_lookup_stock')
 
 
@@ -1129,6 +1230,19 @@ def _ifind_search_securities(remote, scope, call):
                     'list_date': next((d for k in ('上市日期', 'list_date') if (d := norm_date(row.get(k)))), None),
                     'delist_date': next((d for k in ('摘牌日期', '退市日期', 'delist_date') if (d := norm_date(row.get(k)))), None),
                 })
+    if scope in {'all', 'etf'}:
+        raw = remote.call('search_securities', {'market': '基金', 'query': f'简称或代码包含{query}的ETF基金，返回基金代码、简称、上市日期'})
+        _extract_ifind_payload(raw)
+        raws.append({'scope': 'etf', 'raw': raw})
+        for row, _ in tables(raw):
+            symbol = symbol_for_row(row)
+            if symbol:
+                candidates.append({
+                    'symbol': symbol,
+                    'name': pick(row, ('基金简称', '证券简称', '代码简称', '简称', 'name')),
+                    'list_date': next((d for k in ('基金@上市日期', '上市日期', 'list_date') if (d := norm_date(row.get(k)))), None),
+                    'delist_date': None,
+                })
     matched, total = _filter_search_candidates(candidates, query, scope, limit)
     return _result(matched, raws, 'native_search', True, total_matches=total,
                    upstream='iFinD MCP search_securities / get_security_indicators')
@@ -1163,16 +1277,28 @@ def _choice_search_securities(remote, scope, call):
                     'list_date': next((d for k in ('上市日期', 'list_date') if (d := norm_date(row.get(k)))), None),
                     'delist_date': None,
                 })
+    if scope in {'all', 'etf'}:
+        raw = remote.call('mx_fund_finance_data', {'query': f'{query} ETF基金代码、基金简称、上市日期'})
+        raws.append({'scope': 'etf', 'raw': raw})
+        for row, _ in tables(raw):
+            symbol = symbol_for_row(row)
+            if symbol:
+                candidates.append({
+                    'symbol': symbol,
+                    'name': pick(row, ('基金简称', '证券简称', '名称', '简称', 'name')),
+                    'list_date': next((d for k in ('上市日期', 'list_date') if (d := norm_date(row.get(k)))), None),
+                    'delist_date': None,
+                })
     matched, total = _filter_search_candidates(candidates, query, scope, limit)
     return _result(matched, raws, 'native_search', True, total_matches=total,
-                   upstream='东方财富妙想 MCP mx_stocks_screener / mx_bond_finance_data')
+                   upstream='东方财富妙想 MCP mx_stocks_screener / mx_bond_finance_data / mx_fund_finance_data')
 
 
 def _scalar_daily(name, scope, call, sdk=None, remote=None):
     symbols = call.get('symbols') or []
     if len(symbols) != 1:
         raise MarketUnsupported(f'{name}仅支持逐券历史降级')
-    dataset = 'daily_prices' if scope == 'stock' else 'cb_daily'
+    dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily'}[scope]
     supported = [field for field in call['fields'] if field in FIELDS[dataset]]
     if not supported:
         supported = ['close']

@@ -43,6 +43,16 @@ async def query_convertible_bond_clauses(symbol:str,start_date:str|None=None,end
     return await core.query(core.Query(dataset='cb_clauses',symbol=symbol,start_date=start_date,end_date=end_date,fields=fields,provider=provider))
 
 @mcp.tool()
+async def query_etf_basic(symbol:str,fields:list[str]|None=None,provider:str='auto')->dict:
+    """查询 ETF 当前档案与跟踪基准（简称、全称、跟踪指数、管理人、托管人、管理/托管费率、上市/退市日期、分类等）。不接受日期或复权参数；代码如 510300.SH、159915.SZ。fields=['*'] 查询全部。"""
+    return await core.query(core.Query(dataset='etf_basic',symbol=symbol,fields=fields,provider=provider))
+
+@mcp.tool()
+async def query_etf_daily(symbol:str,start_date:str,end_date:str,fields:list[str]|None=None,provider:str='auto',adjust:str='none')->dict:
+    """查询 ETF 历史日线、复权因子、单位净值、累计净值与场内份额。支持 adjust=none/qfq/hfq；成交量统一为手，成交额统一为元，份额统一为万份。代码如 510300.SH、159915.SZ。"""
+    return await core.query(core.Query(dataset='etf_daily',symbol=symbol,start_date=start_date,end_date=end_date,fields=fields,provider=provider,adjust=adjust))
+
+@mcp.tool()
 def data_catalog(dataset:str|None=None,field:str|None=None)->dict:
     """查看数据目录。传 dataset 和可选 field 可查询字段取法、来源映射、单位转换与接口参数。"""
     return dictionary_view(dataset,field) if dataset else catalog()
@@ -58,12 +68,12 @@ async def helper_trade_calendar(start_date:str,end_date:str,exchange:str='SSE',p
 
 @mcp.tool()
 async def helper_market_symbols(scope:str,as_of_date:str|None=None,include_delisted:bool=False,provider:str='auto')->dict:
-    """辅助函数：拉取全市场 A 股(stock)或可转债(convertible_bond)代码清单（返回扁平 symbols 数组及含简称、交易所、上市/退市日期的 data 表）。支持 Tushare、AKShare、通达信、东方财富妙想、iFinD、Wind 多源探测与路由，不锁定 Tushare；截断或仅当前名单会在 coverage 中明确标注。"""
+    """辅助函数：拉取全市场 A 股(stock)、可转债(convertible_bond)或 ETF(etf)代码清单（返回扁平 symbols 数组及含简称、交易所、上市/退市日期的 data 表）。支持六家数据源探测与路由，不锁定 Tushare；截断或仅当前名单会在 coverage 中明确标注。"""
     return await run_market_symbols(MarketSymbolsRequest(scope=scope,as_of_date=as_of_date,include_delisted=include_delisted,provider=provider))
 
 @mcp.tool()
 async def helper_search_securities(query:str|None=None,queries:list[str]|None=None,scope:str='all',limit:int=20,include_delisted:bool=False,provider:str='auto')->dict:
-    """辅助函数：双向搜索 A 股与可转债（名称/简称搜代码，或代码搜名称）。支持单关键词 query，或传 queries=['贵州茅台','平安银行'] 一次并发批量解析。scope 可选 all（默认）、stock、convertible_bond。"""
+    """辅助函数：双向搜索 A 股、可转债与 ETF（名称/简称搜代码，或代码搜名称）。支持单关键词 query，或传 queries=['贵州茅台','沪深300ETF'] 一次并发批量解析。scope 可选 all（默认）、stock、convertible_bond、etf。"""
     return await run_search_securities(SearchSecuritiesRequest(query=query,queries=queries,scope=scope,limit=limit,include_delisted=include_delisted,provider=provider))
 
 @mcp.tool()
@@ -73,12 +83,12 @@ def helper_capabilities()->dict:
 
 @mcp.tool()
 async def query_market_cross_section(scope:str,date:str,symbols:list[str]|None=None,fields:list[str]|None=None,adjust:str='none',provider:str='auto',sort_by:str|None=None,order:str='asc',top_n:int|None=None,include_capabilities:bool=False)->dict:
-    """多券/全市场截面数据：取指定日期多个券（省略 symbols 为全市场）的一个或多个指标。scope 为 stock 或 convertible_bond；fields 支持 open/high/low/close/volume/amount/turnover_rate/pre_close/pct_change。返回二维表（index=codes, columns=fields）及本地 csv_path 与 describe；超过 50 行仅返回前 50 行预览。需要能力矩阵时调 market_panel_capabilities 或传 include_capabilities=true。"""
+    """多券/全市场截面数据：取指定日期多个券（省略 symbols 为全市场）的一个或多个指标。scope 为 stock、convertible_bond 或 etf；fields 支持 open/high/low/close/volume/amount/turnover_rate/pre_close/pct_change。返回二维表（index=codes, columns=fields）及本地 csv_path 与 describe；超过 50 行仅返回前 50 行预览。需要能力矩阵时调 market_panel_capabilities 或传 include_capabilities=true。"""
     return await market_cross_section(CrossSectionRequest(scope=scope,date=date,symbols=symbols,fields=fields,adjust=adjust,provider=provider,sort_by=sort_by,order=order,top_n=top_n,include_capabilities=include_capabilities))
 
 @mcp.tool()
 async def query_market_time_series(scope:str,start_date:str,end_date:str,field:str='close',frequency:str='daily',symbols:list[str]|None=None,adjust:str='none',provider:str='auto',include_capabilities:bool=False)->dict:
-    """多券/全市场时序数据：取日期区间（frequency 支持 daily/weekly/monthly）多个券（省略 symbols 为全市场）的单个指标。scope 为 stock 或 convertible_bond；field 支持 open/high/low/close/volume/amount/turnover_rate/pre_close/pct_change。返回二维表（index=dates, columns=codes）及本地 csv_path 与 describe；超过 50 行仅返回前 50 行预览。"""
+    """多券/全市场时序数据：取日期区间（frequency 支持 daily/weekly/monthly）多个券（省略 symbols 为全市场）的单个指标。scope 为 stock、convertible_bond 或 etf；field 支持 open/high/low/close/volume/amount/turnover_rate/pre_close/pct_change。返回二维表（index=dates, columns=codes）及本地 csv_path 与 describe；超过 50 行仅返回前 50 行预览。"""
     return await market_time_series(TimeSeriesRequest(scope=scope,start_date=start_date,end_date=end_date,field=field,frequency=frequency,symbols=symbols,adjust=adjust,provider=provider,include_capabilities=include_capabilities))
 
 @mcp.tool()

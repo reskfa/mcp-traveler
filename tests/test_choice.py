@@ -21,7 +21,7 @@ def remote(payload):
 def test_builtin_dictionary_has_choice_on_every_field():
     builtin=json.loads(dictionary.PATH.read_text())
     assert 'choice' in builtin['providers']
-    assert {ds:len(g['fields']) for ds,g in builtin['datasets'].items()}=={'daily_prices':7,'valuations':17,'financials':169,'technical_indicators':401,'basic_info':56,'cb_basic':21,'cb_daily':19,'cb_clauses':12}
+    assert {ds:len(g['fields']) for ds,g in builtin['datasets'].items()}=={'daily_prices':7,'valuations':17,'financials':169,'technical_indicators':401,'basic_info':56,'cb_basic':21,'cb_daily':19,'cb_clauses':12,'etf_basic':18,'etf_daily':15}
     assert builtin['recipes']['choice_technical']['method']=='mx_ashare_finance_data'
     assert builtin['datasets']['valuations']['fields']['volume_ratio']['sources']['choice']
     assert builtin['datasets']['financials']['fields']['current_ratio']['sources']['choice']

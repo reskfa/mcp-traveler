@@ -74,6 +74,10 @@ def indicator_dates(obj):
 
 
 def execute_recipe(rid,recipe,bindings,q,sdk,remote):
+    if recipe.get('handler')=='etf':
+        from .etf import fetch
+        res=fetch(recipe,bindings,q,sdk,remote)
+        return res['data'],res['raw']
     if recipe.get('handler')=='convertible_bond_akshare':
         from .convertible_akshare import fetch
         return fetch(recipe,bindings,q,sdk,remote)

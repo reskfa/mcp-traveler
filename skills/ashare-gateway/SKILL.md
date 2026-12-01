@@ -1,6 +1,6 @@
 ---
 name: ashare-gateway
-description: 通过羊毛伞 MCP 查询 A 股与可转债数据；字典未命中时先探索上游能力，保存成功取法并复用。
+description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典未命中时先探索上游能力，保存成功取法并复用。
 ---
 
 # 羊毛伞 MCP
@@ -16,7 +16,9 @@ description: 通过羊毛伞 MCP 查询 A 股与可转债数据；字典未命�
 5. **由 Agent 汇总口径并决定入库**：收到 `explore_field` 对比包后，横向比较各家来源的列名、单位、数值与口径差异，自行判断或请用户拍板；确认后调用 `save_explored_field(exploration_id, label, sources=[...])`，**一次将一家或多家来源同时写入个人字典**，后续走常规查询自动补齐复用。
 6. 回答注明实际来源、日期和单位，保留缺值。查看 `coverage` 与完整结果路径，不把前100行预览、搜索片段或保存成功说成已经取全。市场探索响应不裁100行，但仍须看上游总数与截断证据；基本信息当前档案不能冒充历史时点资料。
 
-可转债与股票分开：代码如 `113050.SH`、`123001.SZ`。用 `cb_basic` 搜当前档案，`cb_daily` 搜历史行情与估值，`cb_clauses` 搜条款公告事件。未知指标或名单直接用 `explore_field(..., scope="convertible_bond")`，不拿股票估值或财务接口试可转债。个人取法按证券类型保存，不能跨市场套用。条款公告日期不是历史时点状态，当前转股价和余额也不能回填历史。
+可转债与股票、ETF 分开：
+- 可转债代码如 `113050.SH`、`123001.SZ`。用 `cb_basic` 搜当前档案，`cb_daily` 搜历史行情与估值，`cb_clauses` 搜条款公告事件。未知指标用 `explore_field(..., scope="convertible_bond")`。
+- ETF 代码如 `510300.SH`、`588000.SH`、`159915.SZ`。用 `query_etf_basic` 查档案与跟踪基准（管理人、托管人、管理/托管费率、跟踪指数等），用 `query_etf_daily` 查历史日线（支持前/后复权）、复权因子、单位净值、累计净值与场内份额；多券/全市场截面、时序、代码列表与搜索均支持 `scope="etf"`；未知 ETF 指标直接用 `explore_field(..., scope="etf")`（自动路由至妙想基金接口、iFinD 基金市场、通达信 `JJ` 市场及 Tushare/AKShare ETF 接口）。
 
 ## 工具
 
@@ -42,6 +44,8 @@ description: 通过羊毛伞 MCP 查询 A 股与可转债数据；字典未命�
 | `query_convertible_bond_basic` | 可转债基本信息当前档案 |
 | `query_convertible_bond_daily` | 可转债日期区间行情及估值 |
 | `query_convertible_bond_clauses` | 可转债条款公告事件，不重建历史状态 |
+| `query_etf_basic` | ETF 基本档案与跟踪基准（简称、跟踪指数、管理/托管人、费率、上市/退市日） |
+| `query_etf_daily` | ETF 历史日线（支持前/后复权）、复权因子、单位净值、累计净值与场内份额 |
 | `query_basic_info` | 公司档案、名称历史、行业与板块 |
 | `query_daily_prices` | 日期区间内的日线与复权 |
 | `query_valuations` | 指定交易日估值，省略日期查最新 |

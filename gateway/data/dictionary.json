@@ -31910,6 +31910,1590 @@
           }
         }
       }
+    },
+    "etf_basic": {
+      "label": "ETF 基本档案与跟踪基准",
+      "date_semantics": "当前档案快照（含跟踪指数、管理人、托管人、管理/托管费率与上市/退市日期），不接受历史时点或复权参数。",
+      "default_fields": [
+        "name",
+        "index_code",
+        "index_name",
+        "mgr_name",
+        "list_date",
+        "mgt_fee",
+        "custod_fee",
+        "etf_type"
+      ],
+      "fields": {
+        "name": {
+          "label": "ETF简称",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "ETF 证券简称（交易简称）",
+          "aliases": [
+            "基金简称",
+            "证券简称",
+            "简称",
+            "csname"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "csname",
+                  "name"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare etf_basic.csname / fund_basic.name"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_basic",
+                "columns": [
+                  "名称"
+                ],
+                "source_unit": "文本",
+                "note": "AKShare 新浪 ETF 列表"
+              }
+            ],
+            "wind": [
+              {
+                "recipe": "wind_etf_basic",
+                "columns": [
+                  "证券简称",
+                  "基金简称"
+                ],
+                "source_unit": "文本",
+                "note": "Wind get_stock_basicinfo"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_basic",
+                "columns": [
+                  "基金简称",
+                  "证券简称"
+                ],
+                "source_unit": "文本",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [
+              {
+                "recipe": "tdx_etf_basic",
+                "columns": [
+                  "name"
+                ],
+                "source_unit": "文本",
+                "note": "通达信 K 线标题简称"
+              }
+            ],
+            "choice": [
+              {
+                "recipe": "choice_etf_basic",
+                "columns": [
+                  "基金简称"
+                ],
+                "source_unit": "文本",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "extname": {
+          "label": "扩位简称",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "交易所公布的 ETF 扩位简称",
+          "aliases": [
+            "基金扩位简称"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "extname"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare etf_basic.extname"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "full_name": {
+          "label": "基金全称",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "ETF 基金中文全称",
+          "aliases": [
+            "ETF全称",
+            "全称",
+            "cname"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "cname"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare etf_basic.cname"
+              }
+            ],
+            "akshare": [],
+            "wind": [
+              {
+                "recipe": "wind_etf_basic",
+                "columns": [
+                  "基金全称"
+                ],
+                "source_unit": "文本",
+                "note": "Wind get_stock_basicinfo"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_basic",
+                "columns": [
+                  "基金全称"
+                ],
+                "source_unit": "文本",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_basic",
+                "columns": [
+                  "基金全称"
+                ],
+                "source_unit": "文本",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "index_code": {
+          "label": "跟踪指数代码",
+          "unit": "代码",
+          "data_type": "string",
+          "description": "ETF 跟踪标的指数代码",
+          "aliases": [
+            "标的指数代码",
+            "基准指数代码"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "index_code"
+                ],
+                "source_unit": "代码",
+                "note": "Tushare etf_basic.index_code"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "index_name": {
+          "label": "跟踪指数名称",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "ETF 跟踪标的指数中文名称",
+          "aliases": [
+            "跟踪指数",
+            "标的指数"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "index_name"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare etf_basic.index_name"
+              }
+            ],
+            "akshare": [],
+            "wind": [
+              {
+                "recipe": "wind_etf_basic",
+                "columns": [
+                  "跟踪指数名称"
+                ],
+                "source_unit": "文本",
+                "note": "Wind get_stock_basicinfo"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_basic",
+                "columns": [
+                  "跟踪指数名称"
+                ],
+                "source_unit": "文本",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_basic",
+                "columns": [
+                  "跟踪指数名称"
+                ],
+                "source_unit": "文本",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "etf_type": {
+          "label": "ETF类别",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "境内/跨境等 ETF 分类",
+          "aliases": [
+            "跨境类型"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "etf_type"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare etf_basic.etf_type"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "fund_type": {
+          "label": "基金类型",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "股票型/债券型/货币型/商品型等",
+          "aliases": [
+            "资产类型"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "fund_type"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare fund_basic.fund_type"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "invest_type": {
+          "label": "投资风格",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "被动指数型/增强指数型等投资风格",
+          "aliases": [
+            "投资类型"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "invest_type"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare fund_basic.invest_type"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "exchange": {
+          "label": "交易所",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "上市交易所（SH/SZ）",
+          "aliases": [
+            "上市交易所"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "exchange"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare etf_basic.exchange"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_basic",
+                "columns": [
+                  "exchange"
+                ],
+                "source_unit": "文本",
+                "note": "由代码后缀推导"
+              }
+            ],
+            "wind": [],
+            "ifind": [],
+            "tdx": [
+              {
+                "recipe": "tdx_etf_basic",
+                "columns": [
+                  "exchange"
+                ],
+                "source_unit": "文本",
+                "note": "由代码后缀推导"
+              }
+            ],
+            "choice": []
+          }
+        },
+        "list_status": {
+          "label": "上市状态",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "L 在市 / D 退市 / P 暂停",
+          "aliases": [
+            "状态"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "list_status"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare etf_basic.list_status"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_basic",
+                "columns": [
+                  "list_status"
+                ],
+                "source_unit": "文本",
+                "note": "在市列表默认 L"
+              }
+            ],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "setup_date": {
+          "label": "成立日期",
+          "unit": "日期",
+          "data_type": "string",
+          "description": "基金设立/成立日期（YYYY-MM-DD）",
+          "aliases": [
+            "基金成立日",
+            "设立日期",
+            "found_date"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "setup_date",
+                  "found_date"
+                ],
+                "source_unit": "日期",
+                "note": "Tushare etf_basic.setup_date"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_basic",
+                "columns": [
+                  "基金成立日"
+                ],
+                "source_unit": "日期",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_basic",
+                "columns": [
+                  "基金成立日"
+                ],
+                "source_unit": "日期",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "list_date": {
+          "label": "上市日期",
+          "unit": "日期",
+          "data_type": "string",
+          "description": "交易所上市交易日期（YYYY-MM-DD）",
+          "aliases": [
+            "上市日"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "list_date"
+                ],
+                "source_unit": "日期",
+                "note": "Tushare etf_basic.list_date"
+              }
+            ],
+            "akshare": [],
+            "wind": [
+              {
+                "recipe": "wind_etf_basic",
+                "columns": [
+                  "上市日期"
+                ],
+                "source_unit": "日期",
+                "note": "Wind get_stock_basicinfo"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_basic",
+                "columns": [
+                  "上市日期"
+                ],
+                "source_unit": "日期",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_basic",
+                "columns": [
+                  "上市日期"
+                ],
+                "source_unit": "日期",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "delist_date": {
+          "label": "退市日期",
+          "unit": "日期",
+          "data_type": "string",
+          "description": "终止上市/退市日期（在市为空）",
+          "aliases": [
+            "摘牌日期"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "delist_date"
+                ],
+                "source_unit": "日期",
+                "note": "Tushare fund_basic.delist_date"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "mgr_name": {
+          "label": "基金管理人",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "基金管理公司名称",
+          "aliases": [
+            "管理人",
+            "基金公司",
+            "management"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "mgr_name",
+                  "management"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare etf_basic.mgr_name"
+              }
+            ],
+            "akshare": [],
+            "wind": [
+              {
+                "recipe": "wind_etf_basic",
+                "columns": [
+                  "基金管理人"
+                ],
+                "source_unit": "文本",
+                "note": "Wind get_stock_basicinfo"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_basic",
+                "columns": [
+                  "基金管理人"
+                ],
+                "source_unit": "文本",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_basic",
+                "columns": [
+                  "基金管理人"
+                ],
+                "source_unit": "文本",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "custod_name": {
+          "label": "基金托管人",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "基金托管银行名称",
+          "aliases": [
+            "托管人",
+            "custodian"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "custod_name",
+                  "custodian"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare etf_basic.custod_name"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_basic",
+                "columns": [
+                  "基金托管人"
+                ],
+                "source_unit": "文本",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_basic",
+                "columns": [
+                  "基金托管人"
+                ],
+                "source_unit": "文本",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "mgt_fee": {
+          "label": "管理费率",
+          "unit": "%",
+          "data_type": "number",
+          "description": "年化基金管理费率（百分数，如 0.15 表示 0.15%）",
+          "aliases": [
+            "基金管理费率",
+            "m_fee"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "mgt_fee",
+                  "m_fee"
+                ],
+                "source_unit": "%",
+                "note": "Tushare etf_basic.mgt_fee"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_basic",
+                "columns": [
+                  "管理费率"
+                ],
+                "source_unit": "%",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_basic",
+                "columns": [
+                  "管理费率"
+                ],
+                "source_unit": "%",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "custod_fee": {
+          "label": "托管费率",
+          "unit": "%",
+          "data_type": "number",
+          "description": "年化基金托管费率（百分数，如 0.05 表示 0.05%）",
+          "aliases": [
+            "基金托管费率",
+            "c_fee"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "c_fee"
+                ],
+                "source_unit": "%",
+                "note": "Tushare fund_basic.c_fee"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_basic",
+                "columns": [
+                  "托管费率"
+                ],
+                "source_unit": "%",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_basic",
+                "columns": [
+                  "托管费率"
+                ],
+                "source_unit": "%",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "benchmark": {
+          "label": "业绩比较基准",
+          "unit": "文本",
+          "data_type": "string",
+          "description": "基金合同载明的业绩比较基准",
+          "aliases": [
+            "比较基准"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_basic",
+                "columns": [
+                  "benchmark"
+                ],
+                "source_unit": "文本",
+                "note": "Tushare fund_basic.benchmark"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        }
+      }
+    },
+    "etf_daily": {
+      "label": "ETF 历史日线与净值份额",
+      "date_semantics": "按交易日/净值日返回历史行情（支持不复权/前复权/后复权）、单位净值、累计净值与场内份额；成交量统一为手，成交额统一为元，份额统一为万份。",
+      "default_fields": [
+        "open",
+        "high",
+        "low",
+        "close",
+        "pct_change",
+        "volume",
+        "amount",
+        "unit_nav",
+        "fund_share"
+      ],
+      "fields": {
+        "open": {
+          "label": "开盘价",
+          "unit": "元",
+          "data_type": "number",
+          "description": "ETF 交易日开盘价（支持不复权/前复权/后复权）",
+          "aliases": [
+            "今开",
+            "开盘"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "open"
+                ],
+                "source_unit": "元",
+                "note": "Tushare fund_daily (开盘价)"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_daily",
+                "columns": [
+                  "open"
+                ],
+                "source_unit": "元",
+                "note": "AKShare fund_etf_hist_em / sina (开盘价)"
+              }
+            ],
+            "wind": [
+              {
+                "recipe": "wind_etf_daily",
+                "columns": [
+                  "open"
+                ],
+                "source_unit": "元",
+                "note": "Wind get_stock_kline (开盘价)"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "open"
+                ],
+                "source_unit": "元",
+                "note": "iFinD 基金市场指标 (开盘价)"
+              }
+            ],
+            "tdx": [
+              {
+                "recipe": "tdx_etf_daily",
+                "columns": [
+                  "open"
+                ],
+                "source_unit": "元",
+                "note": "通达信 tdx_kline (开盘价)"
+              }
+            ],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "open"
+                ],
+                "source_unit": "元",
+                "note": "妙想 mx_fund_finance_data (开盘价)"
+              }
+            ]
+          }
+        },
+        "high": {
+          "label": "最高价",
+          "unit": "元",
+          "data_type": "number",
+          "description": "ETF 交易日最高价",
+          "aliases": [
+            "最高"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "high"
+                ],
+                "source_unit": "元",
+                "note": "Tushare fund_daily (最高价)"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_daily",
+                "columns": [
+                  "high"
+                ],
+                "source_unit": "元",
+                "note": "AKShare fund_etf_hist_em / sina (最高价)"
+              }
+            ],
+            "wind": [
+              {
+                "recipe": "wind_etf_daily",
+                "columns": [
+                  "high"
+                ],
+                "source_unit": "元",
+                "note": "Wind get_stock_kline (最高价)"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "high"
+                ],
+                "source_unit": "元",
+                "note": "iFinD 基金市场指标 (最高价)"
+              }
+            ],
+            "tdx": [
+              {
+                "recipe": "tdx_etf_daily",
+                "columns": [
+                  "high"
+                ],
+                "source_unit": "元",
+                "note": "通达信 tdx_kline (最高价)"
+              }
+            ],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "high"
+                ],
+                "source_unit": "元",
+                "note": "妙想 mx_fund_finance_data (最高价)"
+              }
+            ]
+          }
+        },
+        "low": {
+          "label": "最低价",
+          "unit": "元",
+          "data_type": "number",
+          "description": "ETF 交易日最低价",
+          "aliases": [
+            "最低"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "low"
+                ],
+                "source_unit": "元",
+                "note": "Tushare fund_daily (最低价)"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_daily",
+                "columns": [
+                  "low"
+                ],
+                "source_unit": "元",
+                "note": "AKShare fund_etf_hist_em / sina (最低价)"
+              }
+            ],
+            "wind": [
+              {
+                "recipe": "wind_etf_daily",
+                "columns": [
+                  "low"
+                ],
+                "source_unit": "元",
+                "note": "Wind get_stock_kline (最低价)"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "low"
+                ],
+                "source_unit": "元",
+                "note": "iFinD 基金市场指标 (最低价)"
+              }
+            ],
+            "tdx": [
+              {
+                "recipe": "tdx_etf_daily",
+                "columns": [
+                  "low"
+                ],
+                "source_unit": "元",
+                "note": "通达信 tdx_kline (最低价)"
+              }
+            ],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "low"
+                ],
+                "source_unit": "元",
+                "note": "妙想 mx_fund_finance_data (最低价)"
+              }
+            ]
+          }
+        },
+        "close": {
+          "label": "收盘价",
+          "unit": "元",
+          "data_type": "number",
+          "description": "ETF 交易日收盘价",
+          "aliases": [
+            "收盘"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "close"
+                ],
+                "source_unit": "元",
+                "note": "Tushare fund_daily (收盘价)"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_daily",
+                "columns": [
+                  "close"
+                ],
+                "source_unit": "元",
+                "note": "AKShare fund_etf_hist_em / sina (收盘价)"
+              }
+            ],
+            "wind": [
+              {
+                "recipe": "wind_etf_daily",
+                "columns": [
+                  "close"
+                ],
+                "source_unit": "元",
+                "note": "Wind get_stock_kline (收盘价)"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "close"
+                ],
+                "source_unit": "元",
+                "note": "iFinD 基金市场指标 (收盘价)"
+              }
+            ],
+            "tdx": [
+              {
+                "recipe": "tdx_etf_daily",
+                "columns": [
+                  "close"
+                ],
+                "source_unit": "元",
+                "note": "通达信 tdx_kline (收盘价)"
+              }
+            ],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "close"
+                ],
+                "source_unit": "元",
+                "note": "妙想 mx_fund_finance_data (收盘价)"
+              }
+            ]
+          }
+        },
+        "pre_close": {
+          "label": "昨收盘价",
+          "unit": "元",
+          "data_type": "number",
+          "description": "前一交易日收盘价",
+          "aliases": [
+            "前收盘",
+            "昨收"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "pre_close"
+                ],
+                "source_unit": "元",
+                "note": "Tushare fund_daily.pre_close"
+              }
+            ],
+            "akshare": [],
+            "wind": [
+              {
+                "recipe": "wind_etf_daily",
+                "columns": [
+                  "PRE_CLOSE"
+                ],
+                "source_unit": "元",
+                "note": "Wind get_stock_kline"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "前收盘价"
+                ],
+                "source_unit": "元",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "前收盘价"
+                ],
+                "source_unit": "元",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "change": {
+          "label": "涨跌额",
+          "unit": "元",
+          "data_type": "number",
+          "description": "较前收盘价的涨跌额",
+          "aliases": [
+            "涨跌"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "change"
+                ],
+                "source_unit": "元",
+                "note": "Tushare fund_daily.change"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_daily",
+                "columns": [
+                  "涨跌额"
+                ],
+                "source_unit": "元",
+                "note": "AKShare fund_etf_hist_em"
+              }
+            ],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "pct_change": {
+          "label": "涨跌幅",
+          "unit": "%",
+          "data_type": "number",
+          "description": "交易日涨跌幅（百分数）",
+          "aliases": [
+            "日涨跌幅",
+            "pct_chg"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "pct_chg"
+                ],
+                "source_unit": "%",
+                "note": "Tushare fund_daily (涨跌幅)"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_daily",
+                "columns": [
+                  "pct_chg"
+                ],
+                "source_unit": "%",
+                "note": "AKShare fund_etf_hist_em / sina (涨跌幅)"
+              }
+            ],
+            "wind": [
+              {
+                "recipe": "wind_etf_daily",
+                "columns": [
+                  "pct_chg"
+                ],
+                "source_unit": "%",
+                "note": "Wind get_stock_kline (涨跌幅)"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "pct_chg"
+                ],
+                "source_unit": "%",
+                "note": "iFinD 基金市场指标 (涨跌幅)"
+              }
+            ],
+            "tdx": [
+              {
+                "recipe": "tdx_etf_daily",
+                "columns": [
+                  "pct_chg"
+                ],
+                "source_unit": "%",
+                "note": "通达信 tdx_kline (涨跌幅)"
+              }
+            ],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "pct_chg"
+                ],
+                "source_unit": "%",
+                "note": "妙想 mx_fund_finance_data (涨跌幅)"
+              }
+            ]
+          }
+        },
+        "volume": {
+          "label": "成交量",
+          "unit": "手",
+          "data_type": "number",
+          "description": "成交量，统一换算为手（100 份/手）",
+          "aliases": [
+            "vol"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "vol"
+                ],
+                "source_unit": "手",
+                "note": "Tushare fund_daily (统一换算为手)"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_daily",
+                "columns": [
+                  "vol"
+                ],
+                "source_unit": "手",
+                "note": "AKShare fund_etf_hist_em / sina (统一换算为手)"
+              }
+            ],
+            "wind": [
+              {
+                "recipe": "wind_etf_daily",
+                "columns": [
+                  "vol"
+                ],
+                "source_unit": "手",
+                "note": "Wind get_stock_kline (统一换算为手)"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "vol"
+                ],
+                "source_unit": "手",
+                "note": "iFinD 基金市场指标 (统一换算为手)"
+              }
+            ],
+            "tdx": [
+              {
+                "recipe": "tdx_etf_daily",
+                "columns": [
+                  "vol"
+                ],
+                "source_unit": "手",
+                "note": "通达信 tdx_kline (统一换算为手)"
+              }
+            ],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "vol"
+                ],
+                "source_unit": "手",
+                "note": "妙想 mx_fund_finance_data (统一换算为手)"
+              }
+            ]
+          }
+        },
+        "amount": {
+          "label": "成交额",
+          "unit": "元",
+          "data_type": "number",
+          "description": "成交金额，统一换算为元（Tushare 千元已×1000）",
+          "aliases": [
+            "成交金额"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "amount"
+                ],
+                "source_unit": "元",
+                "note": "Tushare fund_daily (统一换算为元)"
+              }
+            ],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_daily",
+                "columns": [
+                  "amount"
+                ],
+                "source_unit": "元",
+                "note": "AKShare fund_etf_hist_em / sina (统一换算为元)"
+              }
+            ],
+            "wind": [
+              {
+                "recipe": "wind_etf_daily",
+                "columns": [
+                  "amount"
+                ],
+                "source_unit": "元",
+                "note": "Wind get_stock_kline (统一换算为元)"
+              }
+            ],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "amount"
+                ],
+                "source_unit": "元",
+                "note": "iFinD 基金市场指标 (统一换算为元)"
+              }
+            ],
+            "tdx": [
+              {
+                "recipe": "tdx_etf_daily",
+                "columns": [
+                  "amount"
+                ],
+                "source_unit": "元",
+                "note": "通达信 tdx_kline (统一换算为元)"
+              }
+            ],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "amount"
+                ],
+                "source_unit": "元",
+                "note": "妙想 mx_fund_finance_data (统一换算为元)"
+              }
+            ]
+          }
+        },
+        "turnover_rate": {
+          "label": "换手率",
+          "unit": "%",
+          "data_type": "number",
+          "description": "日换手率（百分数）",
+          "aliases": [
+            "日换手率"
+          ],
+          "sources": {
+            "tushare": [],
+            "akshare": [
+              {
+                "recipe": "akshare_etf_daily",
+                "columns": [
+                  "换手率"
+                ],
+                "source_unit": "%",
+                "note": "AKShare fund_etf_hist_em"
+              }
+            ],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "adj_factor": {
+          "label": "复权因子",
+          "unit": "倍数",
+          "data_type": "number",
+          "description": "ETF 历史复权因子",
+          "aliases": [
+            "基金复权因子"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "adj_factor"
+                ],
+                "source_unit": "倍数",
+                "note": "Tushare fund_adj.adj_factor"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "unit_nav": {
+          "label": "单位净值",
+          "unit": "元",
+          "data_type": "number",
+          "description": "基金份额单位净值（按净值日期对齐）",
+          "aliases": [
+            "基金单位净值",
+            "NAV"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "unit_nav"
+                ],
+                "source_unit": "元",
+                "note": "Tushare fund_nav.unit_nav"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "单位净值"
+                ],
+                "source_unit": "元",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [
+              {
+                "recipe": "tdx_etf_daily",
+                "columns": [
+                  "单位净值"
+                ],
+                "source_unit": "元",
+                "note": "通达信 tdx_indicator_select (JJ)"
+              }
+            ],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "单位净值"
+                ],
+                "source_unit": "元",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "accum_nav": {
+          "label": "累计单位净值",
+          "unit": "元",
+          "data_type": "number",
+          "description": "含历史分红的累计单位净值",
+          "aliases": [
+            "累计净值"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "accum_nav"
+                ],
+                "source_unit": "元",
+                "note": "Tushare fund_nav.accum_nav"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "累计单位净值"
+                ],
+                "source_unit": "元",
+                "note": "iFinD 基金市场指标"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "累计单位净值"
+                ],
+                "source_unit": "元",
+                "note": "妙想 mx_fund_finance_data"
+              }
+            ]
+          }
+        },
+        "adj_nav": {
+          "label": "复权单位净值",
+          "unit": "元",
+          "data_type": "number",
+          "description": "分红再投资复权单位净值",
+          "aliases": [
+            "复权净值"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "adj_nav"
+                ],
+                "source_unit": "元",
+                "note": "Tushare fund_nav.adj_nav"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [],
+            "tdx": [],
+            "choice": []
+          }
+        },
+        "fund_share": {
+          "label": "基金份额",
+          "unit": "万份",
+          "data_type": "number",
+          "description": "ETF 场内流通份额（统一换算为万份）",
+          "aliases": [
+            "流通份额",
+            "总份额",
+            "fd_share"
+          ],
+          "sources": {
+            "tushare": [
+              {
+                "recipe": "tushare_etf_daily",
+                "columns": [
+                  "fd_share"
+                ],
+                "source_unit": "万份",
+                "note": "Tushare fund_share.fd_share"
+              }
+            ],
+            "akshare": [],
+            "wind": [],
+            "ifind": [
+              {
+                "recipe": "ifind_etf_daily",
+                "columns": [
+                  "基金份额"
+                ],
+                "source_unit": "万份",
+                "note": "iFinD 基金市场指标（亿份已×10000换算为万份）"
+              }
+            ],
+            "tdx": [],
+            "choice": [
+              {
+                "recipe": "choice_etf_daily",
+                "columns": [
+                  "基金份额"
+                ],
+                "source_unit": "万份",
+                "note": "妙想 mx_fund_finance_data（统一换算为万份）"
+              }
+            ]
+          }
+        }
+      }
     }
   },
   "recipes": {
@@ -37419,6 +39003,114 @@
         "东方财富妙想 MCP 数据浏览器；日期与单位取自返回表，不从请求补写。采用来源原生口径。",
         "参数按来源默认，不映射通达信/iFinD/Tushare 分量。"
       ]
+    },
+    "tushare_etf_basic": {
+      "provider": "tushare",
+      "kind": "sdk",
+      "method": "etf_basic",
+      "handler": "etf",
+      "label": "Tushare ETF 基本档案 (etf_basic + fund_basic)",
+      "params": {},
+      "dataset": "etf_basic"
+    },
+    "akshare_etf_basic": {
+      "provider": "akshare",
+      "kind": "sdk",
+      "method": "fund_etf_category_sina",
+      "handler": "etf",
+      "label": "AKShare ETF 当前简称 (fund_etf_category_sina)",
+      "params": {},
+      "dataset": "etf_basic"
+    },
+    "wind_etf_basic": {
+      "provider": "wind",
+      "kind": "mcp",
+      "method": "get_stock_basicinfo",
+      "handler": "etf",
+      "label": "Wind ETF 基本信息",
+      "params": {},
+      "dataset": "etf_basic"
+    },
+    "ifind_etf_basic": {
+      "provider": "ifind",
+      "kind": "mcp",
+      "method": "get_security_indicators",
+      "handler": "etf",
+      "label": "iFinD ETF 基本信息 (基金)",
+      "params": {},
+      "dataset": "etf_basic"
+    },
+    "tdx_etf_basic": {
+      "provider": "tdx",
+      "kind": "mcp",
+      "method": "tdx_kline",
+      "handler": "etf",
+      "label": "通达信 ETF 当前简称",
+      "params": {},
+      "dataset": "etf_basic"
+    },
+    "choice_etf_basic": {
+      "provider": "choice",
+      "kind": "mcp",
+      "method": "mx_fund_finance_data",
+      "handler": "etf",
+      "label": "妙想 ETF 基本信息",
+      "params": {},
+      "dataset": "etf_basic"
+    },
+    "tushare_etf_daily": {
+      "provider": "tushare",
+      "kind": "sdk",
+      "method": "fund_daily",
+      "handler": "etf",
+      "label": "Tushare ETF 日线/复权/净值/份额",
+      "params": {},
+      "dataset": "etf_daily"
+    },
+    "akshare_etf_daily": {
+      "provider": "akshare",
+      "kind": "sdk",
+      "method": "fund_etf_hist_em",
+      "handler": "etf",
+      "label": "AKShare ETF 日线 (东财主源 + 新浪回退)",
+      "params": {},
+      "dataset": "etf_daily"
+    },
+    "wind_etf_daily": {
+      "provider": "wind",
+      "kind": "mcp",
+      "method": "get_stock_kline",
+      "handler": "etf",
+      "label": "Wind ETF 日K线",
+      "params": {},
+      "dataset": "etf_daily"
+    },
+    "ifind_etf_daily": {
+      "provider": "ifind",
+      "kind": "mcp",
+      "method": "get_security_indicators",
+      "handler": "etf",
+      "label": "iFinD ETF 日线/净值/份额 (基金)",
+      "params": {},
+      "dataset": "etf_daily"
+    },
+    "tdx_etf_daily": {
+      "provider": "tdx",
+      "kind": "mcp",
+      "method": "tdx_kline",
+      "handler": "etf",
+      "label": "通达信 ETF 日K线 (分页 + 基金截面)",
+      "params": {},
+      "dataset": "etf_daily"
+    },
+    "choice_etf_daily": {
+      "provider": "choice",
+      "kind": "mcp",
+      "method": "mx_fund_finance_data",
+      "handler": "etf",
+      "label": "妙想 ETF 日线/净值/份额",
+      "params": {},
+      "dataset": "etf_daily"
     }
   },
   "mapping_policy": {

@@ -28,7 +28,7 @@ from .generic_data import (
     relevance,
     runnable,
 )
-from .market_provider import normalize_symbol
+from .market_provider import is_cb_symbol, is_etf_symbol, normalize_symbol
 from .panel import PANEL_DEFAULT_ROUTE
 from .parsing import tables
 from .sdk_catalog import (
@@ -40,7 +40,7 @@ from .sdk_catalog import (
 )
 from .tabular import describe_rows, preview_notice, write_csv_and_describe
 
-Scope = Literal['stock', 'convertible_bond']
+Scope = Literal['stock', 'convertible_bond', 'etf']
 
 
 def _iso(value):
@@ -52,8 +52,12 @@ def _iso(value):
 def _infer_scope(symbol: str | None, symbols: list[str] | None, scope: Scope | None) -> Scope:
     sample = symbol or (symbols[0] if symbols else None)
     if sample:
-        is_cb = bool(re.fullmatch(r'(?:11\d{4}\.SH|12\d{4}\.SZ)', sample.upper()))
-        inferred: Scope = 'convertible_bond' if is_cb else 'stock'
+        if is_cb_symbol(sample):
+            inferred: Scope = 'convertible_bond'
+        elif is_etf_symbol(sample):
+            inferred = 'etf'
+        else:
+            inferred = 'stock'
         if scope and scope != inferred:
             raise ValueError(f'证券代码 {sample} 与 scope={scope} 不一致')
         return inferred
@@ -125,7 +129,7 @@ class ExploredSourceBinding(BaseModel):
 class SaveExploredFieldRequest(BaseModel):
     exploration_id: str = Field(pattern=r'^exp_[a-f0-9]{16}$')
     kind: Literal['metric', 'records'] = 'metric'
-    dataset: Literal['daily_prices', 'valuations', 'financials', 'basic_info', 'cb_basic', 'cb_daily', 'cb_clauses'] | None = None
+    dataset: Literal['daily_prices', 'valuations', 'financials', 'basic_info', 'cb_basic', 'cb_daily', 'cb_clauses', 'etf_basic', 'etf_daily'] | None = None
     field_id: str | None = None
     label: str = Field(min_length=1, max_length=100)
     unit: str = Field(default='未注明', max_length=40)
@@ -170,7 +174,7 @@ def _resolve_route(c: dict, req: ExploreFieldRequest) -> list[str]:
 
 
 def _build_mcp_prompt(req: ExploreFieldRequest, provider: str = '') -> str:
-    market = '可转债' if req.scope == 'convertible_bond' else 'A股'
+    market = {'stock': 'A股', 'convertible_bond': '可转债', 'etf': 'ETF基金'}[req.scope]
     mode = _query_mode(req)
     def fmt_sym(s: str) -> str:
         # TDX NLP tools expect 6-digit codes without .SH/.SZ/.BJ suffix
@@ -197,14 +201,14 @@ def _build_mcp_prompt(req: ExploreFieldRequest, provider: str = '') -> str:
 
 
 def _pick_mcp_tool(provider: str, req: ExploreFieldRequest, tools: list[dict]) -> dict | None:
-    market_hint = 'convertible_bond' if req.scope == 'convertible_bond' else 'equity'
+    market_hint = {'convertible_bond': 'convertible_bond', 'etf': 'etf', 'stock': 'equity'}[req.scope]
     mode = _query_mode(req)
     scored = []
     for t in tools:
         if not runnable(t):
             continue
         name = t.get('name', '')
-        # Never pick futures/option/summary-only tools for A-share or CB indicator queries
+        # Never pick futures/option/summary-only tools for A-share, CB or ETF indicator queries
         if re.search(r'futures|option|summary|macro|edb', name, re.I):
             continue
         score = relevance(req.request, t)
@@ -212,16 +216,28 @@ def _pick_mcp_tool(provider: str, req: ExploreFieldRequest, tools: list[dict]) -
             corpus = (name + ' ' + t.get('description', '')).lower()
             if market_hint == 'convertible_bond' and any(w in corpus for w in ('bond', '债券', '转债')):
                 score = 5.0
+            elif market_hint == 'etf' and any(w in corpus for w in ('fund', '基金', 'etf', 'indicator', 'basicinfo')):
+                score = 5.0
             elif any(w in corpus for w in ('fundamental', 'indicator', 'ashare_finance', 'screener', '基本面', '指标')):
                 score = 2.0
             else:
                 score = 0.5
         if mode != 'single':
             score = market_tool_score(score, t, market_hint, 'daily')
+            if market_hint == 'etf':
+                if re.search(r'mx_(?:ashare|bond|hk|us|macro)_', name, re.I):
+                    score = 0
+                elif re.search(r'mx_fund_finance_data|tdx_indicator_select|get_security_indicators', name, re.I):
+                    score += 50
         elif market_hint == 'convertible_bond':
             if re.search(r'mx_(?:ashare|hk|us|fund|macro)_|tdx_indicator_select|tdx_screener', name, re.I):
                 score = 0
             elif re.search(r'bond|债券|转债', name + ' ' + t.get('description', ''), re.I):
+                score += 50
+        elif market_hint == 'etf':
+            if re.search(r'mx_(?:ashare|bond|hk|us|macro)_', name, re.I):
+                score = 0
+            elif re.search(r'mx_fund_finance_data|fund|基金|etf|tdx_indicator_select|get_security_indicators', name + ' ' + t.get('description', ''), re.I):
                 score += 50
         elif market_hint == 'equity':
             if re.search(r'mx_(?:bond|hk|us|fund|macro)_', name, re.I):
@@ -240,13 +256,15 @@ def _build_mcp_args(tool: dict, req: ExploreFieldRequest, provider: str = '') ->
     nl_key = next((k for k in ('question', 'query', 'message') if k in props), 'query')
     args = {nl_key: _build_mcp_prompt(req, provider=provider)}
     if 'rang' in props:
-        args['rang'] = 'AG'
-    market_val = '债券' if req.scope == 'convertible_bond' else 'A股'
+        args['rang'] = 'JJ' if req.scope == 'etf' else 'AG'
+    market_val = {'convertible_bond': '债券', 'etf': '基金', 'stock': 'A股'}[req.scope]
     if 'market' in props:
         enum_vals = props['market'].get('enum') or []
         if enum_vals:
             if req.scope == 'convertible_bond':
                 args['market'] = '债券' if '债券' in enum_vals else enum_vals[0]
+            elif req.scope == 'etf':
+                args['market'] = '基金' if '基金' in enum_vals else enum_vals[0]
             else:
                 args['market'] = 'A股' if 'A股' in enum_vals else ('股票' if '股票' in enum_vals else enum_vals[0])
         else:
@@ -284,7 +302,7 @@ def _detect_market_truncation(req: ExploreFieldRequest, desc: dict, cov_status: 
         return False, None
     uniq = desc.get('unique_symbols') or 0
     row_count = desc.get('row_count') or 0
-    if row_count == 100 or (req.scope == 'stock' and 0 < uniq < 200) or (req.scope == 'convertible_bond' and 0 < uniq < 150):
+    if row_count == 100 or (req.scope == 'stock' and 0 < uniq < 200) or (req.scope in {'convertible_bond', 'etf'} and 0 < uniq < 150):
         return True, f'【警告】全市场请求仅返回 {uniq} 只证券（{row_count} 行），疑似被上游静默截断，切勿当作全市场完整样本！'
     return False, None
 

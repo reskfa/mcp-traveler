@@ -75,11 +75,13 @@
                 <option value="cb_basic">可转债档案与合同条款</option>
                 <option value="cb_daily">可转债日线与估值</option>
                 <option value="cb_clauses">可转债历史公告事件</option>
+                <option value="etf_basic">ETF 基本档案与跟踪基准</option>
+                <option value="etf_daily">ETF 日线与净值份额</option>
               </select>
             </label>
             <label class="query-symbol">证券代码
               <input id="symbol" value="600519.SH" required pattern="[0-9]{6}\.(SH|SZ|BJ)">
-              <small>股票如 600519.SH；可转债如 113050.SH、123001.SZ</small>
+              <small>股票如 600519.SH；可转债如 113050.SH；ETF 如 510300.SH、159915.SZ</small>
             </label>
             <div id="range" class="two query-range"><label>开始日期<input id="start" type="date" value="2025-11-03"></label><label>结束日期<input id="end" type="date" value="2025-11-05"></label></div>
             <label id="single-date" hidden>交易日<input id="value-date" type="date" value="2025-11-05"><small>清空日期查询最新可用数据</small></label>
@@ -156,6 +158,7 @@
                 <select id="helper-sym-scope">
                   <option value="stock">全市场 A 股 (stock)</option>
                   <option value="convertible_bond">全市场可转债 (convertible_bond)</option>
+                  <option value="etf">全市场 ETF (etf)</option>
                 </select>
               </label>
               <label>历史时点（可选）
@@ -184,9 +187,10 @@
               </label>
               <label>证券范围
                 <select id="helper-search-scope">
-                  <option value="all">全部（A 股 + 可转债）</option>
+                  <option value="all">全部（A 股 + 可转债 + ETF）</option>
                   <option value="stock">仅 A 股 (stock)</option>
                   <option value="convertible_bond">仅可转债 (convertible_bond)</option>
+                  <option value="etf">仅 ETF (etf)</option>
                 </select>
               </label>
               <label>返回上限
@@ -259,7 +263,7 @@
         <form id="metric-search-form">
           <label class="search-term">指标名称<input id="metric-search" type="search" placeholder="例如：营业收入 / revenue / PE" autocomplete="off"></label>
           <label>数据类别
-            <select id="metric-dataset"><option value="">全部类别</option><option value="financials">基础财务</option><option value="valuations">估值指标</option><option value="daily_prices">日线量价</option><option value="technical_indicators">技术指标</option><option value="basic_info">股票基本信息</option><option value="cb_basic">可转债档案与合同条款</option><option value="cb_daily">可转债日线与估值</option><option value="cb_clauses">可转债历史公告事件</option><option value="records">个人记录取法</option></select>
+            <select id="metric-dataset"><option value="">全部类别</option><option value="financials">基础财务</option><option value="valuations">估值指标</option><option value="daily_prices">日线量价</option><option value="technical_indicators">技术指标</option><option value="basic_info">股票基本信息</option><option value="cb_basic">可转债档案与合同条款</option><option value="cb_daily">可转债日线与估值</option><option value="cb_clauses">可转债历史公告事件</option><option value="etf_basic">ETF 基本档案与跟踪基准</option><option value="etf_daily">ETF 日线与净值份额</option><option value="records">个人记录取法</option></select>
           </label>
           <button class="primary" id="metric-search-button">搜索 <span>↗</span></button>
         </form>

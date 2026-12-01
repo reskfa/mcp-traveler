@@ -19,8 +19,8 @@ from .market import _filter_universe, _run_tasks, _settings
 from .tabular import PREVIEW_ROW_LIMIT, preview_notice, write_csv_and_describe
 
 Provider = Literal['auto', 'tushare', 'akshare', 'wind', 'ifind', 'tdx', 'choice']
-Scope = Literal['stock', 'convertible_bond']
-SearchScope = Literal['all', 'stock', 'convertible_bond']
+Scope = Literal['stock', 'convertible_bond', 'etf']
+SearchScope = Literal['all', 'stock', 'convertible_bond', 'etf']
 Exchange = Literal['SSE', 'SZSE']
 
 HELPER_CAPABILITIES = {
@@ -144,6 +144,44 @@ HELPER_CAPABILITIES = {
                     'tier': 9,
                     'tool': 'tdx_screener',
                     'summary': '不支持可转债全市场筛选（仅支持 A 股/基金/指数/港股）',
+                },
+            },
+            'etf': {
+                'tushare': {
+                    'support': 'full_historical',
+                    'tier': 0,
+                    'tool': 'etf_basic (L/D) + fund_basic',
+                    'summary': '完整在市与历史退市 ETF（1,875+ 只），含上市/退市日期，支持历史时点',
+                },
+                'akshare': {
+                    'support': 'full_current',
+                    'tier': 0,
+                    'tool': 'fund_etf_category_sina (ETF基金)',
+                    'summary': '覆盖全部当前在市 ETF（约 1,743 只），免额度，不含上市/退市日期',
+                },
+                'tdx': {
+                    'support': 'full_current',
+                    'tier': 1,
+                    'tool': 'tdx_screener (rang=JJ, 分页 500/页)',
+                    'summary': '分页拉取全部当前在市 ETF（约 1,644 只），不含上市/退市日期',
+                },
+                'ifind': {
+                    'support': 'full_current',
+                    'tier': 1,
+                    'tool': 'search_securities (market=基金, CSV 导出)',
+                    'summary': '拉取官方导出 CSV 合并当前在市 ETF（含上市日期）',
+                },
+                'choice': {
+                    'support': 'screener',
+                    'tier': 1,
+                    'tool': 'mx_stocks_screener',
+                    'summary': '自然语言全市场 ETF 筛选，受上游单次返回上限与积分影响',
+                },
+                'wind': {
+                    'support': 'unsupported',
+                    'tier': 9,
+                    'tool': 'search_stocks',
+                    'summary': '单次硬上限 100 条且无正式分页，不具备全市场名单能力（自动路由跳过）',
                 },
             },
         },

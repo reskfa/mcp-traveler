@@ -35,7 +35,7 @@ from .market_provider import MARKET_FIELDS, normalize_symbol
 from .tabular import PREVIEW_ROW_LIMIT, preview_notice, write_csv_and_describe
 
 Provider = Literal['auto', 'tushare', 'akshare', 'wind', 'ifind', 'tdx', 'choice']
-Scope = Literal['stock', 'convertible_bond']
+Scope = Literal['stock', 'convertible_bond', 'etf']
 Frequency = Literal['daily', 'weekly', 'monthly']
 
 PANEL_DEFAULT_ROUTE = ['tushare', 'choice', 'ifind', 'tdx', 'wind', 'akshare']
@@ -49,18 +49,20 @@ PANEL_CAPABILITIES = {
         'cross_section': {
             'stock': 'native_full',
             'convertible_bond': 'native_full',
-            'tool': 'daily / cb_daily (按 trade_date 一次取全市场)',
+            'etf': 'native_full',
+            'tool': 'daily / cb_daily / fund_daily (按 trade_date 一次取全市场)',
             'adjusted': True,
         },
         'time_series': {
             'stock': 'native_full',
             'convertible_bond': 'native_full',
+            'etf': 'native_full',
             'frequencies': ['daily', 'weekly', 'monthly'],
             'native_frequencies': ['daily', 'weekly', 'monthly'],
-            'tool': 'daily / cb_daily (+ 周/月频标准聚合)',
+            'tool': 'daily / cb_daily / fund_daily (+ 周/月频标准聚合)',
             'adjusted': True,
         },
-        'summary': '按交易日单次拉全市场股票或可转债，支持前/后复权与日/周/月频，最适合全市场截面与宽面板。',
+        'summary': '按交易日单次拉全市场股票、可转债或 ETF，支持前/后复权与日/周/月频，最适合全市场截面与宽面板。',
     },
     'choice': {
         'tier': 1,
@@ -70,18 +72,20 @@ PANEL_CAPABILITIES = {
         'cross_section': {
             'stock': 'native_batch',
             'convertible_bond': 'native_batch',
-            'tool': 'mx_ashare_finance_data / mx_bond_finance_data (单次最多 500 只)',
+            'etf': 'native_batch',
+            'tool': 'mx_ashare_finance_data / mx_bond_finance_data / mx_fund_finance_data (单次最多 500 只)',
             'adjusted': False,
         },
         'time_series': {
             'stock': 'native_batch',
             'convertible_bond': 'native_batch',
+            'etf': 'native_batch',
             'frequencies': ['daily', 'weekly', 'monthly'],
             'native_frequencies': ['daily'],
-            'tool': 'mx_ashare_finance_data / mx_bond_finance_data (单次最多 500 只)',
+            'tool': 'mx_ashare_finance_data / mx_bond_finance_data / mx_fund_finance_data (单次最多 500 只)',
             'adjusted': False,
         },
-        'summary': '原生支持多券批量矩阵（单次最多 500 只股票/转债），适合中大规模多券截面与时序；不复权。',
+        'summary': '原生支持多券批量矩阵（单次最多 500 只股票/转债/ETF），适合中大规模多券截面与时序；不复权。',
     },
     'ifind': {
         'tier': 1,
@@ -91,39 +95,43 @@ PANEL_CAPABILITIES = {
         'cross_section': {
             'stock': 'native_batch',
             'convertible_bond': 'native_batch',
+            'etf': 'native_batch',
             'tool': 'get_security_indicators (每批约 10 只)',
             'adjusted': False,
         },
         'time_series': {
             'stock': 'native_batch',
             'convertible_bond': 'native_batch',
+            'etf': 'native_batch',
             'frequencies': ['daily', 'weekly', 'monthly'],
             'native_frequencies': ['daily'],
             'tool': 'get_security_indicators (每批约 10 只)',
             'adjusted': False,
         },
-        'summary': '支持多券批量查询（实测 5~10 只/批稳定返回，覆盖 A 股与可转债），受账户限流与额度约束；不复权。',
+        'summary': '支持多券批量查询（实测 5~10 只/批稳定返回，覆盖 A 股、可转债与 ETF），受账户限流与额度约束；不复权。',
     },
     'tdx': {
         'tier': 2,
         'mode': 'hybrid_batch_scalar',
-        'mode_label': 'A股截面多券批量 / 时序单券轮询',
+        'mode_label': 'A股/ETF截面多券批量 / 时序单券轮询',
         'batch_limit': 10,
         'cross_section': {
             'stock': 'native_batch',
             'convertible_bond': 'scalar',
-            'tool': 'tdx_indicator_select (A股多券批量) / tdx_kline (单券)',
+            'etf': 'native_batch',
+            'tool': 'tdx_indicator_select (A股/ETF多券批量) / tdx_kline (单券)',
             'adjusted': True,
         },
         'time_series': {
             'stock': 'scalar',
             'convertible_bond': 'scalar',
+            'etf': 'scalar',
             'frequencies': ['daily', 'weekly', 'monthly'],
             'native_frequencies': ['daily', 'weekly', 'monthly'],
             'tool': 'tdx_kline (单券轮询，原生支持日/周/月 K)',
             'adjusted': True,
         },
-        'summary': '单日 A 股截面支持 tdx_indicator_select 多券批量；时序与转债走 tdx_kline 单券轮询（支持复权与多周期）。',
+        'summary': '单日 A 股与 ETF 截面支持 tdx_indicator_select 多券批量；时序与转债走 tdx_kline 单券轮询（支持复权与多周期）。',
     },
     'wind': {
         'tier': 3,
@@ -133,18 +141,20 @@ PANEL_CAPABILITIES = {
         'cross_section': {
             'stock': 'scalar',
             'convertible_bond': 'scalar',
+            'etf': 'scalar',
             'tool': 'get_stock_kline (单券，不支持逗号多代码)',
             'adjusted': True,
         },
         'time_series': {
             'stock': 'scalar',
             'convertible_bond': 'scalar',
+            'etf': 'scalar',
             'frequencies': ['daily', 'weekly', 'monthly'],
             'native_frequencies': ['daily', 'weekly', 'monthly'],
             'tool': 'get_stock_kline (单券轮询，原生支持日/周/月 K)',
             'adjusted': True,
         },
-        'summary': 'get_stock_kline 实测仅接受单只证券（支持 A 股与可转债、支持日/周/月 K 与复权），多券时自动并发单券轮询。',
+        'summary': 'get_stock_kline 实测仅接受单只证券（支持 A 股、可转债与 ETF、支持日/周/月 K 与复权），多券时自动并发单券轮询。',
     },
     'akshare': {
         'tier': 3,
@@ -154,18 +164,20 @@ PANEL_CAPABILITIES = {
         'cross_section': {
             'stock': 'scalar',
             'convertible_bond': 'scalar',
-            'tool': 'stock_zh_a_hist / bond_zh_hs_cov_daily (单券，免额度)',
+            'etf': 'scalar',
+            'tool': 'stock_zh_a_hist / bond_zh_hs_cov_daily / fund_etf_hist_em (单券，免额度)',
             'adjusted': True,
         },
         'time_series': {
             'stock': 'scalar',
             'convertible_bond': 'scalar',
+            'etf': 'scalar',
             'frequencies': ['daily', 'weekly', 'monthly'],
             'native_frequencies': ['daily', 'weekly', 'monthly'],
-            'tool': 'stock_zh_a_hist / bond_zh_hs_cov_daily (单券轮询)',
+            'tool': 'stock_zh_a_hist / bond_zh_hs_cov_daily / fund_etf_hist_em (单券轮询)',
             'adjusted': True,
         },
-        'summary': '免额度但历史行情仅支持单券轮询（A 股支持复权与日/周/月频，转债日线聚合周/月频），适合中小批券池。',
+        'summary': '免额度但历史行情仅支持单券轮询（A 股与 ETF 支持复权与日/周/月频），适合中小批券池。',
     },
 }
 
@@ -432,7 +444,7 @@ async def _fetch_panel_grid(scope, kind, symbols, start_date, end_date, trade_da
     used_modes = []
     anchor_date = None
 
-    if scope == 'stock' and adjust == 'qfq':
+    if scope in {'stock', 'etf'} and adjust == 'qfq':
         today = date.today().isoformat()
         if end_date > today:
             raise ValueError('前复权需要截至当前的完整因子历史，end_date 不能晚于今天')
