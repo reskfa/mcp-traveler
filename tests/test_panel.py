@@ -46,8 +46,8 @@ def test_panel_routing_tiers():
     assert panel._panel_route(c, 'stock', 'time_series', 'auto') == expected
     assert panel._panel_route(c, 'convertible_bond', 'cross_section', 'auto') == expected
 
-    # Adjusted stock excludes non-adjusted choice/ifind while preserving exact default order
-    assert panel._panel_route(c, 'stock', 'time_series', 'auto', adjust='qfq') == ['tushare', 'tdx', 'wind', 'akshare']
+    # Adjusted stock now includes all 6 providers (choice & ifind support factor/native adjustment)
+    assert panel._panel_route(c, 'stock', 'time_series', 'auto', adjust='qfq') == expected
 
     # Custom market.panel_route override is respected
     c_custom = {'market': {'panel_route': ['choice', 'ifind', 'tushare']}}

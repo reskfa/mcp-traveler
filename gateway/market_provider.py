@@ -18,10 +18,10 @@ from .parsing import map_rows, norm_date, number, tables
 
 CAPABILITIES = {
     'tushare': {'universe': True, 'calendar': True, 'calendar_mode': 'native', 'native_full': True, 'scalar': True, 'adjusted': True},
-    'choice': {'universe': True, 'calendar': True, 'calendar_mode': 'index_derived', 'native_full': True, 'native_batch': True, 'batch_limit': 500, 'scalar': True, 'adjusted': False},
+    'choice': {'universe': True, 'calendar': True, 'calendar_mode': 'index_derived', 'native_full': True, 'native_batch': True, 'batch_limit': 500, 'scalar': True, 'adjusted': True},
     'akshare': {'universe': True, 'calendar': True, 'calendar_mode': 'native', 'scalar': True, 'adjusted': True},
     'wind': {'universe': False, 'calendar': True, 'calendar_mode': 'index_derived', 'scalar': True, 'adjusted': True},
-    'ifind': {'universe': True, 'calendar': True, 'calendar_mode': 'index_derived', 'scalar': True, 'adjusted': False},
+    'ifind': {'universe': True, 'calendar': True, 'calendar_mode': 'index_derived', 'scalar': True, 'adjusted': True},
     'tdx': {'universe': True, 'calendar': True, 'calendar_mode': 'index_derived', 'scalar': True, 'adjusted': True},
 }
 
@@ -443,13 +443,35 @@ def _custom_field(row, units, names):
     return None
 
 
+def _choice_factor_label(scope, adjust):
+    if adjust == 'qfq':
+        return '前复权因子(定点复权)' if scope == 'stock' else '复权因子(前)'
+    if adjust == 'hfq':
+        return '复权因子(后)'
+    return None
+
+
+def _is_choice_factor_key(key, adjust):
+    k = _compact_column(key)
+    if adjust == 'qfq':
+        return '前复权因子' in k or ('复权因子' in k and '前' in k)
+    if adjust == 'hfq':
+        return '后复权因子' in k or ('复权因子' in k and '后' in k)
+    return False
+
+
 def _choice_question(scope, call):
     market = {'stock': 'A股', 'convertible_bond': '可转债', 'etf': 'ETF基金'}[scope]
     symbols = call.get('symbols')
     entity = '全部' + market if not symbols else market + '证券' + '、'.join(symbols)
     labels = {'open': '开盘价', 'high': '最高价', 'low': '最低价', 'close': '收盘价', 'volume': '成交量',
               'amount': '成交金额', 'turnover_rate': '换手率', 'pre_close': '前收盘价', 'pct_change': '涨跌幅'}
-    fields = '、'.join(labels[field] for field in call['fields'])
+    field_list = [labels[field] for field in call['fields']]
+    adjust = call.get('adjust', 'none')
+    factor_label = _choice_factor_label(scope, adjust) if scope in {'stock', 'etf'} else None
+    if factor_label:
+        field_list.append(factor_label)
+    fields = '、'.join(field_list)
     return (f'查询{entity}在{call["start_date"]}至{call["end_date"]}的{fields}。'
             '返回逐证券逐交易日完整记录表，每行必须有证券代码和实际交易日（YYYY-MM-DD），数值保留单位。'
             '不要用摘要、统计数或前若干条样例代替完整结果；如只能返回部分数据，必须明确总数量和截断原因。')
@@ -458,14 +480,27 @@ def _choice_question(scope, call):
 def _choice_daily(remote, scope, call):
     tool = {'stock': 'mx_ashare_finance_data', 'convertible_bond': 'mx_bond_finance_data', 'etf': 'mx_fund_finance_data'}[scope]
     raw = remote.call(tool, {'query': _choice_question(scope, call)})
-    data = []
     skipped = 0
     dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily'}[scope]
     expected_dates = sorted(call.get('trade_dates') or ([call['start_date']] if call.get('start_date') == call.get('end_date') else []))
     default_date = expected_dates[0] if len(expected_dates) == 1 else None
     requested_fields = list(call['fields'])
+    adjust = call.get('adjust', 'none')
+    need_adj = adjust in {'qfq', 'hfq'} and scope in {'stock', 'etf'}
+    adj_price_fields = [f for f in ('open', 'high', 'low', 'close', 'pre_close') if f in requested_fields]
 
-    # First check for Choice native multi-security matrix sheets (either columns=symbols or items=symbols×dates).
+    # Merge all sheets by (symbol, date) so OHLC and adjustment factor sheets combine cleanly.
+    merged_rows = {}
+    factors_by_key = {}
+
+    def _put_row(sym, d, field_vals, factor_val=None):
+        entry = merged_rows.setdefault((sym, d), {'symbol': sym, 'date': d})
+        for f, v in field_vals.items():
+            if v is not None and entry.get(f) is None:
+                entry[f] = v
+        if factor_val is not None:
+            factors_by_key[(sym, d)] = factor_val
+
     text_blocks = [c.get('text', '') for c in (raw.get('content') or []) if isinstance(c, dict) and c.get('type') == 'text']
     matrix_parsed = False
     for text in text_blocks:
@@ -479,25 +514,47 @@ def _choice_daily(remote, scope, call):
             items = sheet.get('items') if isinstance(sheet, dict) else None
             if not (isinstance(cols, list) and isinstance(items, list) and cols and items):
                 continue
+            header0 = str(cols[0]).strip()
+            header0_sym = normalize_symbol(header0)
+            header0_date = norm_date(re.sub(r'[（(]日[）)]$', '', header0))
             col_syms = [normalize_symbol(h) for h in cols[1:]]
             item_syms = [normalize_symbol(it[0]) if isinstance(it, list) and it else None for it in items]
             col_dates = [norm_date(re.sub(r'[（(]日[）)]$', '', str(h).strip())) for h in cols[1:]]
-            if any(col_syms) and not any(col_dates):
-                # Cross-section sheet: columns = [label, sym1, sym2, ...], items = [[field, v1, v2, ...], ...]
+
+            if header0_sym and any(col_dates):
+                # Per-symbol multi-date sheet: columns = [sym_header, date1, date2, ...], items = [[field, v1, v2, ...], ...]
                 matrix_parsed = True
+                if not symbol_matches_scope(header0_sym, scope):
+                    skipped += 1
+                    continue
+                for col_idx, d in enumerate(col_dates, 1):
+                    if not d:
+                        continue
+                    row_map = {str(it[0]): it[col_idx] for it in items if isinstance(it, list) and col_idx < len(it)}
+                    fvals = {field: _extract_named_field(row_map, {}, field) for field in requested_fields}
+                    fac = next((number(v) for k, v in row_map.items() if need_adj and _is_choice_factor_key(k, adjust) and number(v) is not None), None)
+                    _put_row(header0_sym, d, fvals, fac)
+            elif any(col_syms) and not any(col_dates):
+                # Cross-section sheet: columns = [date_or_label, sym1, sym2, ...], items = [[field, v1, v2, ...], ...]
+                matrix_parsed = True
+                sheet_date = header0_date or default_date
                 for col_idx, sym in enumerate(col_syms, 1):
-                    if not sym or not symbol_matches_scope(sym, scope) or not default_date:
+                    if not sym or not symbol_matches_scope(sym, scope) or not sheet_date:
                         skipped += 1
                         continue
                     row_map = {str(it[0]): it[col_idx] for it in items if isinstance(it, list) and col_idx < len(it)}
-                    row = {'symbol': sym, 'date': default_date}
-                    for field in requested_fields:
-                        row[field] = _extract_named_field(row_map, {}, field)
-                    data.append(row)
-            elif any(col_dates) and any(item_syms) and len(requested_fields) == 1:
-                # Time-series sheet: columns = [label, date1, date2, ...], items = [[sym1, v1, v2, ...], ...]
+                    fvals = {field: _extract_named_field(row_map, {}, field) for field in requested_fields}
+                    fac = next((number(v) for k, v in row_map.items() if need_adj and _is_choice_factor_key(k, adjust) and number(v) is not None), None)
+                    _put_row(sym, sheet_date, fvals, fac)
+            elif any(col_dates) and any(item_syms):
+                # Single-metric time-series sheet: columns = [metric_label, date1, date2, ...], items = [[sym1, v1, v2, ...], ...]
                 matrix_parsed = True
-                field = requested_fields[0]
+                is_fac_sheet = need_adj and _is_choice_factor_key(header0, adjust)
+                matched_field = None
+                if not is_fac_sheet:
+                    matched_field = next((f for f in requested_fields if _extract_named_field({header0: '1'}, {}, f) is not None), None)
+                    if matched_field is None and len(requested_fields) == 1:
+                        matched_field = requested_fields[0]
                 for it in items:
                     if not isinstance(it, list) or not it:
                         continue
@@ -509,8 +566,12 @@ def _choice_daily(remote, scope, call):
                         if not d or col_idx >= len(it):
                             continue
                         val = number(it[col_idx])
-                        if val is not None:
-                            data.append({'symbol': sym, 'date': d, field: val})
+                        if val is None:
+                            continue
+                        if is_fac_sheet:
+                            _put_row(sym, d, {}, val)
+                        elif matched_field:
+                            _put_row(sym, d, {matched_field: val})
 
     if not matrix_parsed:
         table = tables(raw)
@@ -522,12 +583,25 @@ def _choice_daily(remote, scope, call):
                 continue
             standard = [field for field in requested_fields if field in FIELDS[dataset]]
             mapped, _ = map_rows([(source, units)], standard, symbol, dataset, bindings=None)
-            row = {'symbol': symbol, 'date': actual}
-            row.update({field: mapped[0].get(field) if mapped else None for field in standard})
+            fvals = {field: mapped[0].get(field) if mapped else None for field in standard}
             for field in requested_fields:
-                if row.get(field) is None:
-                    row[field] = _extract_named_field(source, units, field)
-            data.append(row)
+                if fvals.get(field) is None:
+                    fvals[field] = _extract_named_field(source, units, field)
+            fac = next((number(v, units.get(k, '')) for k, v in source.items() if need_adj and _is_choice_factor_key(k, adjust) and number(v, units.get(k, '')) is not None), None)
+            _put_row(symbol, actual, fvals, fac)
+
+    data = []
+    for (sym, d), row in sorted(merged_rows.items()):
+        if not any(row.get(f) is not None for f in requested_fields):
+            continue
+        if need_adj and adj_price_fields:
+            fac = factors_by_key.get((sym, d))
+            if fac is None:
+                raise RuntimeError(f'妙想 MCP 未返回 {sym} 在 {d} 的{adjust}复权因子，无法完成复权计算')
+            for pf in adj_price_fields:
+                if row.get(pf) is not None:
+                    row[pf] = round(row[pf] * fac, 6)
+        data.append(row)
     from .coverage import coverage
     cov = coverage(raw, data)
     expected_symbols = set(call.get('symbols') or [])
@@ -586,18 +660,42 @@ def _ifind_batch_daily(remote, scope, call):
     if not symbols:
         raise MarketUnsupported('iFinD 批量行情需要显式证券列表')
     fields = list(call['fields'])
+    adjust = call.get('adjust', 'none')
+    adj_price_fields = [f for f in ('open', 'high', 'low', 'close', 'pre_close') if f in fields]
     labels = {'open': '开盘价', 'high': '最高价', 'low': '最低价', 'close': '收盘价', 'volume': '成交量',
               'amount': '成交额', 'turnover_rate': '换手率', 'pre_close': '前收盘价', 'pct_change': '涨跌幅'}
-    field_text = '、'.join(labels.get(f, f) for f in fields)
+    field_list = [labels.get(f, f) for f in fields]
+    etf_need_factor = scope == 'etf' and adjust in {'qfq', 'hfq'} and bool(adj_price_fields)
+    if etf_need_factor:
+        field_list.append('基金净值复权因子')
+    field_text = '、'.join(field_list)
     sym_text = '、'.join(symbols)
     start_date, end_date = call['start_date'], call['end_date']
+    adj_suffix = ''
+    if scope == 'stock' and adjust in {'qfq', 'hfq'}:
+        adj_suffix = '（前复权）' if adjust == 'qfq' else '（后复权）'
     if start_date == end_date:
-        query = f'{sym_text} 在{start_date}的{field_text}'
+        query = f'{sym_text} 在{start_date}的{field_text}{adj_suffix}'
     else:
-        query = f'{sym_text} {start_date}至{end_date} 每日{field_text}'
+        query = f'{sym_text} {start_date}至{end_date} 每日{field_text}{adj_suffix}'
     market = {'stock': 'A股', 'convertible_bond': '债券', 'etf': '基金'}[scope]
     raw = remote.call('get_security_indicators', {'market': market, 'query': query})
     _extract_ifind_payload(raw)
+    raw_out = raw
+
+    anchor_factors = {}
+    if etf_need_factor and adjust == 'qfq':
+        anchor_raw = remote.call('get_security_indicators', {'market': '基金', 'query': f'{sym_text} 最新基金净值复权因子'})
+        _extract_ifind_payload(anchor_raw)
+        raw_out = {'daily': raw, 'anchor': anchor_raw}
+        for source, units in tables(anchor_raw):
+            sym = symbol_for_row(source)
+            if not sym:
+                continue
+            fac = next((number(v, units.get(k, '')) for k, v in source.items() if '复权因子' in str(k) and number(v, units.get(k, '')) is not None), None)
+            if fac is not None and fac > 0:
+                anchor_factors[sym] = fac
+
     data = []
     default_date = start_date if start_date == end_date else None
     for source, units in tables(raw):
@@ -610,8 +708,22 @@ def _ifind_batch_daily(remote, scope, call):
         row = {'symbol': symbol, 'date': actual}
         for field in fields:
             row[field] = _extract_named_field(source, units, field)
+        if etf_need_factor:
+            fac = next((number(v, units.get(k, '')) for k, v in source.items() if '复权因子' in str(k) and number(v, units.get(k, '')) is not None), None)
+            if fac is None:
+                raise RuntimeError(f'iFinD 未返回 {symbol} 在 {actual} 的基金净值复权因子，无法完成复权计算')
+            if adjust == 'qfq':
+                anchor = anchor_factors.get(symbol)
+                if not anchor:
+                    raise RuntimeError(f'iFinD 未返回 {symbol} 最新基金净值复权因子，无法完成前复权计算')
+                ratio = fac / anchor
+            else:
+                ratio = fac
+            for pf in adj_price_fields:
+                if row.get(pf) is not None:
+                    row[pf] = round(row[pf] * ratio, 6)
         data.append(row)
-    return _result(data, raw, 'native_batch', True, upstream='iFinD MCP get_security_indicators (批量)',
+    return _result(data, raw_out, 'native_batch', True, upstream='iFinD MCP get_security_indicators (批量)',
                    actual_trade_dates=sorted({r['date'] for r in data}))
 
 

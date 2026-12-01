@@ -413,11 +413,25 @@ def _fetch_ifind(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
 
     # etf_daily
     adjust = q.get('adjust') or 'none'
-    if adjust != 'none':
-        raise RuntimeError('iFinD ETF 日线接口暂仅支持不复权（adjust=none）')
-    query = f'{symbol} {q["start_date"]}至{q["end_date"]} 开盘价 收盘价 最高价 最低价 成交量 成交额 涨跌幅 单位净值 累计单位净值 基金份额'
+    need_adj = adjust in {'qfq', 'hfq'}
+    factor_part = ' 基金净值复权因子' if need_adj else ''
+    query = f'{symbol} {q["start_date"]}至{q["end_date"]} 开盘价 收盘价 最高价 最低价 成交量 成交额 涨跌幅 单位净值 累计单位净值 基金份额{factor_part}'
     raw = remote.call('get_security_indicators', {'market': '基金', 'query': query})
+    raw_out: Any = raw
+    anchor_factor = None
+    if adjust == 'qfq':
+        anchor_raw = remote.call('get_security_indicators', {'market': '基金', 'query': f'{symbol} 最新基金净值复权因子'})
+        raw_out = {'daily': raw, 'anchor': anchor_raw}
+        for row, units in tables(anchor_raw):
+            fac = next((number(v, units.get(k, '')) for k, v in row.items() if '复权因子' in str(k) and number(v, units.get(k, '')) is not None), None)
+            if fac is not None and fac > 0:
+                anchor_factor = fac
+                break
+        if not anchor_factor:
+            raise RuntimeError(f'iFinD 未返回 {symbol} 最新基金净值复权因子，无法完成前复权计算')
+
     by_date: dict[str, dict[str, Any]] = {}
+    factors_by_date: dict[str, float] = {}
     for row, units in tables(raw):
         d = norm_date(row.get('日期') or row.get('交易日期') or row.get('净值日期'))
         if not d or not (q['start_date'] <= d <= q['end_date']):
@@ -427,7 +441,12 @@ def _fetch_ifind(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
             if v is None or str(v).strip() in ('', '--', '-'):
                 continue
             u = units.get(k, '')
-            if '开盘价' in k:
+            if '复权因子' in k:
+                fac = number(v, u)
+                if fac is not None:
+                    factors_by_date[d] = fac
+                    entry['adj_factor'] = fac
+            elif '开盘价' in k:
                 entry['open'] = number(v, u)
             elif '最高价' in k:
                 entry['high'] = number(v, u)
@@ -449,8 +468,17 @@ def _fetch_ifind(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
                 entry['unit_nav'] = number(v, u)
             elif '基金份额' in k:
                 entry['fund_share'] = _share_to_wan(v, u or k)
+    if need_adj:
+        for d, entry in by_date.items():
+            fac = factors_by_date.get(d)
+            if fac is None:
+                raise RuntimeError(f'iFinD 未返回 {symbol} 在 {d} 的基金净值复权因子，无法完成复权计算')
+            ratio = (fac / anchor_factor) if adjust == 'qfq' else fac
+            for pf in ('open', 'high', 'low', 'close', 'pre_close'):
+                if entry.get(pf) is not None:
+                    entry[pf] = round(entry[pf] * ratio, 6)
     out = [{'symbol': symbol, 'date': d, **{f: by_date[d].get(f) for f in fields}} for d in sorted(by_date.keys())]
-    return {'data': out, 'raw': raw, 'upstream': 'iFinD get_security_indicators (基金)', 'notes': []}
+    return {'data': out, 'raw': raw_out, 'upstream': 'iFinD get_security_indicators (基金)', 'notes': []}
 
 
 # ---------------------------------------------------------------------------
@@ -600,11 +628,12 @@ def _fetch_choice(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
         return {'data': [{'symbol': symbol, 'date': None, **{f: row.get(f) for f in fields}}], 'raw': raw, 'upstream': '妙想 mx_fund_finance_data', 'notes': []}
 
     adjust = q.get('adjust') or 'none'
-    if adjust != 'none':
-        raise RuntimeError('妙想 mx_fund_finance_data 暂仅支持不复权（adjust=none）')
-    query = f'{symbol} {q["start_date"]}至{q["end_date"]} 开盘价、最高价、最低价、收盘价、成交量、成交额、涨跌幅、单位净值、累计单位净值、基金份额'
+    need_adj = adjust in {'qfq', 'hfq'}
+    factor_part = '、复权因子(前)' if adjust == 'qfq' else ('、复权因子(后)' if adjust == 'hfq' else '')
+    query = f'{symbol} {q["start_date"]}至{q["end_date"]} 开盘价、最高价、最低价、收盘价、成交量、成交额、涨跌幅、单位净值、累计单位净值、基金份额{factor_part}'
     raw = remote.call('mx_fund_finance_data', {'query': query})
     by_date: dict[str, dict[str, Any]] = {}
+    factors_by_date: dict[str, float] = {}
     for rec in _parse_choice_matrix(raw):
         d = rec.get('_date')
         if not d or not (q['start_date'] <= d <= q['end_date']):
@@ -613,7 +642,13 @@ def _fetch_choice(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
         for k, v in rec.items():
             if k.startswith('_') or v is None or str(v).strip() in ('', '--', '-'):
                 continue
-            if '开盘价' in k:
+            if '复权因子' in k:
+                fac = number(v)
+                if fac is not None:
+                    if (adjust == 'qfq' and '前' in k) or (adjust == 'hfq' and '后' in k):
+                        factors_by_date[d] = fac
+                        entry['adj_factor'] = fac
+            elif '开盘价' in k:
                 entry['open'] = number(v, '元')
             elif '最高价' in k:
                 entry['high'] = number(v, '元')
@@ -635,5 +670,13 @@ def _fetch_choice(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
                 entry['unit_nav'] = number(v, '元')
             elif '基金份额' in k:
                 entry['fund_share'] = _share_to_wan(v)
+    if need_adj:
+        for d, entry in by_date.items():
+            fac = factors_by_date.get(d)
+            if fac is None:
+                raise RuntimeError(f'妙想 mx_fund_finance_data 未返回 {symbol} 在 {d} 的{adjust}复权因子，无法完成复权计算')
+            for pf in ('open', 'high', 'low', 'close', 'pre_close'):
+                if entry.get(pf) is not None:
+                    entry[pf] = round(entry[pf] * fac, 6)
     out = [{'symbol': symbol, 'date': d, **{f: by_date[d].get(f) for f in fields}} for d in sorted(by_date.keys())]
     return {'data': out, 'raw': raw, 'upstream': '妙想 mx_fund_finance_data', 'notes': []}

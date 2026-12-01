@@ -74,7 +74,7 @@ PANEL_CAPABILITIES = {
             'convertible_bond': 'native_batch',
             'etf': 'native_batch',
             'tool': 'mx_ashare_finance_data / mx_bond_finance_data / mx_fund_finance_data (单次最多 500 只)',
-            'adjusted': False,
+            'adjusted': True,
         },
         'time_series': {
             'stock': 'native_batch',
@@ -83,9 +83,9 @@ PANEL_CAPABILITIES = {
             'frequencies': ['daily', 'weekly', 'monthly'],
             'native_frequencies': ['daily'],
             'tool': 'mx_ashare_finance_data / mx_bond_finance_data / mx_fund_finance_data (单次最多 500 只)',
-            'adjusted': False,
+            'adjusted': True,
         },
-        'summary': '原生支持多券批量矩阵（单次最多 500 只股票/转债/ETF），适合中大规模多券截面与时序；不复权。',
+        'summary': '原生支持多券批量矩阵（单次最多 500 只股票/转债/ETF）；A 股与 ETF 同次附带前/后复权因子计算精准复权（转债不复权）。',
     },
     'ifind': {
         'tier': 1,
@@ -97,7 +97,7 @@ PANEL_CAPABILITIES = {
             'convertible_bond': 'native_batch',
             'etf': 'native_batch',
             'tool': 'get_security_indicators (每批约 10 只)',
-            'adjusted': False,
+            'adjusted': True,
         },
         'time_series': {
             'stock': 'native_batch',
@@ -106,9 +106,9 @@ PANEL_CAPABILITIES = {
             'frequencies': ['daily', 'weekly', 'monthly'],
             'native_frequencies': ['daily'],
             'tool': 'get_security_indicators (每批约 10 只)',
-            'adjusted': False,
+            'adjusted': True,
         },
-        'summary': '支持多券批量查询（实测 5~10 只/批稳定返回，覆盖 A 股、可转债与 ETF），受账户限流与额度约束；不复权。',
+        'summary': '支持多券批量查询（实测 5~10 只/批稳定返回，覆盖 A 股、可转债与 ETF）；A 股原生前/后复权，ETF 通过基金净值复权因子换算前/后复权（转债不复权）。',
     },
     'tdx': {
         'tier': 2,

@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from fastapi.responses import FileResponse,JSONResponse,Response
 from fastapi.staticfiles import StaticFiles
 from mcp.server.fastmcp import FastMCP
-from . import accounts,config,core
+from . import accounts,config,core,efund,fund_skills,htbr,yingmi
 from .catalog import catalog,dictionary_view
 from .dictionary import search_metrics as find_metrics,delete_user_metric
 from .exploration import ExplorationRequest,explore,save_exploration
@@ -51,6 +51,66 @@ async def query_etf_basic(symbol:str,fields:list[str]|None=None,provider:str='au
 async def query_etf_daily(symbol:str,start_date:str,end_date:str,fields:list[str]|None=None,provider:str='auto',adjust:str='none')->dict:
     """查询 ETF 历史日线、复权因子、单位净值、累计净值与场内份额。支持 adjust=none/qfq/hfq；成交量统一为手，成交额统一为元，份额统一为万份。代码如 510300.SH、159915.SZ。"""
     return await core.query(core.Query(dataset='etf_daily',symbol=symbol,start_date=start_date,end_date=end_date,fields=fields,provider=provider,adjust=adjust))
+
+@mcp.tool()
+async def etf_search_by_stock(stock_codes:list[str],page_num:int=1,page_size:int=20,sort_by:str|None=None,sort_order:str|None=None)->dict:
+    """公募 ETF Skill（易方达 Index-Hub v3）：按 1~多只股票代码反查持有该股的 ETF 及持仓权重占比。支持 6 位代码或带 .SH/.SZ 后缀（如 ['600519']）。"""
+    return await efund.search_etf_by_stock(stock_codes=stock_codes,page_num=page_num,page_size=page_size,sort_by=sort_by,sort_order=sort_order)
+
+@mcp.tool()
+async def etf_screen_advanced(filters:dict|None=None,page_num:int=1,page_size:int=20)->dict:
+    """公募 ETF Skill（易方达 Index-Hub v3）：服务端多因子 ETF 筛选器（支持规模、PE/PB 分位、资金净流入、费率、跟踪误差、股息率等）。注意本接口规模/资金流单位为【元】。"""
+    return await efund.search_etf_advanced(filters=filters,page_num=page_num,page_size=page_size)
+
+@mcp.tool()
+async def etf_detail_and_holdings(fund_codes:list[str],include_holdings:bool=True)->dict:
+    """公募 ETF Skill（易方达 Index-Hub v3）：批量查询 ETF 深度档案（最多 20 只：规模[万元]、近5日净流入[万元]、跟踪误差、超额收益、夏普、最大回撤、联接基金）及前十大重仓股（最多 10 只）。"""
+    return await fund_skills.run_etf_detail_and_holdings(fund_skills.EtfDetailHoldingsRequest(fund_codes=fund_codes,include_holdings=include_holdings))
+
+@mcp.tool()
+async def etf_pcf_data(symbol:str,start_date:str|None=None,end_date:str|None=None,mode:str='latest',secu_code:str|list[str]|None=None,cash_substitute_sign:int|list[int]|None=None)->dict:
+    """公募 ETF Skill（华泰柏瑞聚源）：查询 ETF 申购赎回清单（PCF）。mode='latest' 查最新一期含收盘价与市值占比（etf-pr-components）；传日期区间或 mode='history' 查历史多日原始 15 列 PCF 明细（etf-pcf-data）。"""
+    return await htbr.query_etf_pcf(symbol=symbol,start_date=start_date,end_date=end_date,mode=mode,secu_code=secu_code,cash_substitute_sign=cash_substitute_sign)
+
+@mcp.tool()
+async def etf_capital_flow(symbol:str|None=None,start_date:str|None=None,end_date:str|None=None,index_cycle:int=1,unit:int=3,report:bool=False)->dict:
+    """公募 ETF Skill（华泰柏瑞聚源）：查询 ETF 资金流。省略 symbol 查全市场 ETF 净流入统计（etf-capital-flow-stats）；传 symbol 且 report=False 查单只 ETF 分层资金流；传 symbol 且 report=True 查资金报表（规模/份额/净申赎/近3/5/20/60日融资净买入）。unit: 1=元..3=万元..6=亿元。"""
+    return await htbr.query_etf_capital_flow(symbol=symbol,start_date=start_date,end_date=end_date,index_cycle=index_cycle,unit=unit,report=report)
+
+@mcp.tool()
+async def etf_margin_data(symbol:str,start_date:str|None=None,end_date:str|None=None,index_cycle:int=1,unit:int=3)->dict:
+    """公募 ETF Skill（华泰柏瑞聚源）：查询单只 ETF 融资融券明细（自动解析内码）。index_cycle: 1=日（默认）/2=周/3=月/4=季/5=年；unit: 1=元..3=万元..6=亿元。"""
+    return await htbr.query_etf_margin(symbol=symbol,start_date=start_date,end_date=end_date,index_cycle=index_cycle,unit=unit)
+
+@mcp.tool()
+async def fund_return_risk(symbols:list[str],indices:list[str]|None=None,index_cycle:list[int]|None=None,start_date:str|None=None,end_date:str|None=None)->dict:
+    """公募 ETF Skill（华泰柏瑞聚源）：查询基金/ETF 多周期收益与风险指标及同类排名（ReturnSum/MaxDD/Sharpe/Calmar/IR/AnnualReturn/AnnualVol）。"""
+    return await htbr.query_fund_return_risk(symbols=symbols,indices=indices,index_cycle=index_cycle,start_date=start_date,end_date=end_date)
+
+@mcp.tool()
+async def market_temperature(date:str|None=None)->dict:
+    """盈米基金 MCP（且慢）：查询全市场与主要指数温度计（估值水温与 L=低估/M=正常/H=高估 评级）。date 为 YYYY-MM-DD，省略默认最近交易日。"""
+    return await yingmi.query_market_temperature(date=date)
+
+@mcp.tool()
+async def fund_diagnosis(symbol:str,include_attribution:bool=False,attribution_type:str='brinson',time_period:str='LAST_YEAR')->dict:
+    """盈米基金 MCP（且慢）：单只基金/ETF 一站式诊断（风险评价、估值、盈利概率、行业分布、资产配置）；include_attribution=True 可附带股票 Brinson 或债券 Campisi 收益归因。"""
+    return await yingmi.diagnose_fund(symbol=symbol,include_attribution=include_attribution,attribution_type=attribution_type,time_period=time_period)
+
+@mcp.tool()
+async def portfolio_diagnosis(holdings:list[dict],include_correlation:bool=False)->dict:
+    """盈米基金 MCP（且慢）：基金组合全面诊断（资产配置穿透、历史回测、风险分散度与三维评分；holdings 每项含 fundCode/symbol 与 amount 持仓金额）；include_correlation=True 附带相关性矩阵。"""
+    return await yingmi.diagnose_portfolio(holdings=holdings,include_correlation=include_correlation)
+
+@mcp.tool()
+async def fund_research_content(keyword:str|None=None,kind:str='news',start_date:str|None=None,end_date:str|None=None,page:int=1,page_size:int=10)->dict:
+    """盈米基金 MCP（且慢）：投研内容搜索。kind 可选 news（财经资讯）、viewpoint（基金经理行业观点）、ai_analysis（实时 AI 资讯解读）、hot_topic（市场热点榜）、advisor（投顾专栏观点）。"""
+    return await yingmi.search_research_content(keyword=keyword,kind=kind,start_date=start_date,end_date=end_date,page=page,page_size=page_size)
+
+@mcp.tool()
+async def fund_skill_invoke(provider:str,action:str='invoke',api_id:str|None=None,path:str|None=None,tool_name:str|None=None,method:str='GET',params:dict|None=None,query:dict|None=None,body:dict|None=None)->dict:
+    """公募/财富管理扩展源通用调用入口（华泰柏瑞 htbr 67 接口 / 易方达 efund 46 接口 / 盈米 yingmi 71 工具）。传 action='catalog' 可查看对应来源全部接口清单；调华泰柏瑞传 api_id+params，调易方达传 method+path+query/body，调盈米传 tool_name+params。"""
+    return await fund_skills.run_fund_skill_invoke(fund_skills.FundSkillInvokeRequest(provider=provider,action=action,api_id=api_id,path=path,tool_name=tool_name,method=method,params=params,query=query,body=body))
 
 @mcp.tool()
 def data_catalog(dataset:str|None=None,field:str|None=None)->dict:
@@ -318,6 +378,52 @@ async def market_universe_api(request:MarketUniverseRequest):return await market
 async def market_daily_api(request:MarketDailyRequest):return await market_daily(request)
 @app.post('/api/market/returns')
 async def market_returns_api(request:MarketReturnsRequest):return await market_returns(request)
+@app.get('/api/fund-skills/catalog')
+def fund_skills_catalog_api(provider:str|None=None):return fund_skills.full_catalog(provider)
+@app.post('/api/fund-skills/etf-by-stock')
+async def fund_skills_etf_by_stock_api(request:fund_skills.EtfByStockRequest):
+    return await efund.search_etf_by_stock(stock_codes=request.stock_codes,page_num=request.page_num,page_size=request.page_size,sort_by=request.sort_by,sort_order=request.sort_order)
+@app.post('/api/fund-skills/etf-screen')
+async def fund_skills_etf_screen_api(request:fund_skills.EtfScreenRequest):
+    return await efund.search_etf_advanced(filters=request.filters,page_num=request.page_num,page_size=request.page_size)
+@app.post('/api/fund-skills/etf-detail-holdings')
+async def fund_skills_etf_detail_holdings_api(request:fund_skills.EtfDetailHoldingsRequest):
+    return await fund_skills.run_etf_detail_and_holdings(request)
+@app.post('/api/fund-skills/etf-pcf')
+async def fund_skills_etf_pcf_api(request:fund_skills.EtfPcfRequest):
+    return await htbr.query_etf_pcf(symbol=request.symbol,start_date=request.start_date,end_date=request.end_date,mode=request.mode,secu_code=request.secu_code,cash_substitute_sign=request.cash_substitute_sign)
+@app.post('/api/fund-skills/etf-capital-flow')
+async def fund_skills_etf_capital_flow_api(request:fund_skills.EtfCapitalFlowRequest):
+    return await htbr.query_etf_capital_flow(symbol=request.symbol,start_date=request.start_date,end_date=request.end_date,index_cycle=request.index_cycle,unit=request.unit,report=request.report)
+@app.post('/api/fund-skills/etf-margin')
+async def fund_skills_etf_margin_api(request:fund_skills.EtfMarginRequest):
+    return await htbr.query_etf_margin(symbol=request.symbol,start_date=request.start_date,end_date=request.end_date,index_cycle=request.index_cycle,unit=request.unit)
+@app.post('/api/fund-skills/return-risk')
+async def fund_skills_return_risk_api(request:fund_skills.FundReturnRiskRequest):
+    return await htbr.query_fund_return_risk(symbols=request.symbols,indices=request.indices,index_cycle=request.index_cycle,start_date=request.start_date,end_date=request.end_date)
+@app.post('/api/fund-skills/market-temperature')
+async def fund_skills_temperature_api(request:fund_skills.YingmiTemperatureRequest):
+    return await yingmi.query_market_temperature(date=request.date)
+@app.post('/api/fund-skills/fund-diagnosis')
+async def fund_skills_diagnosis_api(request:fund_skills.YingmiFundDiagnosisRequest):
+    return await yingmi.diagnose_fund(symbol=request.symbol,include_attribution=request.include_attribution,attribution_type=request.attribution_type,time_period=request.time_period)
+@app.post('/api/fund-skills/portfolio-diagnosis')
+async def fund_skills_portfolio_api(request:fund_skills.YingmiPortfolioDiagnosisRequest):
+    return await yingmi.diagnose_portfolio(holdings=request.holdings,include_correlation=request.include_correlation)
+@app.post('/api/fund-skills/research')
+async def fund_skills_research_api(request:fund_skills.YingmiResearchRequest):
+    return await yingmi.search_research_content(keyword=request.keyword,kind=request.kind,start_date=request.start_date,end_date=request.end_date,page=request.page,page_size=request.page_size)
+@app.post('/api/fund-skills/invoke')
+async def fund_skills_invoke_api(request:fund_skills.FundSkillInvokeRequest):
+    return await fund_skills.run_fund_skill_invoke(request)
+@app.patch('/api/extensions/{name}')
+def save_extension_api(name:str,patch:dict):
+    if name not in config.EXTENSION_PROVIDERS:raise HTTPException(404)
+    return config.save_extension_key(name,patch.get('key',''))
+@app.post('/api/extensions/{name}/test')
+async def test_extension_api(name:str):
+    if name not in config.EXTENSION_PROVIDERS:raise HTTPException(404)
+    return await fund_skills.probe_extension(name)
 @app.get('/api/results/{rid}/{kind}')
 def result(rid:str,kind:str):
     if not re.fullmatch(r'[0-9a-f]{32}',rid):raise HTTPException(404)

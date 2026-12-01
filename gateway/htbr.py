@@ -1,0 +1,515 @@
+"""华泰柏瑞 ETF Skill (`htbr-etf-skill`, 聚源底层) 客户端与高频 ETF/基金业务封装。
+
+协议要点（实测验证）：
+- Base URL: https://esa.huatai-pb.com/api/v1
+- 认证: POST /auth/token -> data.accessToken (expiresIn=86400s), 剩余 <=120s 自动续期
+- 调用: POST /business/{api_id}:invoke (Bearer Token)
+- 限流: 官方建议调用间隔 >= 3s 避免 429 RATE_LIMITED
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+import uuid
+from datetime import datetime, timedelta
+from typing import Any
+
+import httpx
+
+from . import config
+from .tabular import PREVIEW_ROW_LIMIT, describe_rows, preview_notice, write_csv_and_describe
+
+BASE_URL = 'https://esa.huatai-pb.com/api/v1'
+SKILL_ID = 'htbr-etf-skill'
+TOKEN_REFRESH_MARGIN_SECONDS = 120
+MIN_INTERVAL_SECONDS = 3.0
+DEFAULT_TIMEOUT = 30.0
+
+# 全部 67 个官方 api_id 及简要说明
+HTBR_API_CATALOG: dict[str, tuple[str, str]] = {
+    # ETF 专属
+    'etf-active-list': ('etf', '全市场在市活跃 ETF 清单'),
+    'etf-pcf-data': ('etf', '历史多日 ETF PCF 申购赎回原始成份股清单（15列，支持日期区间/现金替代标志筛选）'),
+    'etf-pr-components': ('etf', 'ETF 最新一期申购赎回成份股清单（含收盘价、涨跌幅、市值占比、序号）'),
+    'etf-pr-list': ('etf', 'ETF 申赎要素卡片（最小申赎单位、预估现金差额、成份股数量）'),
+    'etf-capital-flow': ('etf', '单只 ETF 每日分层资金流（需 .OF 后缀与 yyyyMMdd 日期）'),
+    'etf-capital-flow-stats': ('etf', '全市场 ETF 资金净流入统计（日/周/月/季/年，最长 1 年）'),
+    'etf-capital-report': ('etf', '单只 ETF 资金报表（规模、份额、净申赎、近3/5/20/60日融资净买入）'),
+    'etf-margin': ('etf', '单只 ETF 融资融券明细（默认周频，日频须传 indexCycle=1）'),
+    'etf-shares-change': ('etf', 'ETF 份额与规模变动明细'),
+    'etf-range-quote': ('etf', 'ETF 区间行情统计'),
+    'etf-earning-forecast': ('etf', 'ETF 跟踪指数盈利预测'),
+    # 基金通用
+    'fund-resolve': ('fund', '基金名称/代码/GilCode/内码精确映射'),
+    'fund-basic-info': ('fund', '基金基本档案信息'),
+    'fund-asset-size': ('fund', '基金资产规模（元）'),
+    'fund-daily-quote': ('fund', '基金日线行情'),
+    'fund-nav': ('fund', '基金净值明细'),
+    'fund-nav-change': ('fund', '基金净值涨跌幅'),
+    'fund-nav-trend': ('fund', '基金净值走势'),
+    'fund-return-risk': ('fund', '基金多周期收益与风险指标及同类排名（ReturnSum/MaxDD/Sharpe/Calmar/IR/AnnualReturn/AnnualVol）'),
+    'fund-drawdown': ('fund', '基金逐日动态回撤序列'),
+    'fund-stage-performance': ('fund', '基金阶段业绩表现'),
+    'fund-monthly-return': ('fund', '基金月度收益'),
+    'fund-quarterly-return': ('fund', '基金季度收益'),
+    'fund-yearly-return': ('fund', '基金年度收益'),
+    'fund-valuation': ('fund', '基金持仓组合加权市值与估值（PE/PB/股息率）'),
+    'fund-industry-dist': ('fund', '基金季报持仓行业分布'),
+    'fund-industry-concentration': ('fund', '基金行业集中度'),
+    'fund-holding-detail': ('fund', '基金重仓股持仓明细'),
+    'fund-dividend-history': ('fund', '基金分红历史'),
+    'fund-rate': ('fund', '基金申赎与运作费率'),
+    'fund-fin-indicator': ('fund', '基金财务指标'),
+    'fund-index-related': ('fund', '基金关联跟踪指数映射'),
+    'fund-company-funds': ('fund', '基金公司旗下基金列表'),
+    'company-resolve': ('fund', '基金公司名称/编号解析'),
+    # 指数
+    'index-resolve': ('index', '指数代码/名称精确解析'),
+    'index-basic-info': ('index', '指数基本信息'),
+    'index-constituents': ('index', '指数成份股与权重'),
+    'index-daily-quote': ('index', '指数日线行情'),
+    'index-range-quote': ('index', '指数区间行情'),
+    'index-multi-period-quote': ('index', '指数多周期涨跌幅'),
+    'index-performance-trend': ('index', '指数业绩走势'),
+    'index-return-risk': ('index', '指数收益与风险指标'),
+    'index-value-analysis': ('index', '指数估值分析（PE/PB 及历史分位）'),
+    'index-pe-bands': ('index', '指数 PE 估值带'),
+    'index-industry-dist': ('index', '指数行业分布'),
+    'index-capital-flow': ('index', '指数资金流向'),
+    'index-margin': ('index', '指数融资融券'),
+    # 基金经理
+    'fund-manager-resolve': ('manager', '基金经理姓名/编号解析'),
+    'fund-manager-info': ('manager', '基金经理基本信息'),
+    'fund-manager-experience': ('manager', '基金经理履历'),
+    'fund-manager-history': ('manager', '基金经理历任基金'),
+    'fund-manager-scale': ('manager', '基金经理在管规模'),
+    'fund-manager-products-income': ('manager', '基金经理在管产品收益'),
+    'fund-manager-risk-return': ('manager', '基金经理风险收益指标'),
+    'fund-manager-revenue-statis': ('manager', '基金经理收益统计'),
+    'fund-manager-stage-revenue': ('manager', '基金经理阶段收益'),
+    'fund-manager-stage-revenue-rank': ('manager', '基金经理阶段收益排名'),
+    'fund-manager-fund-position': ('manager', '基金经理大类资产配置'),
+    'fund-manager-position-detail': ('manager', '基金经理重仓股明细'),
+    'fund-manager-stock-concentration': ('manager', '基金经理持股集中度'),
+    'fund-manager-bond-concentration': ('manager', '基金经理持债集中度'),
+    'fund-manager-industry-fixed': ('manager', '基金经理行业配置（固定分类）'),
+    'fund-manager-industry-regular': ('manager', '基金经理行业配置（申万/中信）'),
+    'fund-manager-concept-position': ('manager', '基金经理概念持仓'),
+    'fund-manager-tag': ('manager', '基金经理标签'),
+    'fund-manager-image': ('manager', '基金经理画像'),
+    'fund-manager-viewpoint': ('manager', '基金经理定期报告观点'),
+}
+
+_UNIT_LABELS = {
+    1: '元',
+    2: '千元',
+    3: '万元',
+    4: '百万元',
+    5: '千万元',
+    6: '亿元',
+    7: '十亿元',
+}
+_CYCLE_LABELS = {1: '日', 2: '周', 3: '月', 4: '季', 5: '年'}
+
+_token_lock = asyncio.Lock()
+_rate_lock = asyncio.Lock()
+_token_cache: dict[str, Any] = {'token': None, 'expires_at': 0.0, 'api_key_hash': ''}
+_last_call_monotonic: float = 0.0
+_inner_code_cache: dict[str, str] = {}
+
+
+def _api_key() -> str:
+    key = config.secrets().get('HTBR_API_KEY', '').strip()
+    if not key or '填写' in key:
+        raise ValueError('未配置华泰柏瑞 HTBR_API_KEY，请在 .env 或数据源配置中填写')
+    return key
+
+
+def _norm_code6(symbol: str) -> str:
+    raw = str(symbol or '').strip().upper()
+    m = re.match(r'^(\d{6})(?:\.(?:SH|SZ|OF|BJ))?$', raw)
+    if not m:
+        raise ValueError(f'无效基金/ETF 代码：{symbol}（应为 6 位代码如 510300 或 510300.SH）')
+    return m.group(1)
+
+
+def _norm_date_dash(value: str | None) -> str | None:
+    if not value:
+        return None
+    s = str(value).strip()
+    if re.fullmatch(r'\d{8}', s):
+        return f'{s[:4]}-{s[4:6]}-{s[6:8]}'
+    if re.fullmatch(r'\d{4}-\d{2}-\d{2}', s):
+        return s
+    raise ValueError(f'日期格式应为 YYYY-MM-DD：{value}')
+
+
+def _norm_date_compact(value: str | None) -> str | None:
+    d = _norm_date_dash(value)
+    return d.replace('-', '') if d else None
+
+
+async def _respect_rate_limit() -> None:
+    global _last_call_monotonic
+    if MIN_INTERVAL_SECONDS <= 0:
+        return
+    async with _rate_lock:
+        now = time.monotonic()
+        wait = MIN_INTERVAL_SECONDS - (now - _last_call_monotonic)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _last_call_monotonic = time.monotonic()
+
+
+async def _get_access_token(force_refresh: bool = False) -> str:
+    key = _api_key()
+    key_tag = f'{len(key)}:{key[-4:]}'
+    async with _token_lock:
+        now = time.time()
+        if (
+            not force_refresh
+            and _token_cache['token']
+            and _token_cache['api_key_hash'] == key_tag
+            and _token_cache['expires_at'] - now > TOKEN_REFRESH_MARGIN_SECONDS
+        ):
+            return str(_token_cache['token'])
+
+        payload = {
+            'apiKey': key,
+            'skillId': SKILL_ID,
+            'nonce': uuid.uuid4().hex,
+            'timestamp': int(now),
+        }
+        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
+            resp = await client.post(f'{BASE_URL}/auth/token', json=payload)
+        if resp.status_code != 200:
+            raise RuntimeError(config.redact(f'华泰柏瑞鉴权失败 HTTP {resp.status_code}: {resp.text[:240]}'))
+        body = resp.json()
+        data = body.get('data') if isinstance(body, dict) else None
+        token = data.get('accessToken') if isinstance(data, dict) else None
+        if not token:
+            raise RuntimeError(config.redact(f'华泰柏瑞鉴权未返回 accessToken: {str(body)[:240]}'))
+        expires_in = int(data.get('expiresIn') or 86400)
+        _token_cache['token'] = token
+        _token_cache['expires_at'] = time.time() + expires_in
+        _token_cache['api_key_hash'] = key_tag
+        return str(token)
+
+
+def _extract_rows(data: Any) -> list[dict] | None:
+    if isinstance(data, list) and (not data or isinstance(data[0], dict)):
+        return data
+    if isinstance(data, dict):
+        for k in ('records', 'list', 'items', 'rows', 'data', 'candidates'):
+            v = data.get(k)
+            if isinstance(v, list) and (not v or isinstance(v[0], dict)):
+                return v
+    return None
+
+
+def _package_response(
+    api_id: str,
+    raw_body: dict[str, Any],
+    *,
+    meta: dict[str, Any] | None = None,
+    unit_note: str | None = None,
+) -> dict[str, Any]:
+    data = raw_body.get('data')
+    rows = _extract_rows(data)
+    out: dict[str, Any] = {
+        'provider': 'htbr',
+        'api_id': api_id,
+        'data_source': raw_body.get('dataSource') or (data.get('dataSource') if isinstance(data, dict) else None),
+        'status': 'ok',
+    }
+    if unit_note:
+        out['unit_note'] = unit_note
+    if meta:
+        out['meta'] = meta
+
+    if rows is not None:
+        total = len(rows)
+        out['row_count'] = total
+        if isinstance(data, dict):
+            extra = {k: v for k, v in data.items() if k not in ('records', 'list', 'items', 'rows', 'data')}
+            if extra:
+                out['summary'] = extra
+        if total > PREVIEW_ROW_LIMIT:
+            rid = uuid.uuid4().hex
+            csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/results' / f'{rid}.csv')
+            out['data'] = rows[:PREVIEW_ROW_LIMIT]
+            out['truncated'] = True
+            out['csv_path'] = csv_path
+            out['describe'] = desc
+            out['notice'] = preview_notice(PREVIEW_ROW_LIMIT, total, csv_path)
+        else:
+            out['data'] = rows
+            out['truncated'] = False
+            out['describe'] = describe_rows(rows)
+    else:
+        out['data'] = data
+    return config.redact(out)
+
+
+async def invoke(api_id: str, params: dict[str, Any] | None = None, *, unit_note: str | None = None) -> dict[str, Any]:
+    api_id = str(api_id or '').strip()
+    if api_id not in HTBR_API_CATALOG:
+        raise ValueError(f'不支持的华泰柏瑞接口：{api_id}（可先调用 fund_skill_invoke(provider="htbr", action="catalog") 查看全部 67 个接口）')
+    body_params = {k: v for k, v in (params or {}).items() if v is not None}
+
+    async def _do_call(force_refresh: bool = False) -> httpx.Response:
+        token = await _get_access_token(force_refresh=force_refresh)
+        await _respect_rate_limit()
+        headers = {
+            'Authorization': f'Bearer {token}',
+            'Content-Type': 'application/json',
+        }
+        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
+            return await client.post(f'{BASE_URL}/business/{api_id}:invoke', headers=headers, json=body_params)
+
+    resp = await _do_call(force_refresh=False)
+    if resp.status_code == 401:
+        resp = await _do_call(force_refresh=True)
+
+    if resp.status_code != 200:
+        raise RuntimeError(config.redact(f'华泰柏瑞 {api_id} 调用失败 HTTP {resp.status_code}: {resp.text[:300]}'))
+
+    parsed = resp.json()
+    if isinstance(parsed, dict) and parsed.get('success') is False:
+        code = parsed.get('code') or parsed.get('errorCode') or ''
+        msg = parsed.get('message') or parsed.get('errorMessage') or str(parsed)[:200]
+        if str(code).upper() == 'NO_DATA':
+            return {
+                'provider': 'htbr',
+                'api_id': api_id,
+                'status': 'empty',
+                'row_count': 0,
+                'data': [],
+                'message': msg,
+            }
+        raise RuntimeError(config.redact(f'华泰柏瑞 {api_id} 返回错误 ({code}): {msg}'))
+
+    return _package_response(api_id, parsed if isinstance(parsed, dict) else {'data': parsed}, unit_note=unit_note)
+
+
+async def resolve_inner_code(symbol: str) -> str:
+    code6 = _norm_code6(symbol)
+    if code6 in _inner_code_cache:
+        return _inner_code_cache[code6]
+    res = await invoke('fund-resolve', {'secuCode': code6})
+    rows = res.get('data') if isinstance(res.get('data'), list) else []
+    if not rows:
+        raise ValueError(f'华泰柏瑞 fund-resolve 未找到代码 {code6} 对应的基金内码')
+    # 优先精确匹配 secuCode == code6 的候选
+    chosen = next((r for r in rows if str(r.get('secuCode') or '').strip() == code6), rows[0])
+    inner = str(chosen.get('innerCode') or '').strip()
+    if not inner:
+        raise ValueError(f'华泰柏瑞 fund-resolve 返回中缺少 innerCode: {chosen}')
+    _inner_code_cache[code6] = inner
+    return inner
+
+
+async def query_etf_pcf(
+    symbol: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    mode: str = 'latest',
+    secu_code: str | list[str] | None = None,
+    cash_substitute_sign: int | list[int] | None = None,
+) -> dict[str, Any]:
+    code6 = _norm_code6(symbol)
+    use_history = mode == 'history' or any(x is not None for x in (start_date, end_date, secu_code, cash_substitute_sign))
+    if not use_history:
+        inner = await resolve_inner_code(code6)
+        res = await invoke(
+            'etf-pr-components',
+            {'fundObject': [inner]},
+            unit_note='最新一期申赎清单（含收盘价、涨跌幅、市值占比、序号）',
+        )
+        res['symbol'] = code6
+        res['inner_code'] = inner
+        res['mode'] = 'latest'
+        return res
+
+    params: dict[str, Any] = {'fundCode': code6}
+    if start_date:
+        params['beginDate'] = _norm_date_dash(start_date)
+    if end_date:
+        params['endDate'] = _norm_date_dash(end_date)
+    if secu_code is not None:
+        params['secuCode'] = secu_code
+    if cash_substitute_sign is not None:
+        params['cashSubstituteSign'] = cash_substitute_sign
+    res = await invoke(
+        'etf-pcf-data',
+        params,
+        unit_note='历史多日原始 PCF 清单（15列源表字段，cashSubstituteSign: 1=允许,2=必须,3=禁止,4=退补）',
+    )
+    res['symbol'] = code6
+    res['mode'] = 'history'
+    return res
+
+
+async def query_etf_capital_flow(
+    symbol: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    index_cycle: int = 1,
+    unit: int = 3,
+    report: bool = False,
+) -> dict[str, Any]:
+    if unit not in _UNIT_LABELS:
+        raise ValueError('unit 取值须为 1~7（1=元, 2=千, 3=万, 4=百万, 5=千万, 6=亿, 7=十亿）')
+    if index_cycle not in _CYCLE_LABELS:
+        raise ValueError('index_cycle 取值须为 1~5（1=日, 2=周, 3=月, 4=季, 5=年）')
+
+    if not symbol:
+        params: dict[str, Any] = {'indexCycle': index_cycle, 'unit': unit}
+        if start_date:
+            params['beginDate'] = _norm_date_dash(start_date)
+        if end_date:
+            params['endDate'] = _norm_date_dash(end_date)
+        return await invoke(
+            'etf-capital-flow-stats',
+            params,
+            unit_note=f'全市场 ETF 资金净流入统计（周期={_CYCLE_LABELS[index_cycle]}，金额单位={_UNIT_LABELS[unit]}）',
+        )
+
+    code6 = _norm_code6(symbol)
+    if report:
+        inner = await resolve_inner_code(code6)
+        params = {'innerCode': inner, 'unit': unit}
+        if start_date:
+            params['beginDate'] = _norm_date_dash(start_date)
+        if end_date:
+            params['endDate'] = _norm_date_dash(end_date)
+        res = await invoke(
+            'etf-capital-report',
+            params,
+            unit_note=f'单只 ETF 资金报表（规模/份额/净申赎/融资净买入单位={_UNIT_LABELS[unit]}）',
+        )
+        res['symbol'] = code6
+        res['inner_code'] = inner
+        return res
+
+    # etf-capital-flow 要求 .OF 后缀与 yyyyMMdd 必填日期
+    end_d = _norm_date_compact(end_date) or datetime.now().strftime('%Y%m%d')
+    start_d = _norm_date_compact(start_date) or (datetime.strptime(end_d, '%Y%m%d') - timedelta(days=30)).strftime('%Y%m%d')
+    res = await invoke(
+        'etf-capital-flow',
+        {'fundCode': f'{code6}.OF', 'beginDate': start_d, 'endDate': end_d},
+        unit_note='单只 ETF 每日分层资金流（自动转换为 .OF 后缀与 yyyyMMdd）',
+    )
+    res['symbol'] = code6
+    return res
+
+
+async def query_etf_margin(
+    symbol: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    index_cycle: int = 1,
+    unit: int = 3,
+) -> dict[str, Any]:
+    if unit not in _UNIT_LABELS:
+        raise ValueError('unit 取值须为 1~7')
+    if index_cycle not in _CYCLE_LABELS:
+        raise ValueError('index_cycle 取值须为 1~5（1=日, 2=周, 3=月, 4=季, 5=年）')
+    code6 = _norm_code6(symbol)
+    inner = await resolve_inner_code(code6)
+    params: dict[str, Any] = {'innerCode': inner, 'indexCycle': index_cycle, 'unit': unit}
+    if start_date:
+        params['beginDate'] = _norm_date_dash(start_date)
+    if end_date:
+        params['endDate'] = _norm_date_dash(end_date)
+    res = await invoke(
+        'etf-margin',
+        params,
+        unit_note=f'单只 ETF 融资融券明细（周期={_CYCLE_LABELS[index_cycle]}，金额/数量单位={_UNIT_LABELS[unit]}）',
+    )
+    res['symbol'] = code6
+    res['inner_code'] = inner
+    return res
+
+
+async def query_fund_return_risk(
+    symbols: list[str],
+    indices: list[str] | None = None,
+    index_cycle: list[int] | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    if not symbols:
+        raise ValueError('symbols 不能为空')
+    codes = [_norm_code6(s) for s in symbols]
+    params: dict[str, Any] = {'secuCodes': codes}
+    if indices:
+        params['indices'] = list(indices)
+    if index_cycle:
+        params['indexCycle'] = [int(c) for c in index_cycle]
+    if start_date:
+        params['beginDate'] = _norm_date_dash(start_date)
+    if end_date:
+        params['endDate'] = _norm_date_dash(end_date)
+    res = await invoke(
+        'fund-return-risk',
+        params,
+        unit_note='基金/ETF 多周期收益与风险指标及同类排名（ReturnSum/MaxDD/Sharpe/Calmar/IR/AnnualReturn/AnnualVol）',
+    )
+    res['symbols'] = codes
+    return res
+
+
+async def query_fund_valuation(
+    symbol: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    code6 = _norm_code6(symbol)
+    inner = await resolve_inner_code(code6)
+    params: dict[str, Any] = {'innerCode': inner}
+    if start_date:
+        params['beginDate'] = _norm_date_dash(start_date)
+    if end_date:
+        params['endDate'] = _norm_date_dash(end_date)
+    res = await invoke(
+        'fund-valuation',
+        params,
+        unit_note='基金持仓组合加权市值（亿元）与 PE/PB/股息率',
+    )
+    res['symbol'] = code6
+    res['inner_code'] = inner
+    return res
+
+
+async def probe() -> dict[str, Any]:
+    t0 = time.monotonic()
+    try:
+        token = await _get_access_token(force_refresh=True)
+        return {
+            'provider': 'htbr',
+            'ok': bool(token),
+            'latency_ms': int((time.monotonic() - t0) * 1000),
+            'message': '华泰柏瑞鉴权成功（accessToken 已获取）',
+        }
+    except Exception as exc:
+        return {
+            'provider': 'htbr',
+            'ok': False,
+            'latency_ms': int((time.monotonic() - t0) * 1000),
+            'error': config.redact(str(exc)),
+        }
+
+
+def catalog() -> dict[str, Any]:
+    return {
+        'provider': 'htbr',
+        'label': '华泰柏瑞 ETF Skill',
+        'base_url': BASE_URL,
+        'count': len(HTBR_API_CATALOG),
+        'apis': [
+            {'api_id': k, 'domain': domain, 'description': desc}
+            for k, (domain, desc) in HTBR_API_CATALOG.items()
+        ],
+    }

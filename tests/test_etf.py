@@ -207,3 +207,69 @@ def test_panel_and_helper_etf_validation():
 
     with pytest.raises(ValueError):
         panel.CrossSectionRequest(scope='etf', date='2025-11-05', symbols=['600519.SH'])
+
+
+def test_choice_and_ifind_adjusted_batch_and_panel():
+    assert panel.PANEL_CAPABILITIES['choice']['cross_section']['adjusted'] is True
+    assert panel.PANEL_CAPABILITIES['choice']['time_series']['adjusted'] is True
+    assert panel.PANEL_CAPABILITIES['ifind']['cross_section']['adjusted'] is True
+    assert panel.PANEL_CAPABILITIES['ifind']['time_series']['adjusted'] is True
+
+    # Choice batch ETF qfq: two sheets (factors + prices) merged by (symbol, date)
+    class FakeChoiceEtfRemote:
+        def call(self, tool, args):
+            assert tool == 'mx_fund_finance_data'
+            assert '复权因子(前)' in args['query']
+            return {'content': [{'type': 'text', 'text': json.dumps({'data': [
+                {
+                    'columns': ['华泰柏瑞沪深300ETF(510300.SH)', '2024-01-02'],
+                    'items': [['复权因子(前)', '0.9332']],
+                },
+                {
+                    'columns': ['华泰柏瑞沪深300ETF(510300.SH)', '2024-01-02'],
+                    'items': [['收盘价', '3.453元'], ['开盘价', '3.502元']],
+                },
+            ]})}]}
+
+    r_ce = market_provider._choice_daily(
+        FakeChoiceEtfRemote(), 'etf',
+        {'symbols': ['510300.SH'], 'start_date': '2024-01-02', 'end_date': '2024-01-02', 'fields': ['open', 'close'], 'adjust': 'qfq'},
+    )
+    assert len(r_ce['data']) == 1
+    assert r_ce['data'][0]['close'] == pytest.approx(3.453 * 0.9332, rel=1e-5)
+    assert r_ce['data'][0]['open'] == pytest.approx(3.502 * 0.9332, rel=1e-5)
+
+    # iFinD batch A-share qfq: query carries （前复权）
+    class FakeIfindStockRemote:
+        def call(self, tool, args):
+            assert args['market'] == 'A股'
+            assert '（前复权）' in args['query']
+            return {'content': [{'text': json.dumps({'code': 1, 'data': {'answer': (
+                '|证券代码|日期|收盘价|\n|---|---|---|\n|600519.SH|20240102|1531.2251|'
+            )}})}]}
+
+    r_is = market_provider._ifind_batch_daily(
+        FakeIfindStockRemote(), 'stock',
+        {'symbols': ['600519.SH'], 'start_date': '2024-01-02', 'end_date': '2024-01-02', 'fields': ['close'], 'adjust': 'qfq'},
+    )
+    assert r_is['data'][0]['close'] == pytest.approx(1531.2251)
+
+    # iFinD batch ETF qfq: daily factor / latest anchor factor
+    class FakeIfindEtfRemote:
+        def call(self, tool, args):
+            assert args['market'] == '基金'
+            if '最新基金净值复权因子' in args['query']:
+                return {'content': [{'text': json.dumps({'code': 1, 'data': {'answer': (
+                    '|证券代码|基金净值复权因子|\n|---|---|\n|510300.SH|0.4699|'
+                )}})}]}
+            assert '基金净值复权因子' in args['query']
+            return {'content': [{'text': json.dumps({'code': 1, 'data': {'answer': (
+                '|证券代码|日期|收盘价（单位：元）|基金净值复权因子|\n|---|---|---|---|\n|510300.SH|20240102|3.453|0.4385|'
+            )}})}]}
+
+    r_ie = market_provider._ifind_batch_daily(
+        FakeIfindEtfRemote(), 'etf',
+        {'symbols': ['510300.SH'], 'start_date': '2024-01-02', 'end_date': '2024-01-02', 'fields': ['close'], 'adjust': 'qfq'},
+    )
+    assert r_ie['data'][0]['close'] == pytest.approx(3.453 * (0.4385 / 0.4699), rel=1e-5)
+

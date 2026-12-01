@@ -248,6 +248,49 @@ function renderSources(){
   const accForm=card.querySelector('.account-form');
   if(accForm)accForm.onsubmit=async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(accForm));for(const k in data)if(!data[k])data[k]=null;try{states=await api('/api/accounts/'+n,'PATCH',data);renderSources();toast('已保存手动记录')}catch(e){toast(e.message)}};
  });
+ const exts=Object.entries(cfg.extensions||{});
+ if(exts.length){
+  const extWrap=document.createElement('div');
+  extWrap.className='extensions-section';
+  extWrap.innerHTML=`<div class="sources-section-head" style="margin:24px 0 12px;display:flex;align-items:baseline;justify-content:space-between"><div><h3 style="margin:0;font-size:15px">公募与财富管理扩展源</h3><small class="note">独立于六家核心行情源，提供 PCF 申赎清单、ETF 分层资金流、股票反查 ETF、市场温度计、基金/组合诊断与归因、投研观点等深度能力。</small></div></div>`+exts.map(([n,m])=>`
+   <article class="source-card" data-extension="${n}">
+    <div class="source-card-top">
+     <div class="source-card-head">
+      <span class="source-monogram">${esc(m.short||n.slice(0,2).toUpperCase())}</span>
+      <div class="source-title-wrap">
+       <div class="source-title-row"><strong>${esc(m.label)}</strong><span class="pill pill-${m.configured?'ok':'info'}">${m.configured?'密钥已配置':'待配置密钥'}</span>${m.key_hint?`<span class="pill pill-muted">${esc(m.key_hint)}</span>`:''}</div>
+       <small class="source-desc">${esc(m.description||'')}</small>
+      </div>
+     </div>
+     <div class="source-card-foot" style="margin-top:10px">
+      <div class="source-meta-line"><span>环境变量：<code>${esc(m.env_key)}</code></span><a href="${esc(m.official_url)}" target="_blank" rel="noopener">官网 ↗</a></div>
+      <div class="card-quick-actions">
+       <form class="ext-key-form" style="display:inline-flex;gap:6px;align-items:center">
+        <input name="key" type="password" placeholder="更新 ${esc(m.env_key)}" style="width:165px;padding:5px 8px;font-size:12px">
+        <button type="submit" class="secondary">保存密钥</button>
+       </form>
+       <button type="button" class="secondary ext-test-btn">测试连接</button>
+      </div>
+     </div>
+    </div>
+   </article>`).join('');
+  $('#source-list').appendChild(extWrap);
+  extWrap.querySelectorAll('[data-extension]').forEach(card=>{
+   const n=card.dataset.extension;
+   const form=card.querySelector('.ext-key-form');
+   if(form)form.onsubmit=async e=>{
+    e.preventDefault();
+    const key=form.elements.key.value.trim();
+    if(!key){toast('请输入密钥');return}
+    try{cfg=await api(`/api/extensions/${n}`,'PATCH',{key});renderSources();toast('已保存扩展源密钥')}catch(err){toast(err.message)}
+   };
+   const tb=card.querySelector('.ext-test-btn');
+   if(tb)tb.onclick=async()=>{
+    tb.disabled=true;const prev=tb.textContent;tb.textContent='测试中…';
+    try{const r=await api(`/api/extensions/${n}/test`,'POST',{});toast(r.ok?(r.message||'连接正常'):(r.error||'连接失败'))}catch(err){toast(err.message)}finally{tb.disabled=false;tb.textContent=prev}
+   };
+  });
+ }
 }
 if($('#refresh-all-accounts'))$('#refresh-all-accounts').onclick=async e=>{
  const b=e.currentTarget;b.disabled=true;const prev=b.innerHTML;b.textContent='正在批量刷新…';
@@ -349,7 +392,7 @@ $('#endpoint').textContent=localMcpUrl;
 $('#agent-config').textContent=JSON.stringify({mcpServers:{'ashare-gateway':{type:'http',url:localMcpUrl}}},null,2);
 document.querySelectorAll('[data-copy]').forEach(button=>button.onclick=async()=>{const text=$('#'+button.dataset.copy).textContent;try{await navigator.clipboard.writeText(text);toast('已复制')}catch{const input=document.createElement('textarea');input.value=text;document.body.append(input);input.select();const copied=document.execCommand('copy');input.remove();toast(copied?'已复制':'复制失败，请手动选择上方文本')}});
 $('#agent-open-dictionary').onclick=()=>openPage('dictionary');
-const agentTools=[['query_etf_basic','ETF 基本档案','查询 ETF 简称、跟踪指数、管理人、托管人、管理/托管费率与上市/退市日期。'],['query_etf_daily','ETF 日线与净值份额','查询 ETF 历史日线（支持前/后复权）、复权因子、单位净值、累计净值与场内份额。'],['helper_trade_calendar','辅助：交易日历','拉取指定区间 A 股交易日历；多源自动路由，不锁定 Tushare。'],['helper_market_symbols','辅助：全市场代码','拉取全市场 A 股或可转债代码；大结果返回预览、describe 与本地 csv_path。'],['helper_search_securities','辅助：搜索证券','按名称/简称或代码双向搜索 A 股与可转债，支持精确与模糊匹配。'],['helper_capabilities','辅助：能力矩阵','查看六家数据源在交易日历、全市场代码与搜索证券上的实测能力与限制。'],['explore_field','多源统一探针','并发探查全部六家来源（MCP+SDK），返回预览、describe 与本地 csv_path。'],['save_explored_field','多源确认入库','基于探索证据一次将一家或多家来源的取法写入个人字典并热加载。'],['sync_sdk_catalog','刷新 SDK 目录','同步 Tushare 官方 skills 目录与本地 AKShare 函数索引。'],['query_market_cross_section','多券/全市场截面','指定日期、多券/全市场×多指标；index=codes, columns=fields，附 csv_path 与能力矩阵。'],['query_market_time_series','多券/全市场时序','日期区间（日/周/月频）、多券/全市场×单指标；index=dates, columns=codes。'],['market_panel_capabilities','面板取数能力矩阵','查看六家数据源是一次性全市场、多券批量还是单券轮询。'],['query_market_universe','全市场证券名单','当前或历史时点 A 股／转债目录，保留退市与缺日期证据。'],['query_market_daily','跨券与全市场日线','省略 symbols 查询全部证券；支持显式多代码。'],['query_market_returns','区间收益与排名','同源收盘价收益；近5日跌幅最大用 trading_days=5、order=asc。'],['query_convertible_bond_basic','可转债基本信息','发行条款与当前档案；不冒充历史快照。'],['query_convertible_bond_daily','可转债日线与估值','历史行情及来源实际提供的转股价值、溢价率等。'],['query_convertible_bond_clauses','可转债条款公告','公告日期内的条款事件；不重建历史状态。'],['search_capabilities','发现上游能力','搜索供应商工具，区分尚未适配与没有数据。'],['query_data','复用个人取法','使用 query_id 查询，可更换证券和时间。'],['query_basic_info','股票基本信息','公司档案、名称历史、行业与板块；不同体系分别保留。'],['search_metrics','先搜索指标','查中文名、英文代码和别名，优先使用已有定义。'],['query_daily_prices','日线量价','查询开高低收、成交量等，支持日期区间。'],['query_valuations','每日估值','按交易日查估值、股本与交易状态。'],['query_financials','报告期财务','查询明确报告期的财务指标，区分各类口径。'],['query_technical_indicators','技术指标','按字典查询厂商日频技术指标、分量与参数。'],['data_catalog','查看字段定义','查字段单位、来源映射、取法和接口参数。'],['provider_status','查看来源状态','检查连接、本地调用次数和已记录的账户信息。']];
+const agentTools=[['market_temperature','盈米 MCP：市场温度计','盈米/且慢：查询全市场与核心指数估值水温与低估/正常/高估评级。'],['fund_diagnosis','盈米 MCP：基金诊断与归因','盈米/且慢：单只基金一站式诊断，可选附带股票 Brinson 或债券 Campisi 归因。'],['portfolio_diagnosis','盈米 MCP：组合诊断与回测','盈米/且慢：输入持仓基金与金额，做资产配置穿透、回测、评分与相关性分析。'],['fund_research_content','盈米 MCP：资讯与经理观点','盈米/且慢：搜索财经资讯、基金经理观点、实时 AI 解读、市场热点与投顾专栏。'],['etf_search_by_stock','公募 Skill：股票反查 ETF','易方达 Index-Hub v3：按股票代码反查持有该股的 ETF 及持仓占比。'],['etf_screen_advanced','公募 Skill：多因子 ETF 筛选','易方达 Index-Hub v3：按规模、估值分位、资金流、费率、跟踪误差筛选 ETF。'],['etf_detail_and_holdings','公募 Skill：ETF 档案与重仓股','易方达 Index-Hub v3：批量查 ETF 深度档案、近5日净流入与前十大重仓股。'],['etf_pcf_data','公募 Skill：ETF 申赎清单 PCF','华泰柏瑞聚源：查最新一期含权重申赎清单或历史多日原始 PCF 成份股。'],['etf_capital_flow','公募 Skill：ETF 资金流与报表','华泰柏瑞聚源：查单只 ETF 分层资金流、资金报表或全市场 ETF 净流入统计。'],['etf_margin_data','公募 Skill：ETF 融资融券','华泰柏瑞聚源：查单只 ETF 日/周/月/季/年融资融券明细。'],['fund_return_risk','公募 Skill：基金风险收益排名','华泰柏瑞聚源：查夏普、卡玛、信息比率、最大回撤及同类排名。'],['fund_skill_invoke','公募 Skill：通用调用入口','直接调用华泰柏瑞 67 个接口或易方达 40+ 接口（action=catalog 查目录）。'],['query_etf_basic','ETF 基本档案','查询 ETF 简称、跟踪指数、管理人、托管人、管理/托管费率与上市/退市日期。'],['query_etf_daily','ETF 日线与净值份额','查询 ETF 历史日线（支持前/后复权）、复权因子、单位净值、累计净值与场内份额。'],['helper_trade_calendar','辅助：交易日历','拉取指定区间 A 股交易日历；多源自动路由，不锁定 Tushare。'],['helper_market_symbols','辅助：全市场代码','拉取全市场 A 股或可转债代码；大结果返回预览、describe 与本地 csv_path。'],['helper_search_securities','辅助：搜索证券','按名称/简称或代码双向搜索 A 股与可转债，支持精确与模糊匹配。'],['helper_capabilities','辅助：能力矩阵','查看六家数据源在交易日历、全市场代码与搜索证券上的实测能力与限制。'],['explore_field','多源统一探针','并发探查全部六家来源（MCP+SDK），返回预览、describe 与本地 csv_path。'],['save_explored_field','多源确认入库','基于探索证据一次将一家或多家来源的取法写入个人字典并热加载。'],['sync_sdk_catalog','刷新 SDK 目录','同步 Tushare 官方 skills 目录与本地 AKShare 函数索引。'],['query_market_cross_section','多券/全市场截面','指定日期、多券/全市场×多指标；index=codes, columns=fields，附 csv_path 与能力矩阵。'],['query_market_time_series','多券/全市场时序','日期区间（日/周/月频）、多券/全市场×单指标；index=dates, columns=codes。'],['market_panel_capabilities','面板取数能力矩阵','查看六家数据源是一次性全市场、多券批量还是单券轮询。'],['query_market_universe','全市场证券名单','当前或历史时点 A 股／转债目录，保留退市与缺日期证据。'],['query_market_daily','跨券与全市场日线','省略 symbols 查询全部证券；支持显式多代码。'],['query_market_returns','区间收益与排名','同源收盘价收益；近5日跌幅最大用 trading_days=5、order=asc。'],['query_convertible_bond_basic','可转债基本信息','发行条款与当前档案；不冒充历史快照。'],['query_convertible_bond_daily','可转债日线与估值','历史行情及来源实际提供的转股价值、溢价率等。'],['query_convertible_bond_clauses','可转债条款公告','公告日期内的条款事件；不重建历史状态。'],['search_capabilities','发现上游能力','搜索供应商工具，区分尚未适配与没有数据。'],['query_data','复用个人取法','使用 query_id 查询，可更换证券和时间。'],['query_basic_info','股票基本信息','公司档案、名称历史、行业与板块；不同体系分别保留。'],['search_metrics','先搜索指标','查中文名、英文代码和别名，优先使用已有定义。'],['query_daily_prices','日线量价','查询开高低收、成交量等，支持日期区间。'],['query_valuations','每日估值','按交易日查估值、股本与交易状态。'],['query_financials','报告期财务','查询明确报告期的财务指标，区分各类口径。'],['query_technical_indicators','技术指标','按字典查询厂商日频技术指标、分量与参数。'],['data_catalog','查看字段定义','查字段单位、来源映射、取法和接口参数。'],['provider_status','查看来源状态','检查连接、本地调用次数和已记录的账户信息。']];
 $('#agent-tool-count').textContent=agentTools.length+' TOOLS';
 $('#agent-tool-list').innerHTML=agentTools.map(([name,title,description])=>`<article><code>${name}</code><h3>${title}</h3><p>${description}</p></article>`).join('');
 

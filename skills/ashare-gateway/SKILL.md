@@ -19,6 +19,11 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 可转债与股票、ETF 分开：
 - 可转债代码如 `113050.SH`、`123001.SZ`。用 `cb_basic` 搜当前档案，`cb_daily` 搜历史行情与估值，`cb_clauses` 搜条款公告事件。未知指标用 `explore_field(..., scope="convertible_bond")`。
 - ETF 代码如 `510300.SH`、`588000.SH`、`159915.SZ`。用 `query_etf_basic` 查档案与跟踪基准（管理人、托管人、管理/托管费率、跟踪指数等），用 `query_etf_daily` 查历史日线（支持前/后复权）、复权因子、单位净值、累计净值与场内份额；多券/全市场截面、时序、代码列表与搜索均支持 `scope="etf"`；未知 ETF 指标直接用 `explore_field(..., scope="etf")`（自动路由至妙想基金接口、iFinD 基金市场、通达信 `JJ` 市场及 Tushare/AKShare ETF 接口）。
+- **公募与财富管理扩展源（华泰柏瑞 + 易方达 + 盈米）**：用于六家核心行情源未覆盖的深度 ETF/基金/投顾场景——
+  - **易方达**：股票反查 ETF（`etf_search_by_stock`）、多因子 ETF 筛选（`etf_screen_advanced`，金额单位为**元**）、批量 ETF 深度档案与重仓股（`etf_detail_and_holdings`，规模/资金流单位为**万元**）。
+  - **华泰柏瑞**：最新/历史 PCF 申赎清单（`etf_pcf_data`）、单只/全市场 ETF 资金流与资金报表（`etf_capital_flow`）、ETF 融资融券（`etf_margin_data`）、基金多周期收益风险与同类排名（`fund_return_risk`）。
+  - **盈米（且慢 MCP）**：市场温度计（`market_temperature`）、单只基金诊断与 Brinson/Campisi 归因（`fund_diagnosis`）、基金组合全面诊断/回测/相关性（`portfolio_diagnosis`）、财经资讯/基金经理观点/实时 AI 解读/热点榜（`fund_research_content`）。
+  - **通用逃生舱**：`fund_skill_invoke` 可直调三家全部 180+ 接口（`provider="htbr"|"efund"|"yingmi"`，`action="catalog"` 查目录）。
 
 ## 工具
 
@@ -46,6 +51,18 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 | `query_convertible_bond_clauses` | 可转债条款公告事件，不重建历史状态 |
 | `query_etf_basic` | ETF 基本档案与跟踪基准（简称、跟踪指数、管理/托管人、费率、上市/退市日） |
 | `query_etf_daily` | ETF 历史日线（支持前/后复权）、复权因子、单位净值、累计净值与场内份额 |
+| `etf_search_by_stock` | 公募 Skill（易方达）：按股票代码反查持有该股的 ETF 及持仓权重 |
+| `etf_screen_advanced` | 公募 Skill（易方达）：多因子 ETF 筛选器（规模/估值分位/资金流/费率/跟踪误差；金额单位为元） |
+| `etf_detail_and_holdings` | 公募 Skill（易方达）：批量 ETF 深度档案（规模/净流入单位为万元）与前十大重仓股 |
+| `etf_pcf_data` | 公募 Skill（华泰柏瑞）：ETF 最新含权重申赎清单或历史多日原始 15 列 PCF 清单 |
+| `etf_capital_flow` | 公募 Skill（华泰柏瑞）：单只 ETF 分层资金流、资金报表或全市场 ETF 净流入统计 |
+| `etf_margin_data` | 公募 Skill（华泰柏瑞）：单只 ETF 融资融券明细（日/周/月/季/年） |
+| `fund_return_risk` | 公募 Skill（华泰柏瑞）：基金/ETF 多周期收益风险指标（夏普/卡玛/IR/最大回撤）与同类排名 |
+| `market_temperature` | 盈米 MCP（且慢）：全市场与核心指数估值温度计及评级 |
+| `fund_diagnosis` | 盈米 MCP（且慢）：基金一站式诊断 + 可选股票 Brinson / 债券 Campisi 收益归因 |
+| `portfolio_diagnosis` | 盈米 MCP（且慢）：基金组合资产配置穿透、历史回测、评分与相关性矩阵 |
+| `fund_research_content` | 盈米 MCP（且慢）：财经资讯、基金经理观点、实时 AI 解读、热点榜与投顾专栏搜索 |
+| `fund_skill_invoke` | 扩展源通用调用入口（华泰柏瑞 67 / 易方达 46 / 盈米 71 接口，`action='catalog'` 查目录） |
 | `query_basic_info` | 公司档案、名称历史、行业与板块 |
 | `query_daily_prices` | 日期区间内的日线与复权 |
 | `query_valuations` | 指定交易日估值，省略日期查最新 |

@@ -11,6 +11,34 @@ PROVIDERS = ['tushare', 'akshare', 'wind', 'ifind', 'tdx', 'choice']
 MCP_PROVIDERS = ['wind', 'ifind', 'tdx', 'choice']
 HANDSHAKE_MCP = ['tdx', 'choice']
 KEYS = {'tushare': 'TUSHARE_TOKEN', 'wind': 'WIND_API_KEY', 'ifind': 'IFIND_API_KEY', 'tdx': 'TDX_API_KEY', 'choice': 'CHOICE_MX_KEY'}
+EXTENSION_PROVIDERS = ['htbr', 'efund', 'yingmi']
+EXTENSION_KEYS = {'htbr': 'HTBR_API_KEY', 'efund': 'EFUND_API_KEY', 'yingmi': 'YINGMI_API_KEY'}
+EXTENSION_META = {
+    'htbr': {
+        'label': '华泰柏瑞 ETF Skill',
+        'short': 'HT',
+        'official_url': 'https://esa.huatai-pb.com/',
+        'base_url': 'https://esa.huatai-pb.com/api/v1',
+        'env_key': 'HTBR_API_KEY',
+        'description': '聚源底层 67 个公募/ETF 接口：历史与最新 PCF 申赎清单、ETF 分层资金流与资金报表、融资融券、多周期风险收益与同类排名、持仓估值。',
+    },
+    'efund': {
+        'label': '易方达 Index-Hub v3',
+        'short': 'EF',
+        'official_url': 'https://www.etf.com.cn/',
+        'base_url': 'https://www.etf.com.cn/api/etf-api-service',
+        'env_key': 'EFUND_API_KEY',
+        'description': '覆盖 ETF / 指数 / 场外指数基金 40+ 接口：股票反查 ETF 持仓、多因子 ETF 筛选、批量深度档案与重仓股、指数估值与股息率历史。',
+    },
+    'yingmi': {
+        'label': '盈米基金 MCP（且慢）',
+        'short': 'YM',
+        'official_url': 'https://ai.yingmi.com/',
+        'base_url': 'https://stargate.yingmi.com/mcp/v2',
+        'env_key': 'YINGMI_API_KEY',
+        'description': '云托管 MCP Streamable HTTP 71 个财富管理与投研工具：市场温度计、基金诊断与 Brinson/Campisi 归因、组合诊断/回测/相关性/蒙特卡洛、投顾策略、财经资讯与基金经理观点。',
+    },
+}
 OFFICIAL = {
     'tushare': 'https://tushare.pro/user/token',
     'akshare': 'https://akshare.akfamily.xyz/',
@@ -96,7 +124,37 @@ def public():
         p['configured'] = name == 'akshare' or bool(key and '填写' not in key)
         p['key_hint'] = ('••••' + key[-4:]) if p['configured'] and key else ''
         p['official_url'] = OFFICIAL.get(name, '')
+    c['extensions'] = {}
+    for name in EXTENSION_PROVIDERS:
+        meta = dict(EXTENSION_META[name])
+        key = keys.get(EXTENSION_KEYS[name], '')
+        meta['configured'] = bool(key and '填写' not in key)
+        meta['key_hint'] = ('••••' + key[-4:]) if meta['configured'] and key else ''
+        c['extensions'][name] = meta
     return redact(c)
+
+
+def save_extension_key(name, key):
+    if name not in EXTENSION_KEYS:
+        raise ValueError(f'未知扩展源：{name}')
+    key = str(key or '').strip()
+    if not key:
+        raise ValueError('密钥不能为空')
+    if '\n' in key or '\r' in key:
+        raise ValueError('密钥不能包含换行')
+    with LOCK:
+        lines = (ROOT / '.env').read_text().splitlines() if (ROOT / '.env').exists() else []
+        prefix = EXTENSION_KEYS[name] + '='
+        replacement = prefix + "'" + key.replace('\\', '\\\\').replace("'", "\\'") + "'"
+        found = False
+        for i, line in enumerate(lines):
+            if line.strip().startswith(prefix):
+                lines[i] = replacement
+                found = True
+        if not found:
+            lines.append(replacement)
+        atomic(ROOT / '.env', '\n'.join(lines) + '\n')
+    return public()
 
 def save_provider(name, patch):
     from urllib.parse import urlsplit

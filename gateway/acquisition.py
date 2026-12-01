@@ -74,6 +74,13 @@ def indicator_dates(obj):
 
 
 def execute_recipe(rid,recipe,bindings,q,sdk,remote):
+    if recipe.get('provider')=='choice' and q.get('dataset')=='daily_prices' and q.get('adjust') in {'qfq','hfq'}:
+        from .market_provider import _choice_daily
+        res=_choice_daily(remote,'stock',{
+            'symbols':[q['symbol']],'start_date':q['start_date'],'end_date':q['end_date'],
+            'fields':list(bindings.keys()),'adjust':q['adjust'],
+        })
+        return res['data'],res['raw']
     if recipe.get('handler')=='etf':
         from .etf import fetch
         res=fetch(recipe,bindings,q,sdk,remote)
