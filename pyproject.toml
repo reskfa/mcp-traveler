@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "mcp-traveler"
-version = "0.2.1"
+version = "0.2.2"
 description = "Local A-share data gateway with MCP, configurable routing and field-level fallback"
 readme = "README.md"
 license = {file = "LICENSE"}

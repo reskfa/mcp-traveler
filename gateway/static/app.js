@@ -252,7 +252,7 @@ function renderSources(){
  if(exts.length){
   const extWrap=document.createElement('div');
   extWrap.className='extensions-section';
-  extWrap.innerHTML=`<div class="sources-section-head" style="margin:24px 0 12px;display:flex;align-items:baseline;justify-content:space-between"><div><h3 style="margin:0;font-size:15px">公募与财富管理扩展源</h3><small class="note">独立于六家核心行情源，提供 PCF 申赎清单、ETF 分层资金流、股票反查 ETF、市场温度计、基金/组合诊断与归因、投研观点等深度能力。</small></div></div>`+exts.map(([n,m])=>`
+  extWrap.innerHTML=`<div class="sources-section-head" style="margin:12px 0 14px;display:flex;align-items:baseline;justify-content:space-between"><div><h3 style="margin:0;font-size:15px">公募与财富管理扩展源</h3><small class="note">独立于六家核心行情源，提供 PCF 申赎清单、ETF 分层资金流、股票反查 ETF、市场温度计、基金/组合诊断与归因、投研观点等深度能力。</small></div></div><div class="extensions-grid">`+exts.map(([n,m])=>`
    <article class="source-card" data-extension="${n}">
     <div class="source-card-top">
      <div class="source-card-head">
@@ -262,18 +262,18 @@ function renderSources(){
        <small class="source-desc">${esc(m.description||'')}</small>
       </div>
      </div>
-     <div class="source-card-foot" style="margin-top:10px">
+     <div class="source-card-foot" style="margin-top:4px">
       <div class="source-meta-line"><span>环境变量：<code>${esc(m.env_key)}</code></span><a href="${esc(m.official_url)}" target="_blank" rel="noopener">官网 ↗</a></div>
-      <div class="card-quick-actions">
-       <form class="ext-key-form" style="display:inline-flex;gap:6px;align-items:center">
-        <input name="key" type="password" placeholder="更新 ${esc(m.env_key)}" style="width:165px;padding:5px 8px;font-size:12px">
+      <div class="card-quick-actions" style="width:100%">
+       <form class="ext-key-form">
+        <input name="key" type="password" placeholder="更新 ${esc(m.env_key)}">
         <button type="submit" class="secondary">保存密钥</button>
        </form>
        <button type="button" class="secondary ext-test-btn">测试连接</button>
       </div>
      </div>
     </div>
-   </article>`).join('');
+   </article>`).join('')+'</div>';
   $('#source-list').appendChild(extWrap);
   extWrap.querySelectorAll('[data-extension]').forEach(card=>{
    const n=card.dataset.extension;

@@ -320,12 +320,12 @@ def _package_response(
 _INNER_CODE_SINGLE_APIS = {
     'fund-valuation', 'etf-capital-report', 'etf-margin', 'fund-drawdown',
     'fund-asset-size', 'fund-basic-info', 'fund-nav', 'fund-nav-trend',
-    'fund-holding-detail', 'fund-rate', 'fund-dividend-history',
+    'fund-rate', 'fund-dividend-history',
     'fund-stage-performance', 'fund-monthly-return', 'fund-quarterly-return',
     'fund-yearly-return',
 }
 _INNER_CODE_LIST_APIS = {
-    'etf-pr-components', 'etf-pr-list', 'fund-industry-dist', 'fund-industry-concentration',
+    'etf-pr-components', 'etf-pr-list', 'fund-holding-detail', 'fund-industry-dist', 'fund-industry-concentration',
 }
 
 
@@ -550,7 +550,7 @@ async def query_fund_return_risk(
     res = await invoke(
         'fund-return-risk',
         params,
-        unit_note='基金/ETF 多周期收益与风险指标及同类排名（ReturnSum/MaxDD/Sharpe/Calmar/IR/AnnualReturn/AnnualVol）。注意：indexCycle=998（今年以来）不满一年时 AnnualReturn 为空，请取 ReturnSum 自行年化；单批建议 ≤50 只且勿高并发（存在 3s 频控）。',
+        unit_note='基金/ETF 多周期收益与风险指标及同类排名（ReturnSum/MaxDD/Sharpe/Calmar/IR/AnnualReturn/AnnualVol）。注意：Sharpe 与 Info 为日度未年化值（年化约 ×√252，不同于盈米年化夏普）；indexCycle=998（今年以来）不满一年时 AnnualReturn 为空，请取 ReturnSum 自行年化；单批建议 ≤50 只且勿高并发（存在 3s 频控）。',
     )
     res['symbols'] = codes
     return res

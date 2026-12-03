@@ -260,7 +260,7 @@ async def diagnose_fund(
     diag = await call_tool(
         'GetFundDiagnosis',
         {'fundCode': code},
-        note='盈米基金一站式诊断（风险评价、估值、业绩、盈利概率、行业与资产配置）',
+        note='盈米基金一站式诊断（风险评价、估值、业绩、盈利概率、行业与资产配置；注意：上游 riskOpp 自动评语偶发模板失真，请以结构化指标数值为准，切勿直接转述评语文案）',
     )
     out: dict[str, Any] = {
         'provider': 'yingmi',

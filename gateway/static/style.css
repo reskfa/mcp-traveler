@@ -348,6 +348,10 @@ details > summary { cursor: pointer; }
 .summary-stat.alert { border-color: #efcfc3; background: #fff8f4; }
 .summary-stat.alert strong { color: #b54c28; font-size: 12px; font-family: "Noto Sans SC", sans-serif; line-height: 1.6; }
 #source-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; align-items: start; }
+.extensions-section { grid-column: 1 / -1; margin-top: 10px; }
+.extensions-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; align-items: start; }
+.ext-key-form { display: flex; flex: 1; min-width: 0; gap: 6px; align-items: center; }
+.ext-key-form input { flex: 1; min-width: 110px; width: auto; padding: 6px 10px; font-size: 12px; }
 .source-card { display: block; margin: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow); transition: border-color .18s, box-shadow .18s; }
 .source-card:hover { border-color: #c5d4ec; }
 .source-card.is-disabled { opacity: .72; }
@@ -592,7 +596,7 @@ footer { display: flex; justify-content: space-between; gap: 20px; margin-top: 2
   .two { gap: 8px; }
   .source-expanded { padding: 0 15px 15px; }
   .sources-summary, .account-metrics-grid { grid-template-columns: 1fr; }
-  #source-list { grid-template-columns: 1fr; }
+  #source-list, .extensions-grid { grid-template-columns: 1fr; }
   .dictionary-search, .explore-panel, .agent-card, .agent-tools { padding: 17px; border-radius: 11px; }
   .dictionary-search > form label { flex-basis: 100%; }
   .dictionary-search > form .primary { width: 100%; }
