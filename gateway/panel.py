@@ -12,6 +12,7 @@ Every response includes the empirical 6-provider capability matrix (`PANEL_CAPAB
 """
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from collections import defaultdict
@@ -32,7 +33,15 @@ from .market import (
     _settings,
 )
 from .market_provider import MARKET_FIELDS, normalize_symbol
-from .tabular import PREVIEW_ROW_LIMIT, preview_notice, write_csv_and_describe
+from .tabular import (
+    MAX_MCP_PREVIEW_BYTES,
+    PREVIEW_COL_LIMIT,
+    PREVIEW_ROW_LIMIT,
+    preview_notice,
+    preview_rows_within_budget,
+    prioritize_keys,
+    write_csv_and_describe,
+)
 
 Provider = Literal['auto', 'tushare', 'akshare', 'wind', 'ifind', 'tdx', 'choice']
 Scope = Literal['stock', 'convertible_bond', 'etf']
@@ -322,7 +331,10 @@ async def _resolve_symbols(scope, as_of_date, symbols, provider, attempts, notes
     from .helpers import HELPER_CAPABILITIES
     if sym_prov != 'auto' and HELPER_CAPABILITIES['market_symbols']['scopes'][scope].get(sym_prov, {}).get('support') == 'unsupported':
         sym_prov = 'auto'
-    res = await query_market_symbols(MarketSymbolsRequest(scope=scope, as_of_date=as_of_date, include_delisted=bool(as_of_date), provider=sym_prov))
+    res = await query_market_symbols(
+        MarketSymbolsRequest(scope=scope, as_of_date=as_of_date, include_delisted=bool(as_of_date), provider=sym_prov),
+        full=True,
+    )
     attempts.extend(res.get('attempts') or [])
     notes.extend(res.get('notes') or [])
     if not res['symbols']:
@@ -413,25 +425,59 @@ def _store_panel(kind, request, payload):
     }
     config.write_json(folder / f'{rid}.raw.json', config.redact(payload.get('raws', [])))
     config.write_json(folder / f'{rid}.json', config.redact(answer))
-    if len(rows) > PREVIEW_ROW_LIMIT:
+    cols = list(payload.get('columns') or [])
+    need_trim = len(rows) > PREVIEW_ROW_LIMIT or len(cols) > PREVIEW_COL_LIMIT
+    if not need_trim and rows:
+        raw_bytes = len(json.dumps(answer, ensure_ascii=False, default=str).encode('utf-8'))
+        need_trim = raw_bytes > MAX_MCP_PREVIEW_BYTES + 6000
+    if need_trim:
+        idx_name = payload.get('index_name', 'symbol')
+        preview_cols_limit = PREVIEW_COL_LIMIT if len(cols) > PREVIEW_COL_LIMIT else None
+        trimmed_rows, shown_cols, total_cols = preview_rows_within_budget(
+            rows,
+            max_rows=min(PREVIEW_ROW_LIMIT, 20),
+            max_cols=(preview_cols_limit + 1) if preview_cols_limit else None,
+            max_bytes=12000,
+        )
+        shown_rows = len(trimmed_rows)
+        kept_value_cols = [c for c in cols[:PREVIEW_COL_LIMIT]] if len(cols) > PREVIEW_COL_LIMIT else cols
         trimmed = dict(answer)
-        trimmed['data'] = rows[:PREVIEW_ROW_LIMIT]
+        trimmed['data'] = trimmed_rows
         if 'index' in trimmed:
-            trimmed['index'] = trimmed['index'][:PREVIEW_ROW_LIMIT]
-        if 'matrix' in trimmed and isinstance(trimmed['matrix'], dict):
-            trimmed['matrix'] = {
-                **trimmed['matrix'],
-                'index': trimmed['matrix']['index'][:PREVIEW_ROW_LIMIT],
-                'rows': trimmed['matrix']['rows'][:PREVIEW_ROW_LIMIT],
-            }
-        if 'field_sources' in trimmed and isinstance(trimmed['field_sources'], list):
-            trimmed['field_sources'] = trimmed['field_sources'][:PREVIEW_ROW_LIMIT]
+            trimmed['index'] = trimmed['index'][:shown_rows]
+        if len(cols) > PREVIEW_COL_LIMIT:
+            trimmed['columns'] = kept_value_cols
+            trimmed['columns_truncated'] = True
+            trimmed['full_col_count'] = len(cols)
+            trimmed['preview_col_count'] = len(kept_value_cols)
+        # Drop duplicate heavy matrix/field_sources in truncated MCP preview; full data is on disk at csv_path/data_path.
+        trimmed.pop('matrix', None)
+        trimmed.pop('field_sources', None)
+        if isinstance(trimmed.get('fields'), dict) and len(trimmed['fields']) > PREVIEW_COL_LIMIT:
+            trimmed['fields'] = {k: trimmed['fields'][k] for k in kept_value_cols if k in trimmed['fields']}
+        if isinstance(trimmed.get('describe'), dict):
+            desc_compact = dict(trimmed['describe'])
+            if isinstance(desc_compact.get('columns'), list) and len(desc_compact['columns']) > PREVIEW_COL_LIMIT + 1:
+                desc_compact['columns'] = desc_compact['columns'][:PREVIEW_COL_LIMIT + 1]
+            if isinstance(desc_compact.get('non_null_counts'), dict) and len(desc_compact['non_null_counts']) > PREVIEW_COL_LIMIT + 1:
+                desc_compact['non_null_counts'] = dict(list(desc_compact['non_null_counts'].items())[:PREVIEW_COL_LIMIT + 1])
+            trimmed['describe'] = desc_compact
         trimmed['preview_only'] = True
-        trimmed['preview_row_count'] = PREVIEW_ROW_LIMIT
+        trimmed['preview_row_count'] = shown_rows
         trimmed['full_row_count'] = len(rows)
-        trimmed['preview_notice'] = preview_notice(PREVIEW_ROW_LIMIT, len(rows), csv_path)
-        return trimmed
-    return answer
+        trimmed['preview_notice'] = preview_notice(
+            shown_rows,
+            len(rows),
+            csv_path,
+            shown_cols=len(kept_value_cols) if len(cols) > PREVIEW_COL_LIMIT else None,
+            total_cols=len(cols) if len(cols) > PREVIEW_COL_LIMIT else None,
+        )
+        return prioritize_keys(trimmed, [
+            'status', 'complete', 'shape', 'scope', 'csv_path', 'preview_notice',
+            'preview_only', 'full_row_count', 'preview_row_count', 'full_col_count', 'preview_col_count',
+            'provider', 'providers', 'window', 'universe', 'describe',
+        ])
+    return prioritize_keys(answer, ['status', 'complete', 'shape', 'scope', 'csv_path', 'row_count'])
 
 
 async def _fetch_panel_grid(scope, kind, symbols, start_date, end_date, trade_dates, fields, adjust, provider, c, deadline, settings):
@@ -471,9 +517,25 @@ async def _fetch_panel_grid(scope, kind, symbols, start_date, end_date, trade_da
         if not core.available(name, p):
             attempts.append({'provider': name, 'operation': kind, 'status': 'skipped', 'error': '未启用或配置未完成'})
             continue
-        tasks, mode = _build_panel_tasks(name, scope, kind, symbols, start_date, end_date, trade_dates, fields, adjust, p, settings, anchor_date)
+        # On fallback iterations, only query symbols still missing rows or requested fields.
+        if rows:
+            symbols_complete = {
+                sym for sym in symbols
+                if any((sym, d) in rows and all(rows[(sym, d)].get(f) is not None for f in fields) for d in trade_dates)
+            }
+            target_symbols = [sym for sym in symbols if sym not in symbols_complete]
+            if not target_symbols:
+                break
+        else:
+            target_symbols = list(symbols)
+        tasks, mode = _build_panel_tasks(name, scope, kind, target_symbols, start_date, end_date, trade_dates, fields, adjust, p, settings, anchor_date)
         if not tasks:
             attempts.append({'provider': name, 'operation': kind, 'status': 'unsupported', 'error': '不支持当前复权或取数策略'})
+            continue
+        if rows and provider == 'auto' and mode == 'scalar' and len(target_symbols) > 50:
+            attempts.append({'provider': name, 'operation': kind, 'strategy': mode, 'status': 'skipped',
+                             'symbol_count': len(target_symbols),
+                             'error': f'已有主源结果，跳过对 {len(target_symbols)} 只剩余证券的单券轮询补齐以防超时'})
             continue
         outcomes = await _run_tasks(tasks, deadline, settings)
         ok_any = False
@@ -495,7 +557,10 @@ async def _fetch_panel_grid(scope, kind, symbols, start_date, end_date, trade_da
             used_modes.append({'provider': name, 'mode': mode})
         missing_cells = any(row.get(f) is None for row in rows.values() for f in fields)
         symbols_seen = {sym for sym, _ in rows}
-        if provider != 'auto' or (ok_any and not missing_cells and set(symbols) <= symbols_seen):
+        # For a native_full exchange table (e.g. Tushare daily/fund_daily), symbols absent on a given date
+        # are simply suspended or not listed yet; do not trigger slow fallback across all remaining providers.
+        native_full_satisfied = mode == 'native_full' and ok_any and bool(symbols_seen) and not missing_cells
+        if provider != 'auto' or native_full_satisfied or (ok_any and not missing_cells and set(symbols) <= symbols_seen):
             break
 
     if not rows and symbols and trade_dates and any(a['status'] in {'error', 'timeout'} for a in attempts):

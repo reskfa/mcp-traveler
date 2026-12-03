@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
 import uuid
@@ -18,7 +19,16 @@ from typing import Any
 import httpx
 
 from . import config
-from .tabular import PREVIEW_ROW_LIMIT, describe_rows, preview_notice, write_csv_and_describe
+from .tabular import (
+    MAX_MCP_PREVIEW_BYTES,
+    PREVIEW_COL_LIMIT,
+    PREVIEW_ROW_LIMIT,
+    describe_rows,
+    preview_notice,
+    preview_rows_within_budget,
+    prioritize_keys,
+    write_csv_and_describe,
+)
 
 BASE_URL = 'https://esa.huatai-pb.com/api/v1'
 SKILL_ID = 'htbr-etf-skill'
@@ -29,7 +39,7 @@ DEFAULT_TIMEOUT = 30.0
 # 全部 67 个官方 api_id 及简要说明
 HTBR_API_CATALOG: dict[str, tuple[str, str]] = {
     # ETF 专属
-    'etf-active-list': ('etf', '全市场在市活跃 ETF 清单'),
+    'etf-active-list': ('etf', '主动管理型 ETF 清单（仅含主动管理 ETF，非全市场活跃 ETF；查全市场 ETF 请用 helper_market_symbols(scope="etf")）'),
     'etf-pcf-data': ('etf', '历史多日 ETF PCF 申购赎回原始成份股清单（15列，支持日期区间/现金替代标志筛选）'),
     'etf-pr-components': ('etf', 'ETF 最新一期申购赎回成份股清单（含收盘价、涨跌幅、市值占比、序号）'),
     'etf-pr-list': ('etf', 'ETF 申赎要素卡片（最小申赎单位、预估现金差额、成份股数量）'),
@@ -208,6 +218,42 @@ def _extract_rows(data: Any) -> list[dict] | None:
     return None
 
 
+def _stock_ts_code(code: Any) -> tuple[str, str]:
+    """Normalize a 6-digit A-share constituent code preserving leading zeros + infer exchange suffix."""
+    raw = str(code or '').strip().upper()
+    if re.fullmatch(r'\d{1,6}', raw):
+        c6 = raw.zfill(6)
+    elif re.fullmatch(r'\d{6}\.(?:SH|SZ|BJ)', raw):
+        return raw[:6], raw
+    else:
+        return raw, raw
+    if c6.startswith(('6', '9')):
+        return c6, f'{c6}.SH'
+    if c6.startswith(('0', '2', '3')):
+        return c6, f'{c6}.SZ'
+    if c6.startswith(('4', '8', '92')):
+        return c6, f'{c6}.BJ'
+    return c6, c6
+
+
+def _normalize_pcf_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Add unified stock_code (6-digit zero-padded), ts_code, and stock_name across latest/history PCF modes."""
+    out = []
+    for r in rows:
+        item = dict(r)
+        raw_code = item.get('constituentSecuCode') if 'constituentSecuCode' in item else item.get('secuCode')
+        raw_name = item.get('constituentSecuAbbr') if 'constituentSecuAbbr' in item else item.get('secuAbbr')
+        c6, ts_code = _stock_ts_code(raw_code)
+        if 'constituentSecuCode' in item:
+            item['constituentSecuCode'] = c6
+        if 'secuCode' in item:
+            item['secuCode'] = c6
+        normalized = {'ts_code': ts_code, 'stock_code': c6, 'stock_name': raw_name}
+        normalized.update(item)
+        out.append(normalized)
+    return out
+
+
 def _package_response(
     api_id: str,
     raw_body: dict[str, Any],
@@ -217,6 +263,8 @@ def _package_response(
 ) -> dict[str, Any]:
     data = raw_body.get('data')
     rows = _extract_rows(data)
+    if rows is not None and api_id in ('etf-pcf-data', 'etf-pr-components'):
+        rows = _normalize_pcf_rows(rows)
     out: dict[str, Any] = {
         'provider': 'htbr',
         'api_id': api_id,
@@ -235,14 +283,31 @@ def _package_response(
             extra = {k: v for k, v in data.items() if k not in ('records', 'list', 'items', 'rows', 'data')}
             if extra:
                 out['summary'] = extra
-        if total > PREVIEW_ROW_LIMIT:
+        raw_bytes = len(json.dumps(rows, ensure_ascii=False, default=str).encode('utf-8')) if rows else 0
+        if total > PREVIEW_ROW_LIMIT or raw_bytes > MAX_MCP_PREVIEW_BYTES:
             rid = uuid.uuid4().hex
             csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/results' / f'{rid}.csv')
-            out['data'] = rows[:PREVIEW_ROW_LIMIT]
+            trimmed_rows, shown_cols, total_cols = preview_rows_within_budget(
+                rows,
+                max_rows=min(PREVIEW_ROW_LIMIT, 20),
+                max_cols=max(PREVIEW_COL_LIMIT, 15),
+                max_bytes=12000,
+            )
+            out['data'] = trimmed_rows
             out['truncated'] = True
             out['csv_path'] = csv_path
+            out['preview_row_count'] = len(trimmed_rows)
+            out['full_row_count'] = total
             out['describe'] = desc
-            out['notice'] = preview_notice(PREVIEW_ROW_LIMIT, total, csv_path)
+            out['notice'] = preview_notice(
+                len(trimmed_rows), total, csv_path,
+                shown_cols=shown_cols if shown_cols < total_cols else None,
+                total_cols=total_cols if shown_cols < total_cols else None,
+            )
+            out = prioritize_keys(out, [
+                'provider', 'api_id', 'status', 'csv_path', 'notice', 'truncated',
+                'full_row_count', 'preview_row_count', 'unit_note', 'summary', 'describe',
+            ])
         else:
             out['data'] = rows
             out['truncated'] = False
@@ -252,11 +317,38 @@ def _package_response(
     return config.redact(out)
 
 
+_INNER_CODE_SINGLE_APIS = {
+    'fund-valuation', 'etf-capital-report', 'etf-margin', 'fund-drawdown',
+    'fund-asset-size', 'fund-basic-info', 'fund-nav', 'fund-nav-trend',
+    'fund-holding-detail', 'fund-rate', 'fund-dividend-history',
+    'fund-stage-performance', 'fund-monthly-return', 'fund-quarterly-return',
+    'fund-yearly-return',
+}
+_INNER_CODE_LIST_APIS = {
+    'etf-pr-components', 'etf-pr-list', 'fund-industry-dist', 'fund-industry-concentration',
+}
+
+
 async def invoke(api_id: str, params: dict[str, Any] | None = None, *, unit_note: str | None = None) -> dict[str, Any]:
     api_id = str(api_id or '').strip()
     if api_id not in HTBR_API_CATALOG:
         raise ValueError(f'不支持的华泰柏瑞接口：{api_id}（可先调用 fund_skill_invoke(provider="htbr", action="catalog") 查看全部 67 个接口）')
     body_params = {k: v for k, v in (params or {}).items() if v is not None}
+
+    # Auto-resolve 6-digit fund/ETF symbols to innerCode / fundObject for escape-hatch calls
+    if api_id in _INNER_CODE_SINGLE_APIS and 'innerCode' not in body_params:
+        for alias in ('symbol', 'fundCode', 'secuCode', 'code'):
+            if alias in body_params:
+                raw_sym = body_params.pop(alias)
+                body_params['innerCode'] = await resolve_inner_code(str(raw_sym))
+                break
+    elif api_id in _INNER_CODE_LIST_APIS and 'fundObject' not in body_params:
+        for alias in ('symbols', 'symbol', 'fundCodes', 'fundCode', 'secuCodes', 'secuCode'):
+            if alias in body_params:
+                raw_val = body_params.pop(alias)
+                items = raw_val if isinstance(raw_val, list) else [raw_val]
+                body_params['fundObject'] = [await resolve_inner_code(str(x)) for x in items]
+                break
 
     async def _do_call(force_refresh: bool = False) -> httpx.Response:
         token = await _get_access_token(force_refresh=force_refresh)
@@ -325,7 +417,7 @@ async def query_etf_pcf(
         res = await invoke(
             'etf-pr-components',
             {'fundObject': [inner]},
-            unit_note='最新一期申赎清单（含收盘价、涨跌幅、市值占比、序号）',
+            unit_note='最新一期申赎清单（含收盘价、涨跌幅、市值占比、序号；已统一补充 ts_code/stock_code/stock_name。注意：本模式 applyCashPremiumRate 为百分数如 73.0 表示 73%；stockAmount=0 且必须现金替代通常为抽样零配）',
         )
         res['symbol'] = code6
         res['inner_code'] = inner
@@ -338,13 +430,16 @@ async def query_etf_pcf(
     if end_date:
         params['endDate'] = _norm_date_dash(end_date)
     if secu_code is not None:
-        params['secuCode'] = secu_code
+        if isinstance(secu_code, list):
+            params['secuCode'] = [_stock_ts_code(c)[0] for c in secu_code]
+        else:
+            params['secuCode'] = _stock_ts_code(secu_code)[0]
     if cash_substitute_sign is not None:
         params['cashSubstituteSign'] = cash_substitute_sign
     res = await invoke(
         'etf-pcf-data',
         params,
-        unit_note='历史多日原始 PCF 清单（15列源表字段，cashSubstituteSign: 1=允许,2=必须,3=禁止,4=退补）',
+        unit_note='历史多日原始 PCF 清单（已统一补充 ts_code/stock_code/stock_name；cashSubstituteSign: 1=允许,2=必须,3=禁止,4=退补；注意：本模式 applyCashPremiumRate 为小数如 0.73 表示 73%，与 latest 模式的百分数不同；stockAmount=0 且必须现金替代通常为抽样零配）',
     )
     res['symbol'] = code6
     res['mode'] = 'history'
@@ -387,7 +482,7 @@ async def query_etf_capital_flow(
         res = await invoke(
             'etf-capital-report',
             params,
-            unit_note=f'单只 ETF 资金报表（规模/份额/净申赎/融资净买入单位={_UNIT_LABELS[unit]}）',
+            unit_note=f'单只 ETF 资金报表（规模/份额/净申赎/融资净买入单位={_UNIT_LABELS[unit]}；注意：盘后当日 T 行的净申赎份额为 0、净值为空属交易所 T+1 结算占位，最新实际申赎以 T-1 交易日为准）',
         )
         res['symbol'] = code6
         res['inner_code'] = inner
@@ -455,7 +550,7 @@ async def query_fund_return_risk(
     res = await invoke(
         'fund-return-risk',
         params,
-        unit_note='基金/ETF 多周期收益与风险指标及同类排名（ReturnSum/MaxDD/Sharpe/Calmar/IR/AnnualReturn/AnnualVol）',
+        unit_note='基金/ETF 多周期收益与风险指标及同类排名（ReturnSum/MaxDD/Sharpe/Calmar/IR/AnnualReturn/AnnualVol）。注意：indexCycle=998（今年以来）不满一年时 AnnualReturn 为空，请取 ReturnSum 自行年化；单批建议 ≤50 只且勿高并发（存在 3s 频控）。',
     )
     res['symbols'] = codes
     return res

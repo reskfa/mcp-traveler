@@ -188,3 +188,87 @@ def test_cross_section_and_time_series_shapes_weekly_and_http(home, monkeypatch)
 
         ts_csv = client.get(ts['download_url']).text
         assert 'date,000001.SZ,600519.SH' in ts_csv
+
+
+def test_full_market_etf_time_series_not_truncated_to_50_cols(home, monkeypatch):
+    """Regression: symbols=None must resolve ALL >50 ETFs into CSV, while keeping MCP preview compact."""
+    import json
+    from pathlib import Path
+    from gateway import helpers
+
+    etf_codes = [f'51{i:04d}.SH' for i in range(80)]
+
+    async def fake_run(tasks, deadline, settings):
+        out = []
+        for t in tasks:
+            op = t['call']['operation']
+            if op == 'calendar':
+                out.append({'task': t, 'status': 'success', 'result': {'dates': ['2025-11-03', '2025-11-04'], 'raw': []}})
+            elif op == 'universe':
+                rows = [{'symbol': s, 'name': f'ETF{i}', 'exchange': 'SH', 'list_date': '2020-01-01', 'delist_date': None, 'status': 'listed'} for i, s in enumerate(etf_codes)]
+                out.append({'task': t, 'status': 'success', 'result': {
+                    'data': rows, 'universe_complete': True, 'current_complete': True, 'truncated': False, 'raw': [],
+                }})
+            elif op == 'daily':
+                day = t['call']['start_date']
+                rows = [{'symbol': s, 'date': day, 'close': 1.0 + i * 0.01} for i, s in enumerate(etf_codes)]
+                out.append({'task': t, 'status': 'success', 'result': {'data': rows, 'raw': [], 'strategy': 'native_full'}})
+        return out
+
+    monkeypatch.setattr(panel, '_run_tasks', fake_run)
+    monkeypatch.setattr(helpers, '_run_tasks', fake_run)
+
+    res = asyncio.run(panel.query_market_time_series(panel.TimeSeriesRequest(
+        scope='etf', start_date='2025-11-03', end_date='2025-11-04', field='close', provider='tushare',
+    )))
+    # Full 80 columns written to CSV (1 date + 80 symbols = 81 columns)
+    csv_header = Path(res['csv_path']).read_text(encoding='utf-8-sig').splitlines()[0].split(',')
+    assert len(csv_header) == 81
+    assert '510079.SH' in csv_header
+    # MCP preview trimmed cleanly with csv_path at top and well under 50KB
+    assert res['preview_only'] is True
+    assert res['full_col_count'] == 80
+    assert list(res.keys()).index('csv_path') < 6
+    assert len(json.dumps(res, ensure_ascii=False).encode('utf-8')) < 25000
+
+
+def test_native_full_auto_does_not_fallback_for_suspended_stocks(home, monkeypatch):
+    """Regression: when Tushare native_full succeeds with some suspended stocks absent, auto must NOT fall back."""
+    from gateway import helpers
+
+    called_providers = []
+
+    async def fake_run(tasks, deadline, settings):
+        out = []
+        for t in tasks:
+            called_providers.append((t['provider'], t['call']['operation']))
+            op = t['call']['operation']
+            if op == 'calendar':
+                out.append({'task': t, 'status': 'success', 'result': {'dates': ['2026-06-05'], 'raw': []}})
+            elif op == 'universe':
+                rows = [
+                    {'symbol': '600519.SH', 'name': '贵州茅台', 'exchange': 'SH', 'list_date': '2001-08-27', 'delist_date': None, 'status': 'listed'},
+                    {'symbol': '000001.SZ', 'name': '平安银行', 'exchange': 'SZ', 'list_date': '1991-04-03', 'delist_date': None, 'status': 'listed'},
+                    {'symbol': '600000.SH', 'name': '停牌示例', 'exchange': 'SH', 'list_date': '1999-11-10', 'delist_date': None, 'status': 'listed'},
+                ]
+                out.append({'task': t, 'status': 'success', 'result': {
+                    'data': rows, 'universe_complete': True, 'current_complete': True, 'truncated': False, 'raw': [],
+                }})
+            elif op == 'daily':
+                # Only 2 of 3 traded (600000.SH suspended)
+                rows = [
+                    {'symbol': '600519.SH', 'date': '2026-06-05', 'close': 1480.0},
+                    {'symbol': '000001.SZ', 'date': '2026-06-05', 'close': 12.1},
+                ]
+                out.append({'task': t, 'status': 'success', 'result': {'data': rows, 'raw': [], 'strategy': 'native_full'}})
+        return out
+
+    monkeypatch.setattr(panel, '_run_tasks', fake_run)
+    monkeypatch.setattr(helpers, '_run_tasks', fake_run)
+
+    res = asyncio.run(panel.query_market_cross_section(panel.CrossSectionRequest(
+        scope='stock', date='2026-06-05', fields=['close'], adjust='none', provider='auto',
+    )))
+    assert res['providers'] == ['tushare']
+    daily_provs = [p for p, op in called_providers if op == 'daily']
+    assert daily_provs == ['tushare']

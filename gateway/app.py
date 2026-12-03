@@ -58,9 +58,9 @@ async def etf_search_by_stock(stock_codes:list[str],page_num:int=1,page_size:int
     return await efund.search_etf_by_stock(stock_codes=stock_codes,page_num=page_num,page_size=page_size,sort_by=sort_by,sort_order=sort_order)
 
 @mcp.tool()
-async def etf_screen_advanced(filters:dict|None=None,page_num:int=1,page_size:int=20)->dict:
-    """公募 ETF Skill（易方达 Index-Hub v3）：服务端多因子 ETF 筛选器（支持规模、PE/PB 分位、资金净流入、费率、跟踪误差、股息率等）。注意本接口规模/资金流单位为【元】。"""
-    return await efund.search_etf_advanced(filters=filters,page_num=page_num,page_size=page_size)
+async def etf_screen_advanced(filters:dict|None=None,page_num:int=1,page_size:int=20,sort_field:str|None=None,sort_order:str|None=None,keyword:str|None=None,fund_codes:list[str]|None=None)->dict:
+    """公募 ETF Skill（易方达 Index-Hub v3）：服务端多因子 ETF 筛选与排序器（支持 sort_field 如 fundScale/netInflow1W/PETtm/dividendYield、sort_order=asc/desc、page_num 翻页）。注意本接口规模/资金流单位为【元】，单页上限 100 条。"""
+    return await efund.search_etf_advanced(filters=filters,page_num=page_num,page_size=page_size,sort_field=sort_field,sort_order=sort_order,keyword=keyword,fund_codes=fund_codes)
 
 @mcp.tool()
 async def etf_detail_and_holdings(fund_codes:list[str],include_holdings:bool=True)->dict:
@@ -84,7 +84,7 @@ async def etf_margin_data(symbol:str,start_date:str|None=None,end_date:str|None=
 
 @mcp.tool()
 async def fund_return_risk(symbols:list[str],indices:list[str]|None=None,index_cycle:list[int]|None=None,start_date:str|None=None,end_date:str|None=None)->dict:
-    """公募 ETF Skill（华泰柏瑞聚源）：查询基金/ETF 多周期收益与风险指标及同类排名（ReturnSum/MaxDD/Sharpe/Calmar/IR/AnnualReturn/AnnualVol）。"""
+    """公募 ETF Skill（华泰柏瑞聚源）：查询基金/ETF 多周期收益与风险指标及同类排名（ReturnSum/MaxDD/Sharpe/Calmar/IR/AnnualReturn/AnnualVol）。单批建议 ≤50 只、勿高并发（内置 3s 频控）；indexCycle=998（今年以来）时 AnnualReturn 为空，请用 ReturnSum 自行年化。"""
     return await htbr.query_fund_return_risk(symbols=symbols,indices=indices,index_cycle=index_cycle,start_date=start_date,end_date=end_date)
 
 @mcp.tool()
@@ -385,7 +385,7 @@ async def fund_skills_etf_by_stock_api(request:fund_skills.EtfByStockRequest):
     return await efund.search_etf_by_stock(stock_codes=request.stock_codes,page_num=request.page_num,page_size=request.page_size,sort_by=request.sort_by,sort_order=request.sort_order)
 @app.post('/api/fund-skills/etf-screen')
 async def fund_skills_etf_screen_api(request:fund_skills.EtfScreenRequest):
-    return await efund.search_etf_advanced(filters=request.filters,page_num=request.page_num,page_size=request.page_size)
+    return await efund.search_etf_advanced(filters=request.filters,page_num=request.page_num,page_size=request.page_size,sort_field=request.sort_field,sort_order=request.sort_order,keyword=request.keyword,fund_codes=request.fund_codes)
 @app.post('/api/fund-skills/etf-detail-holdings')
 async def fund_skills_etf_detail_holdings_api(request:fund_skills.EtfDetailHoldingsRequest):
     return await fund_skills.run_etf_detail_and_holdings(request)

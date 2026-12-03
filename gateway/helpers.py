@@ -324,7 +324,7 @@ def _symbols_route(c, scope, provider, need_history=False):
     return [name for name in sorted(base, key=rank) if meta.get(name, {}).get('support') != 'unsupported']
 
 
-def _store_helper(helper_name, request, payload):
+def _store_helper(helper_name, request, payload, *, full: bool = False):
     rid = uuid.uuid4().hex
     folder = config.ROOT / 'local/results'
     folder.mkdir(parents=True, exist_ok=True)
@@ -348,19 +348,26 @@ def _store_helper(helper_name, request, payload):
     }
     config.write_json(folder / f'{rid}.raw.json', config.redact(payload.get('raws', [])))
     config.write_json(folder / f'{rid}.json', config.redact(answer))
-    if helper_name == 'market_symbols' and len(rows) > PREVIEW_ROW_LIMIT:
-        trimmed = dict(answer)
-        trimmed['data'] = rows[:PREVIEW_ROW_LIMIT]
-        trimmed['symbols_preview'] = (trimmed.get('symbols') or [])[:PREVIEW_ROW_LIMIT]
-        trimmed['symbols'] = trimmed['symbols_preview']
-        trimmed['symbols_truncated'] = True
-        if 'field_sources' in trimmed and isinstance(trimmed['field_sources'], list):
-            trimmed['field_sources'] = trimmed['field_sources'][:PREVIEW_ROW_LIMIT]
-        trimmed['preview_only'] = True
-        trimmed['preview_row_count'] = PREVIEW_ROW_LIMIT
-        trimmed['full_row_count'] = len(rows)
-        trimmed['preview_notice'] = preview_notice(PREVIEW_ROW_LIMIT, len(rows), csv_path)
-        return trimmed
+    if not full and helper_name == 'market_symbols' and len(rows) > PREVIEW_ROW_LIMIT:
+        trimmed_body = dict(answer)
+        trimmed_body['data'] = rows[:PREVIEW_ROW_LIMIT]
+        trimmed_body['symbols_preview'] = (trimmed_body.get('symbols') or [])[:PREVIEW_ROW_LIMIT]
+        trimmed_body['symbols'] = trimmed_body['symbols_preview']
+        trimmed_body['symbols_truncated'] = True
+        if 'field_sources' in trimmed_body and isinstance(trimmed_body['field_sources'], list):
+            trimmed_body['field_sources'] = trimmed_body['field_sources'][:PREVIEW_ROW_LIMIT]
+        head = {
+            'status': trimmed_body.get('status'),
+            'complete': trimmed_body.get('complete'),
+            'scope': trimmed_body.get('scope'),
+            'provider': trimmed_body.get('provider'),
+            'full_row_count': len(rows),
+            'preview_row_count': PREVIEW_ROW_LIMIT,
+            'preview_only': True,
+            'csv_path': csv_path,
+            'preview_notice': preview_notice(PREVIEW_ROW_LIMIT, len(rows), csv_path),
+        }
+        return {**head, **{k: v for k, v in trimmed_body.items() if k not in head}}
     return answer
 
 
@@ -455,7 +462,7 @@ async def query_trade_calendar(request: TradeCalendarRequest):
     return _store_helper('trade_calendar', request, payload)
 
 
-async def query_market_symbols(request: MarketSymbolsRequest):
+async def query_market_symbols(request: MarketSymbolsRequest, *, full: bool = False):
     request = MarketSymbolsRequest.model_validate(request.model_dump())
     c = config.load()
     settings = _settings(c)
@@ -584,7 +591,7 @@ async def query_market_symbols(request: MarketSymbolsRequest):
         'notes': list(dict.fromkeys(notes)),
         'elapsed_seconds': round(time.monotonic() - start, 2),
     }
-    return _store_helper('market_symbols', request, payload)
+    return _store_helper('market_symbols', request, payload, full=full)
 
 
 def _search_route(c, scope, provider):

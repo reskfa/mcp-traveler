@@ -49,12 +49,26 @@ def _iso(value):
     return value
 
 
+def _is_fund_like(sym: str) -> bool:
+    return bool(re.fullmatch(r'\d{6}\.OF', sym) or re.fullmatch(r'16\d{4}\.SZ', sym) or is_etf_symbol(sym))
+
+
+def _normalize_explore_symbol(raw: str) -> str:
+    s = str(raw or '').strip().upper()
+    if re.fullmatch(r'\d{6}\.OF', s):
+        return s
+    norm = normalize_symbol(s)
+    if not norm or not re.fullmatch(r'\d{6}\.(?:SH|SZ|BJ)', norm):
+        raise ValueError(f'证券代码格式不正确：{raw}')
+    return norm
+
+
 def _infer_scope(symbol: str | None, symbols: list[str] | None, scope: Scope | None) -> Scope:
     sample = symbol or (symbols[0] if symbols else None)
     if sample:
         if is_cb_symbol(sample):
             inferred: Scope = 'convertible_bond'
-        elif is_etf_symbol(sample):
+        elif _is_fund_like(sample):
             inferred = 'etf'
         else:
             inferred = 'stock'
@@ -86,18 +100,13 @@ class ExploreFieldRequest(BaseModel):
         if self.symbol and self.symbols:
             raise ValueError('symbol 与 symbols 请二选一')
         if self.symbol:
-            norm = normalize_symbol(self.symbol)
-            if not norm or not re.fullmatch(r'\d{6}\.(?:SH|SZ|BJ)', norm):
-                raise ValueError(f'证券代码格式不正确：{self.symbol}')
-            self.symbol = norm
+            self.symbol = _normalize_explore_symbol(self.symbol)
         if self.symbols is not None:
             if not self.symbols:
                 raise ValueError('symbols 不能为空数组；省略 symbol/symbols 表示全市场探索')
             cleaned = []
             for s in self.symbols:
-                norm = normalize_symbol(s)
-                if not norm or not re.fullmatch(r'\d{6}\.(?:SH|SZ|BJ)', norm):
-                    raise ValueError(f'证券代码格式不正确：{s}')
+                norm = _normalize_explore_symbol(s)
                 if norm not in cleaned:
                     cleaned.append(norm)
             self.symbols = cleaned

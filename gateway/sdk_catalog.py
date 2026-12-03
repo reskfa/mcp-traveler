@@ -372,10 +372,21 @@ def build_tushare_params(api_entry: dict, req: dict) -> dict | None:
     kwargs = {}
     symbol = req.get('symbol')
     symbols = req.get('symbols') or []
-    if symbol and 'ts_code' in allowed:
-        kwargs['ts_code'] = symbol
-    elif len(symbols) == 1 and 'ts_code' in allowed:
-        kwargs['ts_code'] = symbols[0]
+    is_stock_reverse_portfolio = (
+        api_entry.get('api_name') == 'fund_portfolio'
+        and 'symbol' in allowed
+        and req.get('scope') == 'stock'
+    )
+    if symbol:
+        if is_stock_reverse_portfolio:
+            kwargs['symbol'] = symbol
+        elif 'ts_code' in allowed:
+            kwargs['ts_code'] = symbol
+    elif len(symbols) == 1:
+        if is_stock_reverse_portfolio:
+            kwargs['symbol'] = symbols[0]
+        elif 'ts_code' in allowed:
+            kwargs['ts_code'] = symbols[0]
 
     def compact_d(d):
         return d.replace('-', '') if d else None
@@ -385,6 +396,8 @@ def build_tushare_params(api_entry: dict, req: dict) -> dict | None:
     if req.get('date'):
         if 'trade_date' in allowed:
             kwargs['trade_date'] = compact_d(req['date'])
+        elif 'nav_date' in allowed:
+            kwargs['nav_date'] = compact_d(req['date'])
         elif 'date' in allowed:
             kwargs['date'] = compact_d(req['date'])
         elif 'end_date' in allowed:
@@ -393,8 +406,10 @@ def build_tushare_params(api_entry: dict, req: dict) -> dict | None:
         kwargs['start_date'] = compact_d(req['start_date'])
     if req.get('end_date') and 'end_date' in allowed:
         kwargs['end_date'] = compact_d(req['end_date'])
-    # Require at least one bounding parameter so we don't accidentally pull millions of rows
-    if not kwargs and ('ts_code' in allowed or 'trade_date' in allowed):
+    # Require at least one bounding parameter so we don't accidentally pull millions of rows,
+    # except for bounded reference tables (stock_basic, index_member_all, etf_basic, etc.).
+    safe_unbounded = {'stock_basic', 'index_member_all', 'index_classify', 'etf_basic', 'fund_basic', 'cb_basic', 'ths_index'}
+    if not kwargs and ('ts_code' in allowed or 'trade_date' in allowed) and api_entry.get('api_name') not in safe_unbounded:
         return None
     # Always request full documented fields for Tushare Pro APIs (same quota cost,
     # prevents dropping non-default columns like cb_over_rate / cb_value / bond_value).

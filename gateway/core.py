@@ -175,11 +175,25 @@ async def query(request:Query):
     rid=uuid.uuid4().hex;folder=config.ROOT/'local/results';folder.mkdir(parents=True,exist_ok=True)
     config.write_json(folder/f'{rid}.raw.json',config.redact(raws[0]['raw'] if len(raws)==1 else raws))
     from .coverage import coverage
+    from .tabular import MAX_MCP_PREVIEW_BYTES, PREVIEW_ROW_LIMIT, preview_notice, prioritize_keys, write_csv_and_describe
     data_coverage=coverage(raws,data)
     if data_coverage['status']=='partial':notes.append(data_coverage['note'])
-    answer={'status':'unsupported' if unsupported else 'success','requested_provider':request.provider,'alternatives':[{'dataset':'cb_basic','fields':['call_clause','put_clause','reset_clause'],'description':'当前合同条款原文（非历史公告）','provider':'auto'}] if unsupported else [],'coverage':data_coverage,'id':rid,'dataset':q['dataset'],'provider':contributors[0] if len(contributors)==1 else ('mixed' if contributors else None),'providers':contributors,'upstream':' + '.join(upstreams),'query':q,'fetched_at':now(),'elapsed_seconds':round(time.monotonic()-start,2),'row_count':len(data),'data':data[:100],'field_sources':provenance[:100],'missing_fields':missing,'complete':not missing and data_coverage['status']!='partial','fields':{f:{'label':FIELDS[q['dataset']][f],'unit':UNITS[q['dataset']][f],'source_definitions':source_definitions(q['dataset'],f,contributors),**{k:v for k,v in dictionary_fields(q['dataset'])[f].items() if k in ['data_type','group','record_schema']}} for f in request.fields},'notes':notes,'attempts':attempts,'raw_path':str(folder/f'{rid}.raw.json'),'data_path':str(folder/f'{rid}.json'),'download_url':f'/api/results/{rid}/csv','raw_url':f'/api/results/{rid}/raw'}
-    config.write_json(folder/f'{rid}.json',{**answer,'data':data,'field_sources':provenance})
-    return answer
+    csv_cols=['symbol','date']+list(request.fields) if data else None
+    csv_path,desc=write_csv_and_describe(data,folder/f'{rid}.csv',csv_cols)
+    answer={'status':'unsupported' if unsupported else 'success','requested_provider':request.provider,'alternatives':[{'dataset':'cb_basic','fields':['call_clause','put_clause','reset_clause'],'description':'当前合同条款原文（非历史公告）','provider':'auto'}] if unsupported else [],'coverage':data_coverage,'id':rid,'dataset':q['dataset'],'provider':contributors[0] if len(contributors)==1 else ('mixed' if contributors else None),'providers':contributors,'upstream':' + '.join(upstreams),'query':q,'fetched_at':now(),'elapsed_seconds':round(time.monotonic()-start,2),'row_count':len(data),'csv_path':csv_path,'data':data[:100],'field_sources':provenance[:100],'missing_fields':missing,'complete':not missing and data_coverage['status']!='partial','fields':{f:{'label':FIELDS[q['dataset']][f],'unit':UNITS[q['dataset']][f],'source_definitions':source_definitions(q['dataset'],f,contributors),**{k:v for k,v in dictionary_fields(q['dataset'])[f].items() if k in ['data_type','group','record_schema']}} for f in request.fields},'notes':notes,'attempts':attempts,'raw_path':str(folder/f'{rid}.raw.json'),'data_path':str(folder/f'{rid}.json'),'download_url':f'/api/results/{rid}/csv','raw_url':f'/api/results/{rid}/raw'}
+    config.write_json(folder/f'{rid}.json',config.redact({**answer,'data':data,'field_sources':provenance}))
+    redacted=config.redact(answer)
+    if len(data)>PREVIEW_ROW_LIMIT or len(json.dumps(redacted,ensure_ascii=False,default=str).encode('utf-8'))>MAX_MCP_PREVIEW_BYTES+8000:
+        preview_n=min(len(data),30)
+        redacted['data']=data[:preview_n]
+        redacted['field_sources']=provenance[:preview_n]
+        redacted['preview_only']=True
+        redacted['preview_row_count']=preview_n
+        redacted['full_row_count']=len(data)
+        redacted['preview_notice']=preview_notice(preview_n,len(data),csv_path)
+        redacted['describe']=desc
+        return prioritize_keys(redacted,['status','csv_path','preview_notice','preview_only','full_row_count','preview_row_count','dataset','provider','providers','coverage'])
+    return redacted
 
 class QueryFailure(Exception):
     def __init__(self,attempts):self.attempts=attempts;super().__init__('没有来源完成查询')

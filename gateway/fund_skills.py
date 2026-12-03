@@ -20,6 +20,10 @@ class EtfScreenRequest(BaseModel):
     filters: dict[str, Any] = Field(default_factory=dict)
     page_num: int = 1
     page_size: int = 20
+    sort_field: str | None = None
+    sort_order: str | None = None
+    keyword: str | None = None
+    fund_codes: list[str] | None = None
 
 
 class EtfDetailHoldingsRequest(BaseModel):

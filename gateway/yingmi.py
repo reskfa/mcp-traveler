@@ -17,7 +17,16 @@ from typing import Any
 import httpx
 
 from . import config
-from .tabular import PREVIEW_ROW_LIMIT, describe_rows, preview_notice, write_csv_and_describe
+from .tabular import (
+    MAX_MCP_PREVIEW_BYTES,
+    PREVIEW_COL_LIMIT,
+    PREVIEW_ROW_LIMIT,
+    describe_rows,
+    preview_notice,
+    preview_rows_within_budget,
+    prioritize_keys,
+    write_csv_and_describe,
+)
 
 BASE_URL = 'https://stargate.yingmi.com/mcp/v2'
 DEFAULT_TIMEOUT = 35.0
@@ -196,14 +205,31 @@ async def call_tool(tool_name: str, arguments: dict[str, Any] | None = None, *, 
         out['row_count'] = total
         if summary:
             out['summary'] = summary
-        if total > PREVIEW_ROW_LIMIT:
+        raw_bytes = len(json.dumps(rows, ensure_ascii=False, default=str).encode('utf-8')) if rows else 0
+        if total > PREVIEW_ROW_LIMIT or raw_bytes > MAX_MCP_PREVIEW_BYTES:
             rid = uuid.uuid4().hex
             csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/results' / f'{rid}.csv')
-            out['data'] = rows[:PREVIEW_ROW_LIMIT]
+            trimmed_rows, shown_cols, total_cols = preview_rows_within_budget(
+                rows,
+                max_rows=min(PREVIEW_ROW_LIMIT, 20),
+                max_cols=max(PREVIEW_COL_LIMIT, 15),
+                max_bytes=12000,
+            )
+            out['data'] = trimmed_rows
             out['truncated'] = True
             out['csv_path'] = csv_path
+            out['preview_row_count'] = len(trimmed_rows)
+            out['full_row_count'] = total
             out['describe'] = desc
-            out['notice'] = preview_notice(PREVIEW_ROW_LIMIT, total, csv_path)
+            out['notice'] = preview_notice(
+                len(trimmed_rows), total, csv_path,
+                shown_cols=shown_cols if shown_cols < total_cols else None,
+                total_cols=total_cols if shown_cols < total_cols else None,
+            )
+            out = prioritize_keys(out, [
+                'provider', 'tool', 'status', 'csv_path', 'notice', 'truncated',
+                'full_row_count', 'preview_row_count', 'note', 'summary', 'describe',
+            ])
         else:
             out['data'] = rows
             out['truncated'] = False

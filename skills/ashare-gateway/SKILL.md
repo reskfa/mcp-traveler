@@ -12,7 +12,11 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 1. **跨券或全市场行情先用专用市场工具**：名单用 `query_market_universe`，多券／全市场日线用 `query_market_daily`，区间收益排名用 `query_market_returns`，不要循环旧单券工具。`symbols=None`（省略）才是全市场，空数组无效。`provider="auto"` 的市场查询优先原生全量／批量能力，不沿用旧单券逐券优先级。
 2. 单券及其他需求用 `search_metrics` 找常用字段或个人取法。只有含义匹配才复用；相近字段不能替代用户所要的名单、范围或口径。需要时用 `data_catalog(dataset, field)` 定点查定义，不读整本字典。
 3. **没有精确匹配时，统一使用多源探针 `explore_field`**：直接传入需求描述、证券（单券 `symbol` / 多券 `symbols` / 省略即全市场）与时间参数。`explore_field` **不重查字典、不早停**，按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引）。若想指定某来源的工具或 SDK 接口，传 `tool_overrides={"tushare": "cb_daily"}`。
-4. **预览 + `describe` + 本地 CSV（防爆 Token）**：`explore_field`、`query_market_cross_section`、`query_market_time_series`、`helper_market_symbols` 在大结果时只返回前 20~50 行预览 + `describe`（总行数、列数、日期范围、非空统计、数值均值/极值）+ 完整本地 **`csv_path`**。需要做统计计算（均值、排名、汇总、画图）时，**直接用 Python/`pandas.read_csv(csv_path)` 读取本地 CSV**，不要在上下文中硬塞全市场裸 JSON。
+4. **预览 + `describe` + 本地 CSV（防爆 Token）**：大表工具（`explore_field`、`query_market_cross_section`、`query_market_time_series`、`helper_market_symbols`、`query_etf_daily` 及三大扩展源）会在返回 JSON **最顶部**给出 `csv_path`、`preview_notice`、`full_row_count`、`full_col_count`，正文仅保留受字节预算约束的少量行列预览。需要做统计计算（全市场回撤/年化/排名/画图）时，**直接用 Python/`pandas.read_csv(csv_path)` 读取本地 CSV**，切勿把预览当全量。
+5. **批量与频控最佳实践**：
+   - 全市场 ETF 一整年日线/复权收益回撤计算：优先用 `query_market_time_series(scope="etf", adjust="hfq", provider="tushare")`（已修复全市场 50 列截断并内置 Tushare 历史日线并发+磁盘缓存）；若首次冷缓存跨度超 6 个月，可按季度/半年分 2~3 段并发拉取再在 pandas 拼接，避免触发客户端 30s 超时。
+   - 华泰柏瑞 `fund_return_risk` 内置 3 秒频控，**单批建议 ≤ 50 只、串行或 ≤ 2 并发**；`indexCycle=998`（今年以来）不满一年时 `AnnualReturn` 为 `NaN`，请取 `ReturnSum` 自行年化；`etf-active-list` 仅含主动管理型 ETF，查全市场 ETF 请用 `helper_market_symbols(scope="etf")`。
+   - 易方达 `etf_screen_advanced` 单页上限 100 条（超 100 需用 `page_num` 翻页）。
 5. **由 Agent 汇总口径并决定入库**：收到 `explore_field` 对比包后，横向比较各家来源的列名、单位、数值与口径差异，自行判断或请用户拍板；确认后调用 `save_explored_field(exploration_id, label, sources=[...])`，**一次将一家或多家来源同时写入个人字典**，后续走常规查询自动补齐复用。
 6. 回答注明实际来源、日期和单位，保留缺值。查看 `coverage` 与完整结果路径，不把前100行预览、搜索片段或保存成功说成已经取全。市场探索响应不裁100行，但仍须看上游总数与截断证据；基本信息当前档案不能冒充历史时点资料。
 

@@ -6,10 +6,12 @@ concurrency and cross-provider coverage live in market.py.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections import defaultdict
 from datetime import date
 
+from . import config
 from .acquisition import acquire, records
 from .basic_info import pick
 from .catalog import FIELDS
@@ -319,7 +321,35 @@ def _ifind_calendar(remote, call):
             'notes': _index_calendar_notes('iFinD MCP ', end_date)}
 
 
+def _tushare_daily_cache_enabled(sdk):
+    if os.environ.get('MCP_TRAVELER_DISABLE_DAILY_CACHE') == '1':
+        return False
+    return bool(getattr(sdk, '_enable_daily_cache', False)) or type(sdk).__module__.startswith('tushare')
+
+
+def _tushare_cached_day(sdk, cache_kind, day, method, args, limit):
+    """Fetch a single Tushare trade_date with immutable disk cache for past dates."""
+    use_cache = _tushare_daily_cache_enabled(sdk) and day < date.today().isoformat()
+    cache_path = config.ROOT / 'local/cache/tushare_daily' / f'{cache_kind}_{day}.json'
+    if use_cache and cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding='utf-8'))
+            if isinstance(cached, list) and cached:
+                return cached, {'cached': True, 'row_count': len(cached), 'trade_date': day}, False
+        except Exception:
+            pass
+    part, evidence, hit_limit = _paged(method, args, limit)
+    if use_cache and part and not hit_limit:
+        try:
+            config.write_json(cache_path, part)
+        except Exception:
+            pass
+    return part, evidence, hit_limit
+
+
 def _tushare_daily(sdk, scope, call):
+    from concurrent.futures import ThreadPoolExecutor
+
     dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily'}[scope]
     method = getattr(sdk, {'stock': 'daily', 'convertible_bond': 'cb_daily', 'etf': 'fund_daily'}[scope])
     adj_method = getattr(sdk, 'adj_factor', None) if scope == 'stock' else (getattr(sdk, 'fund_adj', None) if scope == 'etf' else None)
@@ -327,6 +357,9 @@ def _tushare_daily(sdk, scope, call):
     fields = list(call['fields'])
     source_fields = ['ts_code', 'trade_date'] + list(dict.fromkeys(
         SOURCE_COLUMNS[field][0] for field in fields if field in SOURCE_COLUMNS))
+    # Cache with full standard columns when caching is enabled so any field subset hits the same cache.
+    all_std_cols = ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'pre_close', 'pct_chg', 'vol', 'amount']
+    req_fields_str = ','.join(all_std_cols) if _tushare_daily_cache_enabled(sdk) and set(source_fields) <= set(all_std_cols) else ','.join(source_fields)
     symbols = set(call.get('symbols') or [])
     selected = set(fields)
     rows = []
@@ -335,21 +368,37 @@ def _tushare_daily(sdk, scope, call):
     adjust = call.get('adjust', 'none')
     supports_adj = scope in {'stock', 'etf'}
     factor_rows_by_date = {}
-    for day in call.get('trade_dates') or [call['start_date']]:
-        args = {'trade_date': day.replace('-', ''), 'fields': ','.join(source_fields)}
-        part, evidence, hit_limit = _paged(method, args, limit)
-        truncated |= hit_limit
+    trade_dates = list(call.get('trade_dates') or [call['start_date']])
+
+    def _fetch_one_day(day):
+        args = {'trade_date': day.replace('-', ''), 'fields': req_fields_str}
+        part, evidence, hit_l1 = _tushare_cached_day(sdk, f'{scope}_daily', day, method, args, limit)
+        f_rows, f_ev, hit_l2 = [], None, False
+        if adjust != 'none' and supports_adj and adj_method is not None:
+            f_rows, f_ev, hit_l2 = _tushare_cached_day(
+                sdk,
+                f'{scope}_adj',
+                day,
+                adj_method,
+                {'trade_date': day.replace('-', ''), 'fields': 'ts_code,trade_date,adj_factor'},
+                6000,
+            )
+        return day, part, evidence, hit_l1, f_rows, f_ev, hit_l2
+
+    if len(trade_dates) > 1 and _tushare_daily_cache_enabled(sdk):
+        with ThreadPoolExecutor(max_workers=min(6, len(trade_dates))) as pool:
+            day_results = list(pool.map(_fetch_one_day, trade_dates))
+    else:
+        day_results = [_fetch_one_day(day) for day in trade_dates]
+
+    for day, part, evidence, hit_l1, factor_rows, factor_evidence, hit_l2 in day_results:
+        truncated |= hit_l1 or hit_l2
         entry = {'trade_date': day, 'rows': evidence}
         factors = {}
         if adjust != 'none' and supports_adj and adj_method is not None:
-            factor_rows, factor_evidence, hit_limit = _paged(
-                adj_method,
-                {'trade_date': day.replace('-', ''), 'fields': 'ts_code,trade_date,adj_factor'},
-                6000)
             entry['factors'] = factor_evidence
             factor_rows_by_date[day] = factor_rows
             factors = {normalize_symbol(row.get('ts_code')): (number(row.get('adj_factor')), norm_date(row.get('trade_date'))) for row in factor_rows}
-            truncated |= hit_limit
         for item in part:
             symbol = normalize_symbol(item.get('ts_code'))
             actual = norm_date(item.get('trade_date'))
@@ -367,7 +416,9 @@ def _tushare_daily(sdk, scope, call):
             if adjust != 'none' and supports_adj:
                 factor, _ = factors.get(symbol, (None, None))
                 if factor is None:
-                    raise RuntimeError(f'{symbol}在{actual}缺少复权因子')
+                    if 0 < len(symbols) <= 20:
+                        raise RuntimeError(f'{symbol}在{actual}缺少复权因子')
+                    continue
                 row['_adj_factor'] = factor
             rows.append(row)
         raw.append(entry)
@@ -394,7 +445,14 @@ def _tushare_daily(sdk, scope, call):
                 and (factor := number(item.get('adj_factor'))) is not None
             }
         for symbol, group in grouped.items():
-            anchor = anchor_factors.get(symbol) if adjust == 'qfq' else None
+            if adjust == 'qfq':
+                anchor = anchor_factors.get(symbol)
+            elif len(grouped) > 20:
+                # Tushare adj_factor / fund_adj is already cumulative from listing day (1.0);
+                # avoid N=1700~5000 serial per-symbol factor history requests on full-market hfq.
+                anchor = 1.0
+            else:
+                anchor = None
             if not anchor:
                 # Delisted securities may be absent from the latest all-market factor table.
                 # Full per-symbol history also gives hfq its true first-factor anchor.

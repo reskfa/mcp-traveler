@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 import uuid
@@ -18,7 +19,16 @@ from typing import Any
 import httpx
 
 from . import config
-from .tabular import PREVIEW_ROW_LIMIT, describe_rows, preview_notice, write_csv_and_describe
+from .tabular import (
+    MAX_MCP_PREVIEW_BYTES,
+    PREVIEW_COL_LIMIT,
+    PREVIEW_ROW_LIMIT,
+    describe_rows,
+    preview_notice,
+    preview_rows_within_budget,
+    prioritize_keys,
+    write_csv_and_describe,
+)
 
 BASE_URL = 'https://www.etf.com.cn/api/etf-api-service'
 DEFAULT_TIMEOUT = 25.0
@@ -154,14 +164,42 @@ def _package_response(path: str, method: str, raw_body: dict[str, Any], *, unit_
     if rows is not None:
         total = len(rows)
         out['row_count'] = total
-        if total > PREVIEW_ROW_LIMIT:
+        raw_bytes = len(json.dumps(rows, ensure_ascii=False, default=str).encode('utf-8')) if rows else 0
+        if total > PREVIEW_ROW_LIMIT or raw_bytes > MAX_MCP_PREVIEW_BYTES:
             rid = uuid.uuid4().hex
             csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/results' / f'{rid}.csv')
-            out['data'] = rows[:PREVIEW_ROW_LIMIT]
+            trimmed_rows, shown_cols, total_cols = preview_rows_within_budget(
+                rows,
+                max_rows=min(PREVIEW_ROW_LIMIT, 20),
+                max_cols=PREVIEW_COL_LIMIT,
+                max_bytes=12000,
+                drop_highlight_keys=True,
+            )
+            out['data'] = trimmed_rows
             out['truncated'] = True
             out['csv_path'] = csv_path
-            out['describe'] = desc
-            out['notice'] = preview_notice(PREVIEW_ROW_LIMIT, total, csv_path)
+            out['preview_row_count'] = len(trimmed_rows)
+            out['full_row_count'] = total
+            if shown_cols < total_cols:
+                out['preview_col_count'] = shown_cols
+                out['full_col_count'] = total_cols
+            out['describe'] = {
+                'row_count': desc['row_count'],
+                'col_count': desc['col_count'],
+                'columns': desc['columns'][:PREVIEW_COL_LIMIT],
+                'date_range': desc.get('date_range'),
+                'unique_symbols': desc.get('unique_symbols'),
+            }
+            out['notice'] = preview_notice(
+                len(trimmed_rows), total, csv_path,
+                shown_cols=shown_cols if shown_cols < total_cols else None,
+                total_cols=total_cols if shown_cols < total_cols else None,
+            )
+            out = prioritize_keys(out, [
+                'provider', 'status', 'csv_path', 'notice', 'truncated',
+                'full_row_count', 'preview_row_count', 'full_col_count', 'preview_col_count',
+                'path', 'method', 'unit_note', 'summary', 'describe',
+            ])
         else:
             out['data'] = rows
             out['truncated'] = False
@@ -237,16 +275,49 @@ async def search_etf_advanced(
     filters: dict[str, Any] | None = None,
     page_num: int = 1,
     page_size: int = 20,
+    sort_field: str | None = None,
+    sort_order: str | None = None,
+    keyword: str | None = None,
+    fund_codes: list[str] | None = None,
 ) -> dict[str, Any]:
-    body = dict(filters or {})
-    body.setdefault('pageNum', max(1, int(page_num)))
-    body.setdefault('pageSize', max(1, min(100, int(page_size))))
-    return await invoke(
+    raw_filters = dict(filters or {})
+    top_level_keys = {'keyword', 'sortField', 'sortOrder', 'fundCodes', 'page', 'pageSize', 'requestId'}
+    body: dict[str, Any] = {}
+    nested_filters: dict[str, Any] = {}
+    for k, v in raw_filters.items():
+        if v is None:
+            continue
+        if k == 'filters' and isinstance(v, dict):
+            nested_filters.update(v)
+        elif k in top_level_keys:
+            body[k] = v
+        elif k == 'pageNum':
+            body.setdefault('page', v)
+        else:
+            nested_filters[k] = v
+    if nested_filters:
+        body['filters'] = nested_filters
+    if keyword is not None:
+        body['keyword'] = keyword
+    if sort_field is not None:
+        body['sortField'] = sort_field
+    if sort_order is not None:
+        body['sortOrder'] = sort_order
+    if fund_codes:
+        body['fundCodes'] = [_norm_code(c) for c in fund_codes]
+    req_size = int(body.get('pageSize', page_size))
+    capped_size = max(1, min(100, req_size))
+    body['page'] = max(1, int(body.get('page', page_num)))
+    body['pageSize'] = capped_size
+    res = await invoke(
         'POST',
         '/skill/v3/search/etf-advanced',
         body=body,
-        unit_note='多因子 ETF 筛选（注意：本接口中规模与资金流单位为【元】，与 etf/detail 的【万元】不同）',
+        unit_note='多因子 ETF 筛选（注意：本接口中规模与资金流单位为【元】，与 etf/detail 的【万元】不同；单页上限 100 条；支持 page 翻页与 sortField/sortOrder 服务端排序）',
     )
+    if req_size > 100:
+        res['page_size_capped_note'] = f'请求 page_size={req_size} 已按上游上限截断为 100，请通过 page_num 翻页获取更多结果'
+    return res
 
 
 async def query_etf_detail(fund_codes: list[str]) -> dict[str, Any]:

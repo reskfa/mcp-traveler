@@ -69,7 +69,7 @@ def choice_date(header):
         if m:return f'{m[1]}-{month_day}'
     return norm_date(s)
 
-CHOICE_ROW_TABLE_COLUMNS = {'序号', '代码', '证券代码', '股票代码', '债券代码', '名称', '股票简称', '证券简称', '债券简称'}
+CHOICE_ROW_TABLE_COLUMNS = {'序号', '代码', '证券代码', '股票代码', '债券代码', '基金代码', '产品代码', '名称', '股票简称', '证券简称', '债券简称', '基金简称', '基金名称', '产品简称'}
 
 def is_choice_row_table(block):
     columns=block.get('columns') if isinstance(block,dict) else None

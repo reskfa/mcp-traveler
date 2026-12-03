@@ -459,9 +459,9 @@ def _fetch_ifind(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
             elif '涨跌幅' in k:
                 entry['pct_change'] = number(v, u)
             elif '成交量' in k:
-                entry['volume'] = _vol_to_hands(v, u)
+                entry['volume'] = _vol_to_hands(v, u or k)
             elif '成交额' in k:
-                entry['amount'] = number(v, '元' if '元' in (u + k) else u)
+                entry['amount'] = number(v, u or k)
             elif '累计单位净值' in k:
                 entry['accum_nav'] = number(v, u)
             elif '单位净值' in k and '增长率' not in k and '币种' not in k:
@@ -477,7 +477,11 @@ def _fetch_ifind(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
             for pf in ('open', 'high', 'low', 'close', 'pre_close'):
                 if entry.get(pf) is not None:
                     entry[pf] = round(entry[pf] * ratio, 6)
-    out = [{'symbol': symbol, 'date': d, **{f: by_date[d].get(f) for f in fields}} for d in sorted(by_date.keys())]
+    out = [
+        {'symbol': symbol, 'date': d, **{f: by_date[d].get(f) for f in fields}}
+        for d in sorted(by_date.keys())
+        if any(by_date[d].get(f) is not None for f in fields)
+    ]
     return {'data': out, 'raw': raw_out, 'upstream': 'iFinD get_security_indicators (基金)', 'notes': []}
 
 
@@ -540,7 +544,7 @@ def _fetch_tdx(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
                 'high': _to_float(item.get('High')),
                 'low': _to_float(item.get('Low')),
                 'close': _to_float(item.get('Close')),
-                'volume': _to_float(item.get('RawVolume') or item.get('Volume')),
+                'volume': _vol_to_hands(item.get('RawVolume') or item.get('Volume'), '份'),
                 'amount': _to_float(item.get('RawAmount') or item.get('Amount')),
             }
         if len(rows) < page_size or (page_dates and min(page_dates) <= q['start_date']):
@@ -563,7 +567,11 @@ def _fetch_tdx(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
         except Exception:
             pass
 
-    out = [{'symbol': symbol, 'date': d, **{f: by_date[d].get(f) for f in fields}} for d in sorted(by_date.keys())]
+    out = [
+        {'symbol': symbol, 'date': d, **{f: by_date[d].get(f) for f in fields}}
+        for d in sorted(by_date.keys())
+        if any(by_date[d].get(f) is not None for f in fields)
+    ]
     return {'data': out, 'raw': raw_pages, 'upstream': '通达信 tdx_kline', 'notes': []}
 
 
@@ -678,5 +686,9 @@ def _fetch_choice(dataset: str, bindings: dict, q: dict, remote: Any) -> dict:
             for pf in ('open', 'high', 'low', 'close', 'pre_close'):
                 if entry.get(pf) is not None:
                     entry[pf] = round(entry[pf] * fac, 6)
-    out = [{'symbol': symbol, 'date': d, **{f: by_date[d].get(f) for f in fields}} for d in sorted(by_date.keys())]
+    out = [
+        {'symbol': symbol, 'date': d, **{f: by_date[d].get(f) for f in fields}}
+        for d in sorted(by_date.keys())
+        if any(by_date[d].get(f) is not None for f in fields)
+    ]
     return {'data': out, 'raw': raw, 'upstream': '妙想 mx_fund_finance_data', 'notes': []}
