@@ -14,6 +14,17 @@ from .dictionary import plan,reload_dictionary,fields as dictionary_fields
 
 def now():return datetime.now(timezone.utc).isoformat()
 
+def missing_fields(fields, data, dataset=None):
+    """A field is missing only when no returned row has a non-null value.
+
+    Empty non-CB tables keep the historical empty-success behaviour; an empty
+    convertible-bond table still reports every requested field as missing.
+    """
+    if not data:
+        return list(fields) if dataset and str(dataset).startswith('cb_') else []
+    return [field for field in fields if all(row.get(field) is None for row in data)]
+
+
 class Query(BaseModel):
     dataset: Literal['daily_prices','valuations','financials','technical_indicators','basic_info','cb_basic','cb_daily','cb_clauses','etf_basic','etf_daily']
     symbol: str = Field(pattern=r'^\d{6}\.(SH|SZ|BJ)$')
@@ -161,7 +172,8 @@ async def query(request:Query):
             if filled or not contributors:
                 contributors.append(name);upstreams.append(result.get('upstream',name))
             missing=[f for f in request.fields if (not data and q['dataset'].startswith('cb_')) or any(r.get(f) is None for r in data)]
-            attempts.append({'provider':name,'status':'partial' if missing else 'success','requested_fields':subquery['fields'],'filled_cells':filled,'missing_fields':missing,'seconds':round(time.monotonic()-tick,2)})
+            accounted=missing_fields(request.fields,data,q['dataset'])
+            attempts.append({'provider':name,'status':'partial' if missing else 'success','requested_fields':subquery['fields'],'filled_cells':filled,'missing_fields':accounted,'seconds':round(time.monotonic()-tick,2)})
             if request.provider!='auto' or (not data and not q['dataset'].startswith('cb_')) or not missing:break
         except Exception as exc:
             msg=config.redact(str(exc) or '请求超时')
@@ -173,6 +185,7 @@ async def query(request:Query):
         notes.append('所选来源尚未接入这些历史公告事件字段；本次未调用上游，不代表没有公告或未触发条款。')
         notes.append('查赎回、回售、下修的合同原文，请使用 cb_basic 的 call_clause、put_clause、reset_clause；当前条款不等于历史公告。')
     if data is None:raise QueryFailure(attempts)
+    missing=missing_fields(request.fields,data,q['dataset'])
     if missing:notes.append('仍有缺失字段：'+', '.join(missing))
     if len(contributors)>1:notes.append('按证券和日期逐项补齐，保留优先来源已有值；每个字段的来源见字段来源。')
     if request.dataset in ['basic_info','cb_basic','etf_basic']:notes.append('档案为当前可用快照；列表按字段保留优先来源，不将不同来源的名单拼成完整历史。')
@@ -184,8 +197,9 @@ async def query(request:Query):
     config.write_json(folder/f'{rid}.raw.json',config.redact(raws[0]['raw'] if len(raws)==1 else raws))
     from .coverage import coverage
     from .tabular import MAX_MCP_PREVIEW_BYTES, PREVIEW_ROW_LIMIT, preview_notice, prioritize_keys, write_csv_and_describe
-    data_coverage=coverage(raws,data)
-    if data_coverage['status']=='partial':notes.append(data_coverage['note'])
+    data_coverage=coverage(raws,data,query=q)
+    if data_coverage['status']=='partial' or data_coverage.get('truncated') or data_coverage.get('range_mismatch'):
+        notes.append(data_coverage['note'])
     csv_cols=['symbol','date']+list(request.fields) if data else None
     csv_path,desc=write_csv_and_describe(data,folder/f'{rid}.csv',csv_cols)
     answer={'status':'unsupported' if unsupported else 'success','requested_provider':request.provider,'alternatives':[{'dataset':'cb_basic','fields':['call_clause','put_clause','reset_clause'],'description':'当前合同条款原文（非历史公告）','provider':'auto'}] if unsupported else [],'coverage':data_coverage,'id':rid,'dataset':q['dataset'],'provider':contributors[0] if len(contributors)==1 else ('mixed' if contributors else None),'providers':contributors,'upstream':' + '.join(upstreams),'query':q,'fetched_at':now(),'elapsed_seconds':round(time.monotonic()-start,2),'row_count':len(data),'csv_path':csv_path,'data':data[:100],'field_sources':provenance[:100],'missing_fields':missing,'complete':not missing and data_coverage['status']!='partial','fields':{f:{'label':FIELDS[q['dataset']][f],'unit':UNITS[q['dataset']][f],'source_definitions':source_definitions(q['dataset'],f,contributors),**{k:v for k,v in dictionary_fields(q['dataset'])[f].items() if k in ['data_type','group','record_schema']}} for f in request.fields},'notes':notes,'attempts':attempts,'raw_path':str(folder/f'{rid}.raw.json'),'data_path':str(folder/f'{rid}.json'),'download_url':f'/api/results/{rid}/csv','raw_url':f'/api/results/{rid}/raw'}

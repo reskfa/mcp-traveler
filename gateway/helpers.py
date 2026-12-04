@@ -510,6 +510,23 @@ async def query_market_symbols(request: MarketSymbolsRequest, *, full: bool = Fa
         universe_complete = bool(result.get('universe_complete'))
         current_complete = bool(result.get('current_complete', universe_complete))
         is_full = universe_complete if need_history else current_complete
+        if not raw_rows:
+            attempts.append({
+                'provider': name, 'operation': 'universe', 'strategy': result.get('strategy'),
+                'status': 'empty', 'row_count': 0, 'error': f'{name} 证券目录返回 0 条',
+                'source_reported_rows': result.get('source_reported_rows', 0),
+            })
+            if best is None:
+                best = {
+                    'provider': name, 'upstream': result.get('upstream', name), 'rows': [],
+                    'truncated': truncated, 'universe_complete': False, 'current_complete': False,
+                    'source_reported_rows': result.get('source_reported_rows', 0),
+                    'conflicts': list(result.get('conflicts') or []),
+                    'notes': list(result.get('notes') or []), 'is_full': False,
+                }
+            if request.provider != 'auto':
+                break
+            continue
         attempts.append({
             'provider': name, 'operation': 'universe', 'strategy': result.get('strategy'),
             'status': 'success' if is_full else 'partial', 'row_count': len(raw_rows),

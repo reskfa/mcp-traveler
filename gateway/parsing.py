@@ -137,12 +137,32 @@ def is_choice_sheet(block):
     return bool(isinstance(columns,list) and columns and isinstance(columns[0],str) and isinstance(items,list)
                 and all(isinstance(item,list) and item for item in items))
 
-def _choice_label_row(identity=None, day=None, row_kind='history', snapshot_time=None):
+def _header_is_intraday(header):
+    return bool(re.search(r'\d{1,2}:\d{2}', str(header or '')))
+
+def _choice_header_frequency(headers):
+    days=[]
+    for header in headers or []:
+        if _header_is_intraday(header):
+            continue
+        day=choice_date(header)
+        if day:days.append(day)
+    uniq=sorted(set(days))
+    if len(uniq)<3:
+        return 'daily'
+    gaps=[(date.fromisoformat(b)-date.fromisoformat(a)).days for a,b in zip(uniq,uniq[1:])]
+    if gaps and (sum(gaps)/len(gaps))>=20:
+        return 'monthly'
+    return 'daily'
+
+def _choice_label_row(identity=None, day=None, row_kind='history', snapshot_time=None, frequency=None, is_intraday=False):
     row={}
     if identity:row['证券代码']=identity
     if day:row['date']=day
     row['row_kind']=row_kind
     if snapshot_time:row['snapshot_time']=snapshot_time
+    if frequency:row['frequency']=frequency
+    if is_intraday:row['is_intraday']=True
     return row
 
 def unpivot_choice_sheet(sheet):
@@ -168,13 +188,17 @@ def unpivot_choice_sheet(sheet):
     # Date columns + at most one identity → classic indicator-row × date-column sheet.
     if n_date_headers and n_date_headers>=n_symbol_headers:
         rows=[]
+        freq=_choice_header_frequency(headers)
         for i,header in enumerate(headers or ['值']):
             day=choice_date(header)
-            row=_choice_label_row(sheet_identity, day, 'history')
+            is_intraday=_header_is_intraday(header)
+            kind='snapshot' if is_intraday else 'history'
+            row=_choice_label_row(sheet_identity, day, kind, str(header).strip() if is_intraday else None,
+                                  'intraday' if is_intraday else freq, is_intraday)
             col_index=i+1 if headers else 0
             for item in items:
                 if col_index<len(item):row[str(item[0])]=item[col_index]
-            if any(k not in ('证券代码','date','row_kind','snapshot_time') for k in row):
+            if any(k not in ('证券代码','date','row_kind','snapshot_time','frequency','is_intraday') for k in row):
                 rows.append(row)
         return rows
     # Symbol columns: each header is a security. Values in that column belong to that code.
@@ -188,7 +212,7 @@ def unpivot_choice_sheet(sheet):
                 for i,header in enumerate(headers):
                     code=choice_identity(header)
                     if not code or i+1>=len(item):continue
-                    row=_choice_label_row(code, day, 'history', None)
+                    row=_choice_label_row(code, day, 'history', None, 'daily', False)
                     row['value']=item[i+1]
                     metric=str(columns[0]).strip() if columns[0] and not choice_identity(columns[0]) and not snapshot_time else None
                     if metric and metric not in ('日期','时间','时间戳'):row[metric]=row.pop('value')
@@ -196,30 +220,38 @@ def unpivot_choice_sheet(sheet):
             return rows
         is_snapshot=bool(snapshot_time) or n_date_items==0
         row_kind='snapshot' if is_snapshot else 'history'
+        snap_intraday=bool(snapshot_time and _header_is_intraday(snapshot_time))
         for i,header in enumerate(headers):
             code=choice_identity(header)
             if not code:continue
-            row=_choice_label_row(code, choice_date(columns[0]) if not snapshot_time else None, row_kind, snapshot_time)
+            row=_choice_label_row(code, choice_date(columns[0]) if not snapshot_time else None, row_kind,
+                                  snapshot_time if is_snapshot else None,
+                                  'intraday' if snap_intraday else ('daily' if row_kind=='history' else None),
+                                  snap_intraday)
             if snapshot_time and not row.get('date'):
                 day=choice_date(columns[0])
                 if day:row['date']=day
             for item in items:
                 if i+1<len(item):row[str(item[0])]=item[i+1]
-            if any(k not in ('证券代码','date','row_kind','snapshot_time') for k in row):
+            if any(k not in ('证券代码','date','row_kind','snapshot_time','frequency','is_intraday') for k in row):
                 rows.append(row)
         return rows
     # Fallback: original single-identity × header columns behaviour.
     identity=sheet_identity
     rows=[]
     use_headers=headers or ['值']
+    freq=_choice_header_frequency(use_headers)
     for i,header in enumerate(use_headers):
         day=choice_date(header)
-        kind='snapshot' if (snapshot_time and not day) else 'history'
-        row=_choice_label_row(identity, day, kind, snapshot_time if kind=='snapshot' else None)
+        is_intraday=_header_is_intraday(header) or bool(snapshot_time and not day and _header_is_intraday(snapshot_time))
+        kind='snapshot' if (is_intraday or (snapshot_time and not day)) else 'history'
+        row=_choice_label_row(identity, day, kind,
+                              (str(header).strip() if _header_is_intraday(header) else snapshot_time) if kind=='snapshot' else None,
+                              'intraday' if is_intraday else freq, is_intraday)
         col_index=i+1 if headers else 0
         for item in items:
             if col_index<len(item):row[str(item[0])]=item[col_index]
-        if any(k not in ('证券代码','date','row_kind','snapshot_time') for k in row):
+        if any(k not in ('证券代码','date','row_kind','snapshot_time','frequency','is_intraday') for k in row):
             rows.append(row)
     return rows
 
@@ -275,15 +307,37 @@ def tables(obj):
 
 def compact(s):return re.sub(r'[\s（）(),，:：]','',str(s)).lower()
 
+_RANGE_PREFIX=re.compile(r'^20\d{2}年\d{1,2}月\d{1,2}日到20\d{2}年\d{1,2}月\d{1,2}日(?:每[日天]的)?')
+_SINGLE_DATE_PREFIX=re.compile(r'^20\d{2}年(?:\d{1,2}月\d{1,2}日|年报)?')
+
+def normalize_column_key(key):
+    """Strip Wind/Choice date-range prefixes such as '2026年6月1日到2026年12月4日每天的'."""
+    s=_RANGE_PREFIX.sub('',str(key))
+    s=_SINGLE_DATE_PREFIX.sub('',s)
+    s=re.sub(r'^每[日天]的','',s)
+    s=re.sub(r'[（(]复权方式[:：]不复权[,，]交易日[:：]\d{8}[）)]','',s)
+    s=re.sub(r'[（(](?:交易日|截止日期|报告期)[:：]\d{8}[）)]','',s)
+    return s
+
+def infer_cell_unit(key, val, unit=''):
+    if unit:return unit
+    if '单位' in str(key):return str(key).split('单位',1)[1].strip(' ：:（）()')
+    if isinstance(val,str):
+        m=_NUMBER_RE.fullmatch(val.strip().replace(',',''))
+        if m and m[2]:return m[2]
+    return ''
+
 def map_rows(table_rows, fields, symbol, category, requested_date=None, bindings=None, expected_date=None, require_indicator_date=False, prefer_row_date=False):
     output=[];matched=set()
+    date_keys=['date','trade_date','end_date','数据日期','REPORT_DATE','日期','报告期','报告日','截止日期','TIME','Data','交易日期','交易日']
     for raw,units in table_rows:
-        d=next((norm_date(raw[k]) for k in ['date','trade_date','end_date','数据日期','REPORT_DATE','日期','报告期','报告日','截止日期','TIME','Data'] if k in raw and norm_date(raw[k])),None)
+        d=next((norm_date(raw[k]) for k in date_keys if k in raw and norm_date(raw[k])),None)
         if not d:
             dates={m.group(1) for k in raw for m in re.finditer(r'交易日[:：](\d{8})',str(k))}
             if len(dates)==1:d=norm_date(next(iter(dates)))
         if not d:
-            dates={f'{int(m[1]):04d}-{int(m[2]):02d}-{int(m[3]):02d}' for k in raw for m in re.finditer(r'(20\d{2})年(\d{1,2})月(\d{1,2})日',str(k))}
+            dated_keys=[k for k in raw if not _RANGE_PREFIX.match(str(k))]
+            dates={f'{int(m[1]):04d}-{int(m[2]):02d}-{int(m[3]):02d}' for k in dated_keys for m in re.finditer(r'(20\d{2})年(\d{1,2})月(\d{1,2})日',str(k))}
             if len(dates)==1:d=next(iter(dates))
         row={'symbol':symbol,'date':d or requested_date};row_matched=False
         for field in fields:
@@ -291,15 +345,13 @@ def map_rows(table_rows, fields, symbol, category, requested_date=None, bindings
             for key,val in raw.items():
                 # A row can contain multiple years. A neighbouring column cannot date this value.
                 stamp=re.match(r'^(20\d{2})年(?:(\d{1,2})月(\d{1,2})日)?',str(key))
-                if stamp and expected_date:
+                if stamp and expected_date and not _RANGE_PREFIX.match(str(key)):
                     column_date=f'{int(stamp[1]):04d}-{int(stamp[2] or 12):02d}-{int(stamp[3] or 31):02d}'
                     if column_date!=expected_date:continue
                 column_stamp=re.search(r'(?:交易日|截止日期|报告期)[:：](\d{8})',str(key))
                 column_day=norm_date(column_stamp[1]) if column_stamp else None
                 if column_day and expected_date and column_day!=expected_date:continue
-                key_without_date=re.sub(r'^20\d{2}年(?:\d{1,2}月\d{1,2}日|年报)?','',str(key))
-                key_without_date=re.sub(r'[（(]复权方式[:：]不复权[,，]交易日[:：]\d{8}[）)]','',key_without_date)
-                clean=compact(re.sub(r'[（(](?:交易日|截止日期|报告期)[:：]\d{8}[）)]','',key_without_date))
+                clean=compact(normalize_column_key(key))
                 aliases=(bindings[field]['columns']+bindings[field].get('extra_columns',[]) if bindings is not None else ALIASES.get(category,{}).get(field,[field]))
                 exact=any(clean==compact(a) or clean.startswith(compact(a)+'单位') for a in aliases)
                 if exact and (bindings is not None or not any(x in clean for x in ['同比','增长','报表类型','单季度'])):
@@ -310,9 +362,7 @@ def map_rows(table_rows, fields, symbol, category, requested_date=None, bindings
                         dates={norm_date(v) for p in own if isinstance(p,dict) for k,v in p.items() if any(w in k for w in ['日期','报告期']) and norm_date(v)}
                         if not (prefer_row_date and d==expected_date) and dates!={expected_date}:continue
                         if row['date'] is None:row['date']=expected_date
-                    unit=units.get(key,'')
-                    if not unit and '单位' in str(key):unit=str(key).split('单位',1)[1].strip(' ：:（）()')
-                    if not unit and isinstance(val,str) and val.strip().endswith('%'):unit='%'
+                    unit=infer_cell_unit(key,val,units.get(key,''))
                     rule=bindings[field] if bindings is not None else {}
                     if 'accepted_units' in rule and unit not in rule['accepted_units']:
                         continue
@@ -331,7 +381,7 @@ def map_rows(table_rows, fields, symbol, category, requested_date=None, bindings
 
 _SKIP_AMOUNT_KEYS = CHOICE_ROW_TABLE_COLUMNS | {
     'symbol', 'ts_code', 'code', 'date', 'trade_date', 'end_date', '日期', '交易日期', '报告期', '截止日期',
-    'row_kind', 'snapshot_time', 'market_cap_status', 'flow_status', 'availability_note',
+    'row_kind', 'snapshot_time', 'frequency', 'is_intraday', 'market_cap_status', 'flow_status', 'availability_note',
 }
 _MV_KEYS=('总市值','流通市值','基金规模','资产净值','fundscale','total_mv','circ_mv')
 _FLOW_KEYS=('净流入','流入资金','流出资金','小单','资金流','净申赎')

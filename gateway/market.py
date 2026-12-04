@@ -345,8 +345,15 @@ async def _load_universe(request, c, deadline, settings):
             continue
         result = outcome['result']
         raws.append({'provider': name, 'query': call, 'raw': result['raw']})
+        row_count = len(result.get('data') or [])
+        if row_count == 0:
+            attempts.append({'provider': name, 'operation': 'universe', 'strategy': result.get('strategy'),
+                             'status': 'empty', 'row_count': 0, 'error': f'{name} 证券目录返回 0 条'})
+            if request.provider != 'auto':
+                break
+            continue
         attempts.append({'provider': name, 'operation': 'universe', 'strategy': result.get('strategy'),
-                         'status': 'success' if result.get('complete') else 'partial', 'row_count': len(result['data'])})
+                         'status': 'success' if result.get('complete') else 'partial', 'row_count': row_count})
         for item in result['data']:
             symbol = item['symbol']
             target = rows.setdefault(symbol, {'symbol': symbol, 'name': None, 'list_date': None, 'delist_date': None})
