@@ -230,9 +230,106 @@ def test_wind_month_split_and_truncation_flags():
     assert cov['actual_range']['end_date'] == last
     if last < q['end_date']:
         assert cov.get('truncated') is True
-        assert cov.get('upstream_row_limit') == 100
+        if cov.get('failed_windows'):
+            assert cov.get('upstream_row_limit') is None
+        else:
+            assert cov.get('upstream_row_limit') == 100
     else:
         assert cov.get('upstream_row_limit') is None
+
+
+def _wind_payload(rows):
+    return {
+        'columns': [
+            {'name': 'Wind代码'}, {'name': '日期'},
+            {'name': '2026年6月1日到2026年12月4日每天的转股价值', 'unit': '元'},
+            {'name': '2026年6月1日到2026年12月4日每天的转股溢价率', 'unit': '%'},
+            {'name': '2026年6月1日到2026年12月4日每天的未转股余额', 'unit': '亿元'},
+        ],
+        'rows': rows,
+    }
+
+
+def test_wind_failed_month_is_recorded_without_row_cap():
+    calls = []
+
+    def _rows(start, end, n):
+        day = date.fromisoformat(start)
+        last = date.fromisoformat(end)
+        out = []
+        while day <= last and len(out) < n:
+            if day.weekday() < 5:
+                out.append(['123157.SZ', day.isoformat(), 80 + len(out), 10.0, 1.0])
+            day += timedelta(days=1)
+        return out
+
+    class Remote:
+        def call(self, tool, args):
+            question = args.get('question') or ''
+            calls.append(question)
+            if '2026-06-01至2026-12-04' in question:
+                return _wind_payload(_rows('2026-06-01', '2026-12-04', 100))
+            if '2026-12-01' in question or '2026年12月' in question:
+                raise RuntimeError('Wind December window timed out')
+            if '2026-11-01' in question or '2026年11月' in question:
+                return _wind_payload(_rows('2026-11-01', '2026-11-30', 20))
+            return _wind_payload(_rows('2026-06-01', '2026-06-30', 22))
+
+    fields = ['conversion_value', 'conversion_premium', 'outstanding']
+    q = _query(fields, provider='wind')
+    data, raw = fetch_wind(DICTIONARY['recipes']['wind_cb_daily'], _wind_bindings(*fields), q, Remote())
+    assert any('2026-12-01' in c or '2026年12月' in c for c in calls)
+    cov = coverage(raw, data, query=q)
+    assert cov.get('failed_windows')
+    failed = next(w for w in cov['failed_windows'] if w['start_date'] == '2026-12-01')
+    assert failed['provider'] == 'wind'
+    assert failed['end_date'] == '2026-12-04'
+    assert 'timed out' in failed['error']
+    assert cov.get('truncated') is True
+    assert cov.get('upstream_row_limit') is None
+    assert cov['range_mismatch'] is True
+    assert '拆分窗口取数失败' in cov['note']
+    assert max(r['date'] for r in data) < '2026-12-01'
+
+
+def test_wind_empty_month_keeps_truncation_and_cap_only_if_hit():
+    calls = []
+
+    def _rows(start, end, n):
+        day = date.fromisoformat(start)
+        last = date.fromisoformat(end)
+        out = []
+        while day <= last and len(out) < n:
+            if day.weekday() < 5:
+                out.append(['123157.SZ', day.isoformat(), 80 + len(out), 10.0, 1.0])
+            day += timedelta(days=1)
+        return out
+
+    class Remote:
+        def call(self, tool, args):
+            question = args.get('question') or ''
+            calls.append(question)
+            if '2026-06-01至2026-12-04' in question:
+                return _wind_payload(_rows('2026-06-01', '2026-12-04', 100))
+            if '2026-12-01' in question or '2026年12月' in question:
+                return _wind_payload([])
+            if '2026-11-01' in question or '2026年11月' in question:
+                return _wind_payload(_rows('2026-11-01', '2026-11-30', 20))
+            return _wind_payload(_rows('2026-06-01', '2026-06-30', 22))
+
+    fields = ['conversion_value', 'conversion_premium', 'outstanding']
+    q = _query(fields, provider='wind')
+    data, raw = fetch_wind(DICTIONARY['recipes']['wind_cb_daily'], _wind_bindings(*fields), q, Remote())
+    assert any('2026-12-01' in c or '2026年12月' in c for c in calls)
+    cov = coverage(raw, data, query=q)
+    assert not cov.get('failed_windows')
+    assert cov.get('empty_windows')
+    empty = next(w for w in cov['empty_windows'] if w['start_date'] == '2026-12-01')
+    assert empty['status'] == 'empty'
+    assert empty['row_count'] == 0
+    assert cov.get('truncated') is True
+    assert cov.get('upstream_row_limit') == 100
+    assert max(r['date'] for r in data) < '2026-12-01'
 
 
 def test_choice_long_window_year_split_and_requested_vs_actual():
@@ -268,6 +365,7 @@ def test_choice_long_window_year_split_and_requested_vs_actual():
     assert 'close' in cov['empty_requested_fields']
     assert cov.get('upstream_row_limit') is None
     assert cov.get('truncated') is not True
+    assert not cov.get('failed_windows')
 
 
 def test_choice_long_series_does_not_inherit_wind_row_cap():

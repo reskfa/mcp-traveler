@@ -160,22 +160,40 @@ def fetch_wind(recipe,bindings,q,remote):
     return fetch_cb_daily_mcp(recipe,bindings,q,remote)
 
 
+def _window_attempt(provider, start, end, **extra):
+    return {'provider':provider,'start_date':start,'end_date':end,**extra}
+
+
 def fetch_cb_daily_mcp(recipe,bindings,q,remote):
-    hints={'truncated':False,'upstream_row_limit':None,'auxiliary_blocks':[],'split':False}
+    hints={'truncated':False,'upstream_row_limit':None,'auxiliary_blocks':[],'split':False,
+           'failed_windows':[],'empty_windows':[],'split_attempts':[]}
     data,raw,aux=_call_cb_history(recipe,bindings,q,remote)
     raws=[raw];hints['auxiliary_blocks']=list(aux)
     start,end=q['start_date'],q['end_date']
     provider=recipe.get('provider')
     days=sorted({r['date'] for r in data if r.get('date')})
-    need_month=provider=='wind' and len(data)>=UPSTREAM_ROW_LIMIT
+    initial_capped=provider=='wind' and len(data)>=UPSTREAM_ROW_LIMIT
+    need_month=initial_capped
     def _fill(windows):
+        from . import config
         parts=list(data);capped=False;local_aux=list(aux)
         for chunk_start,chunk_end in windows:
+            attempt=_window_attempt(provider,chunk_start,chunk_end)
             try:
                 part,praw,paux=_call_cb_history(recipe,bindings,{**q,'start_date':chunk_start,'end_date':chunk_end},remote)
-            except Exception:
+            except Exception as exc:
+                attempt['status']='error'
+                attempt['error']=config.redact(str(exc) or '请求失败')
+                hints['failed_windows'].append(attempt)
+                hints['split_attempts'].append(attempt)
                 continue
             raws.append(praw);parts.extend(part);local_aux.extend(paux)
+            in_range=[r for r in part if r.get('date') and chunk_start<=r['date']<=chunk_end]
+            attempt['row_count']=len(in_range)
+            attempt['status']='empty' if not in_range else 'success'
+            hints['split_attempts'].append(attempt)
+            if not in_range:
+                hints['empty_windows'].append(attempt)
             if len(part)>=UPSTREAM_ROW_LIMIT:capped=True
         return _merge_rows(parts),local_aux,capped
     if need_month:
@@ -186,8 +204,9 @@ def fetch_cb_daily_mcp(recipe,bindings,q,remote):
         hints['split']=True
         days=sorted({r['date'] for r in data if r.get('date')})
         short=bool(days) and _has_weekday_gap(days[-1], end)
-        hints['truncated']=short or month_capped
-        if hints['truncated']:
+        failed=bool(hints['failed_windows'])
+        hints['truncated']=short or failed or month_capped
+        if hints['truncated'] and (initial_capped or month_capped) and not failed:
             hints['upstream_row_limit']=UPSTREAM_ROW_LIMIT
     else:
         mismatch=False
@@ -209,5 +228,10 @@ def fetch_cb_daily_mcp(recipe,bindings,q,remote):
             hints['auxiliary_blocks']=aux
             hints['split']=True
             days=sorted({r['date'] for r in data if r.get('date')})
+            if hints['failed_windows']:
+                hints['truncated']=True
+    for key in ('failed_windows','empty_windows','split_attempts'):
+        if not hints[key]:
+            hints.pop(key)
     raws.append({'_coverage_hints':hints})
     return data,raws

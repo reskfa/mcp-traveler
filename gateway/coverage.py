@@ -46,6 +46,9 @@ def coverage(raw, data, query=None):
     if hints.get('auxiliary_blocks'):
         result['auxiliary_blocks']=hints['auxiliary_blocks']
         result['note']=(result['note']+' 月度或盘中块已隔离，未并入日度收盘价。').strip()
+    for key in ('failed_windows','empty_windows','split_attempts'):
+        if hints.get(key):
+            result[key]=hints[key]
     truncated=bool(hints.get('truncated') or partial)
     wind_cb=(query or {}).get('dataset')=='cb_daily' and (query or {}).get('provider')=='wind'
     if not truncated and wind_cb and len(data)>=100 and end and result['last_date']:
@@ -56,9 +59,10 @@ def coverage(raw, data, query=None):
         result['status']='partial'
         if hints.get('upstream_row_limit') is not None:
             result['upstream_row_limit']=hints['upstream_row_limit']
-        elif wind_cb and len(data)>=100:
-            result['upstream_row_limit']=100
-        result['note']='上游结果被截断或只展示部分数据；当前结果不是完整时间序列。'
+        if hints.get('failed_windows'):
+            result['note']='部分拆分窗口取数失败，已保留其余结果；当前结果不是完整时间序列。'
+        else:
+            result['note']='上游结果被截断或只展示部分数据；当前结果不是完整时间序列。'
     elif hints.get('truncated') is False:
         result['truncated']=False
     if query:
