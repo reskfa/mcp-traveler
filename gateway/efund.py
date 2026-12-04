@@ -10,7 +10,9 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import re
 import time
 import uuid
@@ -32,6 +34,39 @@ from .tabular import (
 
 BASE_URL = 'https://www.etf.com.cn/api/etf-api-service'
 DEFAULT_TIMEOUT = 25.0
+FETCH_ALL_CONCURRENCY = 6
+FETCH_ALL_MAX_PAGES = 30
+_ORIG_ASYNC_CLIENT = httpx.AsyncClient
+_http_clients: dict[int, httpx.AsyncClient] = {}
+
+
+async def _request_raw(verb: str, url: str, *, headers: dict[str, str], query: dict[str, str], body: dict[str, Any] | None) -> httpx.Response:
+    if httpx.AsyncClient is not _ORIG_ASYNC_CLIENT:
+        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
+            if verb == 'GET':
+                return await client.get(url, headers=headers, params=query)
+            return await client.post(url, headers=headers, params=query, json=body or {})
+    loop_id = id(asyncio.get_running_loop())
+    client = _http_clients.get(loop_id)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=DEFAULT_TIMEOUT,
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=120.0),
+        )
+        _http_clients[loop_id] = client
+    if verb == 'GET':
+        return await client.get(url, headers=headers, params=query)
+    return await client.post(url, headers=headers, params=query, json=body or {})
+
+
+async def close_http_clients() -> None:
+    clients = list(_http_clients.values())
+    _http_clients.clear()
+    for c in clients:
+        try:
+            await c.aclose()
+        except Exception:
+            pass
 
 # 汇总官方 etf-fund-query / index-query / open-fund-query 全部白名单路径
 EFUND_API_CATALOG: dict[str, tuple[str, str, str]] = {
@@ -209,26 +244,20 @@ def _package_response(path: str, method: str, raw_body: dict[str, Any], *, unit_
     return config.redact(out)
 
 
-async def invoke(
+async def _invoke_raw(
     method: str,
     path: str,
     *,
     query: dict[str, Any] | None = None,
     body: dict[str, Any] | None = None,
-    unit_note: str | None = None,
-) -> dict[str, Any]:
+) -> tuple[str, str, dict[str, Any]]:
     verb = str(method or 'GET').strip().upper()
     if verb not in ('GET', 'POST'):
         raise ValueError(f'易方达接口仅支持 GET 或 POST：{method}')
     clean_path = _validate_path(path)
     url = f'{BASE_URL}{clean_path}'
     headers = _headers()
-
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-        if verb == 'GET':
-            resp = await client.get(url, headers=headers, params=_serialize_query(query))
-        else:
-            resp = await client.post(url, headers=headers, params=_serialize_query(query), json=body or {})
+    resp = await _request_raw(verb, url, headers=headers, query=_serialize_query(query), body=body)
 
     if resp.status_code != 200:
         raise RuntimeError(config.redact(f'易方达 {clean_path} 调用失败 HTTP {resp.status_code}: {resp.text[:300]}'))
@@ -239,7 +268,19 @@ async def invoke(
         msg = parsed.get('message') or str(parsed)[:200]
         raise RuntimeError(config.redact(f'易方达 {clean_path} 返回错误 ({code}): {msg}'))
 
-    return _package_response(clean_path, verb, parsed if isinstance(parsed, dict) else {'data': parsed}, unit_note=unit_note)
+    return clean_path, verb, (parsed if isinstance(parsed, dict) else {'data': parsed})
+
+
+async def invoke(
+    method: str,
+    path: str,
+    *,
+    query: dict[str, Any] | None = None,
+    body: dict[str, Any] | None = None,
+    unit_note: str | None = None,
+) -> dict[str, Any]:
+    clean_path, verb, parsed = await _invoke_raw(method, path, query=query, body=body)
+    return _package_response(clean_path, verb, parsed, unit_note=unit_note)
 
 
 async def search_etf_by_stock(
@@ -279,6 +320,7 @@ async def search_etf_advanced(
     sort_order: str | None = None,
     keyword: str | None = None,
     fund_codes: list[str] | None = None,
+    fetch_all: bool = False,
 ) -> dict[str, Any]:
     raw_filters = dict(filters or {})
     top_level_keys = {'keyword', 'sortField', 'sortOrder', 'fundCodes', 'page', 'pageSize', 'requestId'}
@@ -305,6 +347,53 @@ async def search_etf_advanced(
         body['sortOrder'] = sort_order
     if fund_codes:
         body['fundCodes'] = [_norm_code(c) for c in fund_codes]
+
+    unit_note = (
+        '多因子 ETF 筛选（注意：本接口中规模与资金流单位为【元】，与 etf/detail 的【万元】不同；'
+        '单页上限 100 条；支持 page 翻页、sortField/sortOrder 服务端排序及 fetch_all=True 自动并发拉全量）'
+    )
+
+    if fetch_all:
+        first_body = {**body, 'page': 1, 'pageSize': 100}
+        clean_path, verb, parsed1 = await _invoke_raw('POST', '/skill/v3/search/etf-advanced', body=first_body)
+        rows1, summary1 = _extract_rows(parsed1.get('data'))
+        all_rows = list(rows1 or [])
+        summary = dict(summary1 or {})
+        total_num = int(summary.get('totalNum') or summary.get('totalCount') or summary.get('total') or len(all_rows))
+        total_pages = max(1, min(FETCH_ALL_MAX_PAGES, math.ceil(total_num / 100))) if total_num > len(all_rows) else 1
+
+        if total_pages > 1:
+            sem = asyncio.Semaphore(FETCH_ALL_CONCURRENCY)
+
+            async def _fetch_page(pg: int) -> tuple[int, list[dict]]:
+                async with sem:
+                    _, _, parsed_pg = await _invoke_raw('POST', '/skill/v3/search/etf-advanced', body={**body, 'page': pg, 'pageSize': 100})
+                    pg_rows, _ = _extract_rows(parsed_pg.get('data'))
+                    return pg, list(pg_rows or [])
+
+            page_results = await asyncio.gather(*(_fetch_page(pg) for pg in range(2, total_pages + 1)))
+            page_results.sort(key=lambda x: x[0])
+            for _, pg_rows in page_results:
+                all_rows.extend(pg_rows)
+
+        # Deduplicate by trdCode/fundCode while preserving server sort order
+        deduped: list[dict] = []
+        seen_codes: set[str] = set()
+        for row in all_rows:
+            code = str(row.get('trdCode') or row.get('fundCode') or '').strip()
+            if code:
+                if code in seen_codes:
+                    continue
+                seen_codes.add(code)
+            deduped.append(row)
+
+        summary['fetch_all'] = True
+        summary['fetched_pages'] = total_pages
+        summary['totalNum'] = total_num
+        summary['deduped_rows'] = len(deduped)
+        combined_payload = {'data': {**summary, 'data': deduped}}
+        return _package_response(clean_path, verb, combined_payload, unit_note=unit_note)
+
     req_size = int(body.get('pageSize', page_size))
     capped_size = max(1, min(100, req_size))
     body['page'] = max(1, int(body.get('page', page_num)))
@@ -313,10 +402,10 @@ async def search_etf_advanced(
         'POST',
         '/skill/v3/search/etf-advanced',
         body=body,
-        unit_note='多因子 ETF 筛选（注意：本接口中规模与资金流单位为【元】，与 etf/detail 的【万元】不同；单页上限 100 条；支持 page 翻页与 sortField/sortOrder 服务端排序）',
+        unit_note=unit_note,
     )
     if req_size > 100:
-        res['page_size_capped_note'] = f'请求 page_size={req_size} 已按上游上限截断为 100，请通过 page_num 翻页获取更多结果'
+        res['page_size_capped_note'] = f'请求 page_size={req_size} 已按上游上限截断为 100，请通过 page_num 翻页或传 fetch_all=True 自动并发拉全量'
     return res
 
 

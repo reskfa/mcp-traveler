@@ -15,7 +15,7 @@ import json
 import re
 import time
 import uuid
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -78,8 +78,11 @@ def _infer_scope(symbol: str | None, symbols: list[str] | None, scope: Scope | N
     return scope or 'stock'
 
 
-CHOICE_OUTPUT_ROW_BUDGET = 120
+CHOICE_OUTPUT_ROW_BUDGET = 240
+CHOICE_MAX_CHUNK_SYMBOLS = 40
+CHOICE_MAX_CONCURRENCY = 5
 CHOICE_MAX_ISOLATION_CALLS = 40
+_CN_TZ = timezone(timedelta(hours=8))
 
 
 class ExploreFieldRequest(BaseModel):
@@ -333,9 +336,85 @@ def _choice_chunk_size(req: ExploreFieldRequest) -> int:
             span = (date.fromisoformat(req.end_date) - date.fromisoformat(req.start_date)).days + 1
         except ValueError:
             span = 5
-        trading_est = max(1, min(span, 15))
-        return max(1, min(15, CHOICE_OUTPUT_ROW_BUDGET // (trading_est + 1)))
-    return 15
+        # Estimate trading days conservatively (~5/7 of calendar span for multi-week spans)
+        trading_est = span if span <= 7 else max(5, int(span * 5 / 7) + 1)
+        trading_est = max(1, min(trading_est, 20))
+        return max(1, min(CHOICE_MAX_CHUNK_SYMBOLS, CHOICE_OUTPUT_ROW_BUDGET // (trading_est + 1)))
+    return CHOICE_MAX_CHUNK_SYMBOLS
+
+
+def _cn_today_iso() -> str:
+    return datetime.now(_CN_TZ).date().isoformat()
+
+
+def _choice_cache_eligible(req: ExploreFieldRequest) -> bool:
+    """Only cache closed historical trading windows (strictly before Beijing today)."""
+    today = _cn_today_iso()
+    if req.end_date and req.end_date < today:
+        return True
+    if req.date and req.date < today:
+        return True
+    return False
+
+
+def _choice_cache_path(tool_name: str, req: ExploreFieldRequest):
+    sig = json.dumps(
+        {
+            'tool': tool_name,
+            'request': req.request.strip(),
+            'scope': req.scope,
+            'date': req.date,
+            'start_date': req.start_date,
+            'end_date': req.end_date,
+            'period': req.period,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    digest = hashlib.sha256(sig.encode('utf-8')).hexdigest()[:16]
+    return config.ROOT / 'local/cache/explore_choice' / f'{digest}.json'
+
+
+def _load_choice_cache(tool_name: str, req: ExploreFieldRequest) -> dict:
+    if not _choice_cache_eligible(req):
+        return {}
+    path = _choice_cache_path(tool_name, req)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, dict) and isinstance(data.get('by_symbol'), dict):
+            return data
+    except (ValueError, OSError):
+        pass
+    return {}
+
+
+def _save_choice_cache(tool_name: str, req: ExploreFieldRequest, new_rows: list[dict], units: dict | None) -> None:
+    if not new_rows or not _choice_cache_eligible(req):
+        return
+    grouped: dict[str, list[dict]] = {}
+    for row in new_rows:
+        sym = _symbol_of_row(row)
+        if not sym:
+            continue
+        code = _code6(sym) or sym
+        grouped.setdefault(code, []).append(row)
+    if not grouped:
+        return
+    path = _choice_cache_path(tool_name, req)
+    with config.LOCK:
+        existing = _load_choice_cache(tool_name, req)
+        by_sym = dict(existing.get('by_symbol') or {})
+        merged_units = dict(existing.get('units') or {})
+        if units:
+            merged_units.update(units)
+        for code, sym_rows in grouped.items():
+            by_sym[code] = sym_rows
+        try:
+            config.write_json(path, {'units': merged_units, 'by_symbol': by_sym})
+        except OSError:
+            pass
 
 
 def _symbol_of_row(row: dict) -> str | None:
@@ -394,7 +473,7 @@ async def _invoke_mcp_tool(provider: str, tool: dict, req: ExploreFieldRequest, 
 
 
 async def _choice_collect(provider: str, tool: dict, req: ExploreFieldRequest, timeout: int):
-    """Chunk Choice batches and isolate invalid symbols instead of dropping the whole batch."""
+    """Chunk Choice batches concurrently, reuse historical disk cache, and isolate invalid symbols."""
     symbols = list(req.symbols or [])
     chunk_size = _choice_chunk_size(req)
     missing: list[str] = []
@@ -404,38 +483,72 @@ async def _choice_collect(provider: str, tool: dict, req: ExploreFieldRequest, t
     args_last = None
     preview = ''
     calls = 0
+    quota_err: str | None = None
+    cache_hits = 0
+
+    # 1. Check per-symbol disk cache for closed historical windows
+    cached = _load_choice_cache(tool['name'], req)
+    cached_by_sym = cached.get('by_symbol') or {}
+    if cached.get('units'):
+        units.update(cached['units'])
+    uncached_symbols: list[str] = []
+    for sym in symbols:
+        c6 = _code6(sym) or sym.upper()
+        hit = cached_by_sym.get(c6)
+        if hit:
+            rows.extend(dict(r) for r in hit)
+            cache_hits += 1
+        else:
+            uncached_symbols.append(sym)
+
+    if not uncached_symbols:
+        return 'ok', rows, units, '', [], [{'cache_hits': cache_hits}], None, cache_hits
+
+    sem = asyncio.Semaphore(CHOICE_MAX_CONCURRENCY)
+    fresh_rows: list[dict] = []
 
     async def one(chunk: list[str]):
-        nonlocal calls, args_last, preview, units
-        calls += 1
-        sub = req.model_copy(update={'symbols': chunk, 'symbol': None})
-        try:
-            args, raw, chunk_rows, chunk_units, text = await _invoke_mcp_tool(provider, tool, sub, timeout)
-        except Exception as exc:
-            msg = config.redact(str(exc).strip() or f'{type(exc).__name__}: 请求失败')
-            preview = msg or preview
-            raws.append({'symbols': chunk, 'error': msg, 'row_count': 0})
-            if _quota_error_text(msg):
-                return 'quota', [], msg
-            return 'empty', [], msg
-        args_last = args
-        preview = text or preview
-        if chunk_units:
-            units = chunk_units
-        raws.append({'symbols': chunk, 'raw': raw, 'row_count': len(chunk_rows)})
-        if _quota_error_text(text):
-            return 'quota', chunk_rows, text
-        return ('ok' if chunk_rows else 'empty'), chunk_rows, text
+        nonlocal calls, args_last, preview, units, quota_err
+        if quota_err is not None:
+            return 'quota', [], quota_err
+        async with sem:
+            if quota_err is not None:
+                return 'quota', [], quota_err
+            calls += 1
+            sub = req.model_copy(update={'symbols': chunk, 'symbol': None})
+            try:
+                args, raw, chunk_rows, chunk_units, text = await _invoke_mcp_tool(provider, tool, sub, timeout)
+            except Exception as exc:
+                msg = config.redact(str(exc).strip() or f'{type(exc).__name__}: 请求失败')
+                preview = msg or preview
+                raws.append({'symbols': chunk, 'error': msg, 'row_count': 0})
+                if _quota_error_text(msg):
+                    quota_err = msg
+                    return 'quota', [], msg
+                return 'empty', [], msg
+            args_last = args
+            preview = text or preview
+            if chunk_units:
+                units.update(chunk_units)
+            raws.append({'symbols': chunk, 'raw': raw, 'row_count': len(chunk_rows)})
+            if _quota_error_text(text):
+                quota_err = text
+                return 'quota', chunk_rows, text
+            return ('ok' if chunk_rows else 'empty'), chunk_rows, text
 
     async def isolate(chunk: list[str]) -> str | None:
+        if quota_err is not None:
+            return quota_err
         if calls >= CHOICE_MAX_ISOLATION_CALLS:
-            missing.extend(s for s in chunk if s not in missing)
+            for s in chunk:
+                if s not in missing:
+                    missing.append(s)
             return None
         status, chunk_rows, text = await one(chunk)
         if status == 'quota':
             return text
         if chunk_rows:
-            rows.extend(chunk_rows)
+            fresh_rows.extend(chunk_rows)
             return None
         if len(chunk) == 1:
             if chunk[0] not in missing:
@@ -447,28 +560,38 @@ async def _choice_collect(provider: str, tool: dict, req: ExploreFieldRequest, t
             return err
         return await isolate(chunk[mid:])
 
-    for chunk in _chunked(symbols, chunk_size):
-        status, chunk_rows, text = await one(chunk)
+    async def process_chunk(chunk: list[str]) -> None:
+        status, chunk_rows, _ = await one(chunk)
         if status == 'quota':
-            return 'quota', rows, units, text, missing, raws, args_last
+            return
         if chunk_rows:
-            rows.extend(chunk_rows)
-            continue
+            fresh_rows.extend(chunk_rows)
+            return
         if len(chunk) == 1:
-            missing.extend(chunk)
-            continue
+            if chunk[0] not in missing:
+                missing.append(chunk[0])
+            return
         mid = max(1, len(chunk) // 2)
         err = await isolate(chunk[:mid])
         if err:
-            return 'quota', rows, units, err, missing, raws, args_last
-        err = await isolate(chunk[mid:])
-        if err:
-            return 'quota', rows, units, err, missing, raws, args_last
+            return
+        await isolate(chunk[mid:])
+
+    chunks = _chunked(uncached_symbols, chunk_size)
+    await asyncio.gather(*(process_chunk(ch) for ch in chunks))
+
+    if fresh_rows:
+        _save_choice_cache(tool['name'], req, fresh_rows, units)
+        rows.extend(fresh_rows)
+
+    if quota_err is not None and not rows:
+        return 'quota', rows, units, quota_err, missing, raws, args_last, cache_hits
+
     extra_missing = _missing_symbols(symbols, rows)
     for s in extra_missing:
         if s not in missing:
             missing.append(s)
-    return 'ok', rows, units, preview, missing, raws, args_last
+    return ('quota' if quota_err else 'ok'), rows, units, (quota_err or preview), missing, raws, args_last, cache_hits
 
 
 async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, timeout: int, exp_id: str) -> tuple[dict, dict]:
@@ -495,8 +618,9 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
     try:
         missing_symbols: list[str] = []
         raws: list | dict | None = None
+        cache_hits = 0
         if provider == 'choice' and req.symbols and len(req.symbols) > 1:
-            status, rows, units, text_preview, missing_symbols, raws, args = await _choice_collect(
+            status, rows, units, text_preview, missing_symbols, raws, args, cache_hits = await _choice_collect(
                 provider, tool, req, timeout)
             raw = {'chunks': raws}
             if status == 'quota' and not rows:
@@ -508,14 +632,28 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                     'elapsed_seconds': round(time.monotonic() - tick, 2),
                 }, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw})
         else:
-            args, raw, rows, units, text_preview = await _invoke_mcp_tool(provider, tool, req, timeout)
-            if not rows and _quota_error_text(text_preview):
-                core.record(provider, False, text_preview[:160])
-                return ({
-                    'provider': provider, 'kind': 'mcp', 'status': 'error',
-                    'tool': tool['name'], 'available_tools': available_tools[:10],
-                    'error': text_preview[:240], 'elapsed_seconds': round(time.monotonic() - tick, 2),
-                }, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw})
+            single_sym = req.symbol or (req.symbols[0] if req.symbols and len(req.symbols) == 1 else None)
+            hit_rows = None
+            if provider == 'choice' and single_sym:
+                cached = _load_choice_cache(tool['name'], req)
+                c6 = _code6(single_sym) or single_sym.upper()
+                if (cached.get('by_symbol') or {}).get(c6):
+                    hit_rows = [dict(r) for r in cached['by_symbol'][c6]]
+                    units = dict(cached.get('units') or {})
+                    cache_hits = 1
+            if hit_rows is not None:
+                args, raw, rows, text_preview = None, {'cache_hit': True}, hit_rows, ''
+            else:
+                args, raw, rows, units, text_preview = await _invoke_mcp_tool(provider, tool, req, timeout)
+                if not rows and _quota_error_text(text_preview):
+                    core.record(provider, False, text_preview[:160])
+                    return ({
+                        'provider': provider, 'kind': 'mcp', 'status': 'error',
+                        'tool': tool['name'], 'available_tools': available_tools[:10],
+                        'error': text_preview[:240], 'elapsed_seconds': round(time.monotonic() - tick, 2),
+                    }, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw})
+                if provider == 'choice' and single_sym and rows:
+                    _save_choice_cache(tool['name'], req, rows, units)
             if req.symbols:
                 missing_symbols = _missing_symbols(req.symbols, rows)
         rows, units, missing_mv = _finalize_explore_rows(rows, units)
@@ -538,6 +676,7 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             'symbols_missing_market_cap': missing_mv,
             'row_budget': CHOICE_OUTPUT_ROW_BUDGET if provider == 'choice' else None,
             'symbol_chunk_size': _choice_chunk_size(req) if provider == 'choice' and req.symbols else None,
+            **({'cache_hits': cache_hits} if cache_hits else {}),
         }
         if truncated and not trunc_warn:
             trunc_warn = (

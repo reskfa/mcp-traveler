@@ -72,6 +72,14 @@ class Query(BaseModel):
         return self
 
 async def invoke(name,query,timeout):
+    if (
+        name in config.MCP_PROVIDERS
+        and isinstance(query, dict)
+        and (query.get('generic_call') or query.get('probe'))
+        and not __import__('os').environ.get('MCP_DISABLE_FAST_POOL')
+    ):
+        from .mcp_pool import invoke_mcp_fast
+        return await invoke_mcp_fast(name, query, timeout)
     process=await asyncio.create_subprocess_exec(sys.executable,'-m','gateway.worker',stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,cwd=str(config.ROOT),env={**__import__('os').environ,'MCP_TRAVELER_HOME':str(config.ROOT)})
     try:
         stdout,_=await asyncio.wait_for(process.communicate(json.dumps({'provider':name,'query':query}).encode()),timeout)

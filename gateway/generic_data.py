@@ -162,7 +162,7 @@ def market_tool_score(score,tool,market_hint,market_kind):
 
 
 async def search_capabilities(query,provider='auto',refresh=False,limit=8,market_hint=None,query_scope='security',market_kind=None):
-    if market_hint not in (None,'equity','convertible_bond'):raise ValueError('未知市场类型')
+    if market_hint not in (None,'equity','convertible_bond','etf'):raise ValueError('未知市场类型')
     if query_scope not in ('security','market'):raise ValueError('未知查询作用域')
     if query_scope=='market' and (not market_hint or market_kind not in ('universe','daily')):raise ValueError('市场能力搜索需要market_hint和market_kind')
     if query_scope=='security' and market_kind:raise ValueError('单证券能力搜索不接受market_kind')
@@ -177,7 +177,8 @@ async def search_capabilities(query,provider='auto',refresh=False,limit=8,market
         if m.get('query_scope','security')!=query_scope:continue
         if query_scope=='market' and (m.get('market_kind')!=market_kind or m.get('market_hint')!=market_hint):continue
         if market_hint=='convertible_bond' and not (m['dataset'].startswith('cb_') or m.get('market_hint')=='convertible_bond'):continue
-        if market_hint=='equity' and m['dataset'].startswith('cb_'):continue
+        if market_hint=='etf' and not (m['dataset'].startswith('etf_') or m.get('market_hint')=='etf'):continue
+        if market_hint=='equity' and (m['dataset'].startswith('cb_') or m['dataset'].startswith('etf_')):continue
         if provider!='auto' and provider not in m['sources']:continue
         exact=topic(query) in {topic(m['label']),topic(m['field']),*(topic(a) for a in m.get('aliases',[]))}
         results.append({**m,'kind':'saved_query' if m.get('query_id') else 'field','status':'ready' if m['sources'] else 'not_adapted','exact_match':exact,'description':m['description']})

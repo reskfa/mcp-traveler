@@ -58,9 +58,9 @@ async def etf_search_by_stock(stock_codes:list[str],page_num:int=1,page_size:int
     return await efund.search_etf_by_stock(stock_codes=stock_codes,page_num=page_num,page_size=page_size,sort_by=sort_by,sort_order=sort_order)
 
 @mcp.tool()
-async def etf_screen_advanced(filters:dict|None=None,page_num:int=1,page_size:int=20,sort_field:str|None=None,sort_order:str|None=None,keyword:str|None=None,fund_codes:list[str]|None=None)->dict:
-    """公募 ETF Skill（易方达 Index-Hub v3）：服务端多因子 ETF 筛选与排序器（支持 sort_field 如 fundScale/netInflow1W/PETtm/dividendYield、sort_order=asc/desc、page_num 翻页）。注意本接口规模/资金流单位为【元】，单页上限 100 条。"""
-    return await efund.search_etf_advanced(filters=filters,page_num=page_num,page_size=page_size,sort_field=sort_field,sort_order=sort_order,keyword=keyword,fund_codes=fund_codes)
+async def etf_screen_advanced(filters:dict|None=None,page_num:int=1,page_size:int=20,sort_field:str|None=None,sort_order:str|None=None,keyword:str|None=None,fund_codes:list[str]|None=None,fetch_all:bool=False)->dict:
+    """公募 ETF Skill（易方达 Index-Hub v3）：服务端多因子 ETF 筛选与排序器（支持 sort_field 如 fundScale/netInflow1W/amount1W/PETtm/dividendYield、sort_order=asc/desc、page_num 翻页；传 fetch_all=True 自动并发拉取全市场全部页并落单个本地 CSV，约 2-3 秒）。注意本接口规模/资金流单位为【元】，单页上限 100 条。"""
+    return await efund.search_etf_advanced(filters=filters,page_num=page_num,page_size=page_size,sort_field=sort_field,sort_order=sort_order,keyword=keyword,fund_codes=fund_codes,fetch_all=fetch_all)
 
 @mcp.tool()
 async def etf_detail_and_holdings(fund_codes:list[str],include_holdings:bool=True)->dict:
@@ -195,7 +195,7 @@ def search_metrics(query:str='',dataset:str|None=None,limit:int=10)->dict:
 
 @mcp.tool()
 async def explore_field(request:str,symbol:str|None=None,symbols:list[str]|None=None,scope:str|None=None,date:str|None=None,start_date:str|None=None,end_date:str|None=None,period:str|None=None,providers:list[str]|None=None,tool_overrides:dict[str,str]|None=None,stop_on_first:bool=False,per_provider_timeout:int=25)->dict:
-    """统一多源探针：字典未命中或口径不符时，直接按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引），不重查字典、不早停。request 最多 300 字符，批量代码必须放 symbols 数组。时间参数说明：交易日用 date（YYYY-MM-DD），区间用 start_date+end_date，财报报告期（如年报 2024-12-31）用 period。支持单券 symbol、多券 symbols、全市场（均省略）及 tool_overrides={provider: tool_or_api}。Choice 资金流等批量会按约 120 行预算分片并保留部分成功；金额列统一为元。每源返回前 10 行 preview + describe + 完整本地 csv_path（看 rows_in_csv，勿把 preview 当全量），确认后调 save_explored_field 入库。"""
+    """统一多源探针：字典未命中或口径不符时，直接按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引），不重查字典、不早停。request 最多 300 字符，批量代码必须放 symbols 数组。时间参数说明：交易日用 date（YYYY-MM-DD），区间用 start_date+end_date，财报报告期（如年报 2024-12-31）用 period。支持单券 symbol、多券 symbols、全市场（均省略）及 tool_overrides={provider: tool_or_api}。Choice 批量资金流内置受控并发分片（约 240 行预算、最多 40 只/批）、已收盘历史单券缓存与异常隔离；金额列统一为元。每源返回前 10 行 preview + describe + 完整本地 csv_path（看 rows_in_csv，勿把 preview 当全量），确认后调 save_explored_field 入库。"""
     return await run_explore_field(ExploreFieldRequest(request=request,symbol=symbol,symbols=symbols,scope=scope,date=date,start_date=start_date,end_date=end_date,period=period,providers=providers,tool_overrides=tool_overrides,stop_on_first=stop_on_first,per_provider_timeout=per_provider_timeout))
 
 @mcp.tool()
@@ -226,7 +226,14 @@ async def query_data(query_id:str,symbol:str|None=None,period:str|None=None,star
 mcp_app=mcp.streamable_http_app()
 @asynccontextmanager
 async def lifespan(app):
-    async with mcp.session_manager.run():yield
+    from . import mcp_pool
+    async with mcp.session_manager.run():
+        try:
+            yield
+        finally:
+            await mcp_pool.close_all()
+            await htbr.close_http_clients()
+            await efund.close_http_clients()
 app=FastAPI(title='羊毛伞 · MCP Traveler',lifespan=lifespan)
 from .agent_access import router as agent_router
 app.include_router(agent_router)

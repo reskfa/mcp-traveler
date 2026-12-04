@@ -344,6 +344,8 @@ def _is_flow_key(key):
     k=compact(key)
     return any(compact(n) in k for n in _FLOW_KEYS)
 
+_MISSING_NUM_RE = re.compile(r'^(?:[-—–]+|N/?A|null|none|nan|暂无|无数据)(?:[（(][^）)]*[）)])?$', re.I)
+
 def normalize_exploration_rows(rows):
     """Convert mixed 万元/亿元/万/亿/元 cells to yuan; annotate flow vs market-cap availability."""
     # Only normalize columns that actually contain explicit yuan/万/亿 unit suffixes,
@@ -368,6 +370,9 @@ def normalize_exploration_rows(rows):
                 continue
             yuan=parse_yuan(val)
             if yuan is None:
+                s=str(val).strip()
+                if not s or _MISSING_NUM_RE.fullmatch(s):
+                    row[key]=None
                 continue
             row[key]=yuan
             units[key]='元'

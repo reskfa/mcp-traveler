@@ -9,11 +9,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -33,8 +34,16 @@ from .tabular import (
 BASE_URL = 'https://esa.huatai-pb.com/api/v1'
 SKILL_ID = 'htbr-etf-skill'
 TOKEN_REFRESH_MARGIN_SECONDS = 120
-MIN_INTERVAL_SECONDS = 3.0
+MIN_INTERVAL_SECONDS = 1.2
+BACKOFF_INTERVAL_SECONDS = 3.2
 DEFAULT_TIMEOUT = 30.0
+_CN_TZ = timezone(timedelta(hours=8))
+_ORIG_ASYNC_CLIENT = httpx.AsyncClient
+_FORCE_DISK_CACHE = False
+_CACHEABLE_HISTORY_APIS = {
+    'etf-capital-flow', 'etf-capital-report', 'etf-margin', 'etf-pcf-data',
+    'fund-daily-quote', 'fund-nav', 'etf-shares-change',
+}
 
 # 全部 67 个官方 api_id 及简要说明
 HTBR_API_CATALOG: dict[str, tuple[str, str]] = {
@@ -126,7 +135,106 @@ _token_lock = asyncio.Lock()
 _rate_lock = asyncio.Lock()
 _token_cache: dict[str, Any] = {'token': None, 'expires_at': 0.0, 'api_key_hash': ''}
 _last_call_monotonic: float = 0.0
+_backoff_interval: float = 0.0
+_ok_streak: int = 0
 _inner_code_cache: dict[str, str] = {}
+_inner_code_loaded_root: str = ''
+_http_clients: dict[int, httpx.AsyncClient] = {}
+
+
+def _disk_cache_enabled() -> bool:
+    return _FORCE_DISK_CACHE or (httpx.AsyncClient is _ORIG_ASYNC_CLIENT)
+
+
+def _cn_today_iso() -> str:
+    return datetime.now(_CN_TZ).date().isoformat()
+
+
+def _inner_code_disk_path():
+    return config.ROOT / 'local/cache/htbr_inner_codes.json'
+
+
+def _load_inner_codes_from_disk() -> None:
+    global _inner_code_loaded_root
+    if not _disk_cache_enabled():
+        return
+    root_key = str(config.ROOT)
+    if _inner_code_loaded_root == root_key:
+        return
+    _inner_code_loaded_root = root_key
+    path = _inner_code_disk_path()
+    if not path.exists():
+        return
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, dict):
+            for k, v in data.items():
+                if isinstance(k, str) and isinstance(v, str) and k and v:
+                    _inner_code_cache.setdefault(k, v)
+    except (ValueError, OSError):
+        pass
+
+
+def _persist_inner_code(code6: str, inner: str) -> None:
+    if not _disk_cache_enabled():
+        return
+    path = _inner_code_disk_path()
+    with config.LOCK:
+        existing: dict[str, str] = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text())
+                if isinstance(loaded, dict):
+                    existing = {str(k): str(v) for k, v in loaded.items() if k and v}
+            except (ValueError, OSError):
+                existing = {}
+        existing[code6] = inner
+        try:
+            config.write_json(path, existing)
+        except OSError:
+            pass
+
+
+def _history_cache_path(api_id: str, params: dict[str, Any]):
+    if not _disk_cache_enabled() or api_id not in _CACHEABLE_HISTORY_APIS:
+        return None
+    raw_end = params.get('endDate') or params.get('tradeDate')
+    if not raw_end:
+        return None
+    try:
+        end_iso = _norm_date_dash(str(raw_end))
+    except ValueError:
+        return None
+    if not end_iso or end_iso >= _cn_today_iso():
+        return None
+    sig = json.dumps({'api_id': api_id, 'params': params}, ensure_ascii=False, sort_keys=True, default=str)
+    digest = hashlib.sha256(sig.encode('utf-8')).hexdigest()[:16]
+    return config.ROOT / 'local/cache/htbr_history' / f'{api_id}_{digest}.json'
+
+
+async def _post_json(url: str, *, headers: dict[str, str] | None = None, json_body: dict[str, Any]) -> httpx.Response:
+    if httpx.AsyncClient is not _ORIG_ASYNC_CLIENT:
+        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
+            return await client.post(url, headers=headers, json=json_body)
+    loop_id = id(asyncio.get_running_loop())
+    client = _http_clients.get(loop_id)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
+            timeout=DEFAULT_TIMEOUT,
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=6, keepalive_expiry=120.0),
+        )
+        _http_clients[loop_id] = client
+    return await client.post(url, headers=headers, json=json_body)
+
+
+async def close_http_clients() -> None:
+    clients = list(_http_clients.values())
+    _http_clients.clear()
+    for c in clients:
+        try:
+            await c.aclose()
+        except Exception:
+            pass
 
 
 def _api_key() -> str:
@@ -199,12 +307,27 @@ async def _respect_rate_limit() -> None:
     global _last_call_monotonic
     if MIN_INTERVAL_SECONDS <= 0:
         return
+    interval = max(float(MIN_INTERVAL_SECONDS), float(_backoff_interval))
     async with _rate_lock:
         now = time.monotonic()
-        wait = MIN_INTERVAL_SECONDS - (now - _last_call_monotonic)
+        wait = interval - (now - _last_call_monotonic)
         if wait > 0:
             await asyncio.sleep(wait)
         _last_call_monotonic = time.monotonic()
+
+
+def _note_rate_limited() -> None:
+    global _backoff_interval, _ok_streak
+    _backoff_interval = max(float(BACKOFF_INTERVAL_SECONDS), float(MIN_INTERVAL_SECONDS))
+    _ok_streak = 0
+
+
+def _note_call_ok() -> None:
+    global _backoff_interval, _ok_streak
+    _ok_streak += 1
+    if _backoff_interval > 0 and _ok_streak >= 5:
+        _backoff_interval = _backoff_interval * 0.6 if _backoff_interval > MIN_INTERVAL_SECONDS * 1.15 else 0.0
+        _ok_streak = 0
 
 
 async def _get_access_token(force_refresh: bool = False) -> str:
@@ -226,8 +349,7 @@ async def _get_access_token(force_refresh: bool = False) -> str:
             'nonce': uuid.uuid4().hex,
             'timestamp': int(now),
         }
-        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-            resp = await client.post(f'{BASE_URL}/auth/token', json=payload)
+        resp = await _post_json(f'{BASE_URL}/auth/token', json_body=payload)
         if resp.status_code != 200:
             raise RuntimeError(config.redact(
                 f'华泰柏瑞鉴权失败 HTTP {resp.status_code}: {resp.text[:240] or "(empty body)"}'
@@ -389,6 +511,17 @@ async def invoke(api_id: str, params: dict[str, Any] | None = None, *, unit_note
                 body_params['fundObject'] = [await resolve_inner_code(str(x)) for x in items]
                 break
 
+    cache_path = _history_cache_path(api_id, body_params)
+    if cache_path is not None and cache_path.exists():
+        try:
+            cached_parsed = json.loads(cache_path.read_text())
+            if isinstance(cached_parsed, dict):
+                out = _package_response(api_id, cached_parsed, unit_note=unit_note)
+                out['cache_hit'] = True
+                return out
+        except Exception:
+            pass
+
     async def _do_call(force_refresh: bool = False) -> httpx.Response:
         token = await _get_access_token(force_refresh=force_refresh)
         await _respect_rate_limit()
@@ -396,16 +529,20 @@ async def invoke(api_id: str, params: dict[str, Any] | None = None, *, unit_note
             'Authorization': f'Bearer {token}',
             'Content-Type': 'application/json',
         }
-        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
-            return await client.post(f'{BASE_URL}/business/{api_id}:invoke', headers=headers, json=body_params)
+        return await _post_json(f'{BASE_URL}/business/{api_id}:invoke', headers=headers, json_body=body_params)
 
     try:
         resp = await _do_call(force_refresh=False)
         if resp.status_code == 401:
             resp = await _do_call(force_refresh=True)
+        elif resp.status_code == 429:
+            _note_rate_limited()
+            resp = await _do_call(force_refresh=False)
     except Exception as exc:
         return _error_payload(api_id, body_params, f'{type(exc).__name__}: {_exc_text(exc)}')
 
+    if resp.status_code == 429:
+        _note_rate_limited()
     if resp.status_code != 200:
         return _error_payload(
             api_id, body_params,
@@ -425,25 +562,49 @@ async def invoke(api_id: str, params: dict[str, Any] | None = None, *, unit_note
     if isinstance(parsed, dict) and parsed.get('success') is False:
         code = parsed.get('code') or parsed.get('errorCode') or ''
         msg = parsed.get('message') or parsed.get('errorMessage') or str(parsed)[:200]
-        if str(code).upper() == 'NO_DATA':
-            return {
-                'provider': 'htbr',
-                'api_id': api_id,
-                'status': 'empty',
-                'row_count': 0,
-                'data': [],
-                'message': msg or 'NO_DATA',
-            }
-        return _error_payload(api_id, body_params, f'返回错误 ({code or "unknown"}): {msg or "空消息"}')
+        if 'RATE_LIMIT' in str(code).upper() or '频繁' in str(msg):
+            _note_rate_limited()
+            try:
+                retry_resp = await _do_call(force_refresh=False)
+                if retry_resp.status_code == 200:
+                    retry_parsed = retry_resp.json()
+                    if not (isinstance(retry_parsed, dict) and retry_parsed.get('success') is False):
+                        parsed = retry_parsed
+                        code = ''
+            except Exception:
+                pass
+        if isinstance(parsed, dict) and parsed.get('success') is False:
+            if str(code).upper() == 'NO_DATA':
+                _note_call_ok()
+                return {
+                    'provider': 'htbr',
+                    'api_id': api_id,
+                    'status': 'empty',
+                    'row_count': 0,
+                    'data': [],
+                    'message': msg or 'NO_DATA',
+                }
+            return _error_payload(api_id, body_params, f'返回错误 ({code or "unknown"}): {msg or "空消息"}')
 
+    _note_call_ok()
+    packaged_input = parsed if isinstance(parsed, dict) else {'data': parsed}
     try:
-        return _package_response(api_id, parsed if isinstance(parsed, dict) else {'data': parsed}, unit_note=unit_note)
+        packaged = _package_response(api_id, packaged_input, unit_note=unit_note)
     except Exception as exc:
         return _error_payload(api_id, body_params, f'解析响应失败 {type(exc).__name__}: {_exc_text(exc)}')
+    if cache_path is not None and packaged.get('status') == 'ok' and (packaged.get('row_count') or 0) > 0:
+        try:
+            config.write_json(cache_path, packaged_input)
+        except OSError:
+            pass
+    return packaged
 
 
 async def resolve_inner_code(symbol: str) -> str:
     code6 = _norm_code6(symbol)
+    if code6 in _inner_code_cache:
+        return _inner_code_cache[code6]
+    _load_inner_codes_from_disk()
     if code6 in _inner_code_cache:
         return _inner_code_cache[code6]
     res = await invoke('fund-resolve', {'secuCode': code6})
@@ -458,6 +619,7 @@ async def resolve_inner_code(symbol: str) -> str:
     if not inner:
         raise ValueError(f'华泰柏瑞 fund-resolve 返回中缺少 innerCode: {chosen}')
     _inner_code_cache[code6] = inner
+    _persist_inner_code(code6, inner)
     return inner
 
 

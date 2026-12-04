@@ -349,10 +349,15 @@ def search_sdk_candidates(provider: str, query: str, scope: str = 'stock', limit
             elif cat in {'stock', 'etf'}:
                 score *= 0.3
         elif scope == 'etf':
+            api_lower = item.get('api_name', '').lower()
+            if api_lower.startswith(('macro_', 'fx_', 'futures_', 'option_', 'crypto_', 'energy_', 'air_', 'movie_', 'car_')):
+                continue
             if cat == 'etf':
                 score += 40.0
             elif cat in {'stock', 'convertible_bond'}:
                 score *= 0.3
+            elif cat == 'other':
+                score *= 0.25
         elif scope == 'stock':
             if cat == 'stock':
                 score += 20.0

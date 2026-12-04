@@ -11,12 +11,18 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 
 1. **跨券或全市场行情先用专用市场工具**：名单用 `query_market_universe`，多券／全市场日线用 `query_market_daily`，区间收益排名用 `query_market_returns`，不要循环旧单券工具。`symbols=None`（省略）才是全市场，空数组无效。`provider="auto"` 的市场查询优先原生全量／批量能力，不沿用旧单券逐券优先级。
 2. 单券及其他需求用 `search_metrics` 找常用字段或个人取法。只有含义匹配才复用；相近字段不能替代用户所要的名单、范围或口径。需要时用 `data_catalog(dataset, field)` 定点查定义，不读整本字典。
-3. **没有精确匹配时，统一使用多源探针 `explore_field`**：直接传入需求描述、证券（单券 `symbol` / 多券 `symbols` / 省略即全市场）与时间参数。`request` **最多 300 字符**，批量代码必须放 `symbols` 数组，不要写进 `request`。`explore_field` **不重查字典、不早停**，按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引）。若想指定某来源的工具或 SDK 接口，传 `tool_overrides={"tushare": "cb_daily"}`。Choice 批量资金流会按约 120 行预算分片、保留部分成功，金额列统一为元；无日期行为 `row_kind=snapshot`。有资金流但无总市值（如新上市）会标注 `market_cap_status=unpublished_or_unlisted`，不要直接算流入/市值比。
+3. **没有精确匹配时，统一使用多源探针 `explore_field`**：直接传入需求描述、证券（单券 `symbol` / 多券 `symbols` / 省略即全市场）与时间参数。`request` **最多 300 字符**，批量代码必须放 `symbols` 数组，不要写进 `request`。`explore_field` **不重查字典、不早停**，按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引）。若想指定某来源的工具或 SDK 接口，传 `tool_overrides={"tushare": "cb_daily"}`。Choice 批量资金流内置受控并发分片（约 240 行预算、最多 40 只/批）、历史单券缓存与异常隔离，金额列统一为元；无日期行为 `row_kind=snapshot`。有资金流但无总市值（如新上市）会标注 `market_cap_status=unpublished_or_unlisted`，不要直接算流入/市值比。
 4. **预览 + `describe` + 本地 CSV（防爆 Token）**：大表工具（`explore_field`、`query_market_cross_section`、`query_market_time_series`、`helper_market_symbols`、`query_etf_daily` 及三大扩展源）会在返回 JSON **最顶部**给出 `csv_path`、`preview_notice`、`full_row_count`、`full_col_count`，正文仅保留受字节预算约束的少量行列预览。需要做统计计算（全市场回撤/年化/排名/画图）时，**直接用 Python/`pandas.read_csv(csv_path)` 读取本地 CSV**，切勿把预览当全量。
 5. **批量与频控最佳实践**：
    - 全市场 ETF 一整年日线/复权收益回撤计算：优先用 `query_market_time_series(scope="etf", adjust="hfq", provider="tushare")`（已修复全市场 50 列截断并内置 Tushare 历史日线并发+磁盘缓存）；若首次冷缓存跨度超 6 个月，可按季度/半年分 2~3 段并发拉取再在 pandas 拼接，避免触发客户端 30s 超时。
    - 华泰柏瑞 `fund_return_risk` 内置 3 秒频控，**单批建议 ≤ 50 只、串行或 ≤ 2 并发**；`Sharpe`/`Info` 为日度未年化值（年化约 ×√252），`indexCycle=998`（今年以来）不满一年时 `AnnualReturn` 为 `NaN`，请取 `ReturnSum` 自行年化；`etf-active-list` 仅含主动管理型 ETF，查全市场 ETF 请用 `helper_market_symbols(scope="etf")`。
-   - 易方达 `etf_screen_advanced` 单页上限 100 条（支持 `page_num` 翻页及 `sort_field`/`sort_order` 服务端排序）。
+   - 易方达 `etf_screen_advanced` 单页上限 100 条（支持 `page_num` 翻页及 `sort_field`/`sort_order` 服务端排序）；**拉全市场 ETF 档案/规模/成交额/净流入请直接传 `fetch_all=True`**（网关内部 6 并发翻页，约 2–3 秒返回单个完整 CSV，无需手写翻页循环）。
+   - **ETF 分层资金流（超大/大/中/小单）能力速查与提速范式**：
+     - **东方财富妙想（Choice）**：支持 ETF 四档委托单净流入（`小单净流入资金`等）与多券并发批量查询（`explore_field(providers=["choice"], tool_overrides={"choice": "mx_fund_finance_data"}, symbols=[...])`，已内置并发分片与历史缓存）。
+     - **华泰柏瑞（HTBR）**：`etf_capital_flow` 有逐笔主动买卖小单口径（单券自适应限流 + 历史与内码持久化缓存），适合对筛选出的 **Top N 标的做交叉验证**，勿对全市场 1,700 只逐只循环。
+     - **易方达（Efund）**：无分单小单，但可 3 秒拉全市场 1,800 只 ETF 的最新 `fundScale`（规模）、`amount1W`（近一周成交额）、`netInflow1W`（总净流入）。
+     - **Wind / iFinD / Tushare**：ETF 仅有总净流入/量价，无分单小单净流入，无需重复探查。
+     - **全市场“小单占市值比 Top N”上界剪枝提速**：因数学上 `N日小单净流入 / 市值 ≤ N日总成交额 / 市值`，先用 `etf_screen_advanced(fetch_all=True)` 拿到全市场成交额与规模并按 `成交额/规模` 倒排，从高到低分批查 Choice，当已查到的第 K 名占比高于剩余未查 ETF 的 `总成交额/规模` 上界时即可严格提前终止（通常只需查 200–350 只，比全扫快 5 倍以上）。
    - 盈米 `fund_diagnosis` 的 `riskOpp` 自动评语偶发模板失真，请以结构化业绩/风险数值为准，切勿直接转述评语文案；`getFundBrinsonIndicator` 仅支持默认近一年（`LAST_YEAR`），传 3 年等不支持的周期会返回空串。
 5. **由 Agent 汇总口径并决定入库**：收到 `explore_field` 对比包后，横向比较各家来源的列名、单位、数值与口径差异，自行判断或请用户拍板；确认后调用 `save_explored_field(exploration_id, label, sources=[...])`，**一次将一家或多家来源同时写入个人字典**，后续走常规查询自动补齐复用。
 6. 回答注明实际来源、日期和单位，保留缺值。查看 `coverage` 与完整结果路径，不把前100行预览、搜索片段或保存成功说成已经取全。市场探索响应不裁100行，但仍须看上游总数与截断证据；基本信息当前档案不能冒充历史时点资料。
