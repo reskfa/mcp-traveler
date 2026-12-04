@@ -320,3 +320,98 @@ def test_auto_calendar_continues_after_tushare_init_error(monkeypatch, tmp_path)
     tushare_attempt = next(a for a in attempts if a['provider'] == 'tushare')
     assert tushare_attempt['status'] == 'error'
     assert 'api init error' in (tushare_attempt.get('error') or '')
+
+
+def test_normalize_exploration_rows_does_not_corrupt_unitless_strings_or_codes():
+    rows = [
+        {
+            '序号': '1',
+            '基金代码': '000001',
+            '证券代码': '510300.SH',
+            '交易日期': '20261203',
+            'PE_TTM': '25.3',
+            '收盘价': '1.520',
+            '成交额': '7454.75万元',
+        },
+        {
+            '序号': '2',
+            '基金代码': '000002',
+            '证券代码': '159915.SZ',
+            '交易日期': '20261203',
+            'PE_TTM': '18.7',
+            '收盘价': '2.100',
+            '成交额': '0',
+        },
+    ]
+    out, units, _ = parsing.normalize_exploration_rows(rows)
+    assert out[0]['基金代码'] == '000001'
+    assert out[0]['序号'] == '1'
+    assert out[0]['交易日期'] == '20261203'
+    assert out[0]['PE_TTM'] == '25.3'
+    assert out[0]['收盘价'] == '1.520'
+    assert out[0]['成交额'] == pytest.approx(74_547_500)
+    assert out[1]['成交额'] == pytest.approx(0.0)
+    assert units == {'成交额': '元'}
+
+
+def test_symbol_columns_with_date_rows_and_time_header_is_history():
+    sheet = {
+        'columns': ['时间', '沪深300ETF(510300.SH)', '创业板ETF(159915.SZ)'],
+        'items': [
+            ['2026-12-03', '100万元', '200万元'],
+            ['2026-12-02', '101万元', '201万元'],
+        ],
+    }
+    rows = unpivot_choice_sheet(sheet)
+    assert len(rows) == 4
+    assert all(r['row_kind'] == 'history' for r in rows)
+    assert all('snapshot_time' not in r for r in rows)
+    assert {r['date'] for r in rows} == {'2026-12-02', '2026-12-03'}
+
+
+def test_choice_batch_keeps_partial_rows_when_one_chunk_raises(monkeypatch, tmp_path):
+    from gateway import config
+    monkeypatch.setattr(config, 'ROOT', tmp_path)
+    config.write_json(tmp_path / 'config.json', {
+        'global_route': ['choice'],
+        'routes': {},
+        'providers': {name: {'enabled': True, 'timeout_seconds': 10} for name in config.PROVIDERS},
+        'market': {'panel_route': ['choice']},
+    })
+    monkeypatch.setattr(core, 'available', lambda *a, **k: True)
+    monkeypatch.setattr(core, 'record', lambda *a, **k: None)
+
+    async def fake_invoke(name, query, timeout):
+        text = query['generic_call']['arguments'].get('query') or ''
+        if '158001' in text:
+            raise TimeoutError('chunk timeout')
+        sheets = [{
+            'columns': ['基金(513050.SH)', '2026-12-03(日)'],
+            'items': [['小单净流入资金', '1万元'], ['总市值', '10亿']],
+        }]
+        return {'content': [{'type': 'text', 'text': json.dumps({'data': sheets})}]}
+
+    async def fake_ensure(provider):
+        return ([{
+            'name': 'mx_fund_finance_data',
+            'description': '基金数据浏览器 ETF',
+            'annotations': {'readOnlyHint': True},
+            'inputSchema': {'type': 'object', 'properties': {'query': {'type': 'string'}}, 'required': ['query']},
+        }], None)
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    monkeypatch.setattr(explorer, 'ensure_tools', fake_ensure)
+
+    req = explorer.ExploreFieldRequest(
+        request='小单净流入资金、总市值',
+        symbols=['158001.SZ', '513050.SH'],
+        start_date='2026-12-03', end_date='2026-12-03',
+        providers=['choice'], scope='etf',
+    )
+    res = asyncio.run(explorer.explore_field(req))
+    choice = res['results'][0]
+    assert choice['status'] == 'ok'
+    assert choice['missing_symbols'] == ['158001.SZ']
+    assert 'text_preview' not in choice
+    assert any(r.get('证券代码') == '513050.SH' for r in choice['preview'])
+

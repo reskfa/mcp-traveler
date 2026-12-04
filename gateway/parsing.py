@@ -39,7 +39,7 @@ def number(value, unit=''):
     scale = m[2] or unit
     return float(Decimal(m[1]) * scale_factor(scale))
 
-def parse_yuan(value, unit=''):
+def parse_yuan(value, unit='', require_unit=False):
     """Parse mixed 万元/亿元/万/亿/元 amounts to yuan. Returns None for 万股/非金额."""
     if value is None: return None
     if isinstance(value, (int, float)):
@@ -47,6 +47,8 @@ def parse_yuan(value, unit=''):
         token = str(unit or '').strip()
         if token in _YUAN_UNITS:
             return float(Decimal(str(value)) * _YUAN_UNITS[token])
+        if require_unit:
+            return None
         if token and not any(k in token for k in _YUAN_UNITS):
             return None
         return float(value)
@@ -57,7 +59,7 @@ def parse_yuan(value, unit=''):
     token = m[2] or str(unit or '').strip()
     if token in _YUAN_UNITS:
         return float(Decimal(m[1]) * _YUAN_UNITS[token])
-    if not token:
+    if not token and not require_unit:
         return float(m[1])
     return None
 
@@ -169,7 +171,6 @@ def unpivot_choice_sheet(sheet):
         for i,header in enumerate(headers or ['值']):
             day=choice_date(header)
             row=_choice_label_row(sheet_identity, day, 'history')
-            src=headers or ['值']
             col_index=i+1 if headers else 0
             for item in items:
                 if col_index<len(item):row[str(item[0])]=item[col_index]
@@ -178,8 +179,6 @@ def unpivot_choice_sheet(sheet):
         return rows
     # Symbol columns: each header is a security. Values in that column belong to that code.
     if n_symbol_headers:
-        is_snapshot=bool(snapshot_time) or n_date_items==0
-        row_kind='snapshot' if is_snapshot else 'history'
         rows=[]
         if n_date_items and n_date_items>=max(1, len(items)//2):
             for item in items:
@@ -189,12 +188,14 @@ def unpivot_choice_sheet(sheet):
                 for i,header in enumerate(headers):
                     code=choice_identity(header)
                     if not code or i+1>=len(item):continue
-                    row=_choice_label_row(code, day, row_kind, snapshot_time)
+                    row=_choice_label_row(code, day, 'history', None)
                     row['value']=item[i+1]
                     metric=str(columns[0]).strip() if columns[0] and not choice_identity(columns[0]) and not snapshot_time else None
                     if metric and metric not in ('日期','时间','时间戳'):row[metric]=row.pop('value')
                     rows.append(row)
             return rows
+        is_snapshot=bool(snapshot_time) or n_date_items==0
+        row_kind='snapshot' if is_snapshot else 'history'
         for i,header in enumerate(headers):
             code=choice_identity(header)
             if not code:continue
@@ -328,8 +329,10 @@ def map_rows(table_rows, fields, symbol, category, requested_date=None, bindings
         if row_matched:output.append(row)
     return output,matched
 
-_SKIP_AMOUNT_KEYS={'证券代码','symbol','ts_code','code','date','row_kind','snapshot_time',
-                   'market_cap_status','flow_status','availability_note','证券简称','名称','基金简称'}
+_SKIP_AMOUNT_KEYS = CHOICE_ROW_TABLE_COLUMNS | {
+    'symbol', 'ts_code', 'code', 'date', 'trade_date', 'end_date', '日期', '交易日期', '报告期', '截止日期',
+    'row_kind', 'snapshot_time', 'market_cap_status', 'flow_status', 'availability_note',
+}
 _MV_KEYS=('总市值','流通市值','基金规模','资产净值','fundscale','total_mv','circ_mv')
 _FLOW_KEYS=('净流入','流入资金','流出资金','小单','资金流','净申赎')
 
@@ -343,13 +346,25 @@ def _is_flow_key(key):
 
 def normalize_exploration_rows(rows):
     """Convert mixed 万元/亿元/万/亿/元 cells to yuan; annotate flow vs market-cap availability."""
+    # Only normalize columns that actually contain explicit yuan/万/亿 unit suffixes,
+    # so unitless numeric strings (codes with leading zeros, PE/PB, dates, ranks) are untouched.
+    amount_cols=set()
+    for raw in rows:
+        for key,val in raw.items():
+            if key in _SKIP_AMOUNT_KEYS or val is None or isinstance(val,(int,float,list,dict,bool)):
+                continue
+            if parse_yuan(val, require_unit=True) is not None:
+                amount_cols.add(key)
     units={}
     out=[]
     by_symbol={}
     for raw in rows:
         row=dict(raw)
-        for key,val in list(row.items()):
-            if key in _SKIP_AMOUNT_KEYS or val is None or isinstance(val,(int,float,list,dict,bool)):
+        for key in amount_cols:
+            if key not in row:
+                continue
+            val=row[key]
+            if val is None or isinstance(val,(int,float,list,dict,bool)):
                 continue
             yuan=parse_yuan(val)
             if yuan is None:

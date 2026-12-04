@@ -409,7 +409,15 @@ async def _choice_collect(provider: str, tool: dict, req: ExploreFieldRequest, t
         nonlocal calls, args_last, preview, units
         calls += 1
         sub = req.model_copy(update={'symbols': chunk, 'symbol': None})
-        args, raw, chunk_rows, chunk_units, text = await _invoke_mcp_tool(provider, tool, sub, timeout)
+        try:
+            args, raw, chunk_rows, chunk_units, text = await _invoke_mcp_tool(provider, tool, sub, timeout)
+        except Exception as exc:
+            msg = config.redact(str(exc).strip() or f'{type(exc).__name__}: 请求失败')
+            preview = msg or preview
+            raws.append({'symbols': chunk, 'error': msg, 'row_count': 0})
+            if _quota_error_text(msg):
+                return 'quota', [], msg
+            return 'empty', [], msg
         args_last = args
         preview = text or preview
         if chunk_units:
@@ -565,7 +573,7 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             entry['preview_notice'] = preview_notice(len(summary['preview']), len(rows), csv_path)
             entry['rows_in_response'] = len(summary['preview'])
             entry['rows_in_csv'] = len(rows)
-        if text_preview:
+        if not rows and text_preview:
             entry['text_preview'] = text_preview
         return entry, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw}
     except Exception as exc:
