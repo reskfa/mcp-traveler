@@ -37,8 +37,8 @@ HELPER_CAPABILITIES = {
             'akshare': {
                 'support': 'native',
                 'tier': 0,
-                'tool': 'tool_trade_date_hist_sina',
-                'summary': '原生新浪 A 股交易日历（1990 至今及当年已公布交易日），免额度',
+                'tool': 'calendar_trade_date_hist_sina',
+                'summary': '原生新浪 A 股交易日历（1990 至今及当年已公布交易日），免额度；兼容旧名 tool_trade_date_hist_sina',
             },
             'wind': {
                 'support': 'index_derived',
@@ -402,14 +402,29 @@ async def query_trade_calendar(request: TradeCalendarRequest):
                 'start_date': request.start_date, 'end_date': request.end_date}
         outcome = (await _run_tasks([{'provider': name, 'call': call, 'timeout': p.get('timeout_seconds', 60)}], deadline, settings))[0]
         if outcome['status'] != 'success':
-            attempts.append({'provider': name, 'operation': 'calendar', 'status': outcome['status'], 'error': outcome.get('error')})
+            err = outcome.get('error') or outcome.get('status') or '未知错误'
+            attempts.append({'provider': name, 'operation': 'calendar', 'status': outcome['status'], 'error': f'{name}: {err}'})
             continue
         result = outcome['result']
         dates = sorted(dict.fromkeys(result.get('dates') or []))
         rows = result.get('data') or [{'date': d, 'exchange': request.exchange, 'is_open': True, 'pretrade_date': None} for d in dates]
         mode = result.get('calendar_mode') or HELPER_CAPABILITIES['trade_calendar']['providers'].get(name, {}).get('support', 'native')
-        complete = bool(result.get('complete', True))
+        complete = bool(dates) and bool(result.get('complete', True))
         raws.append({'provider': name, 'query': call, 'raw': result.get('raw')})
+        if not dates:
+            attempts.append({
+                'provider': name, 'operation': 'calendar', 'strategy': result.get('strategy', mode),
+                'calendar_mode': mode, 'status': 'empty', 'row_count': 0,
+                'error': f'{name} 交易日历返回 0 个交易日',
+            })
+            if request.provider == 'auto':
+                continue
+            best = {
+                'provider': name, 'providers': [name], 'upstream': result.get('upstream', name),
+                'calendar_mode': mode, 'complete': False, 'dates': [], 'data': [],
+                'notes': list(result.get('notes') or []) + [f'{name} 交易日历为空，不视为成功。'],
+            }
+            break
         attempts.append({
             'provider': name, 'operation': 'calendar', 'strategy': result.get('strategy', mode),
             'calendar_mode': mode, 'status': 'success' if complete else 'partial', 'row_count': len(dates),

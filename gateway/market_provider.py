@@ -197,30 +197,49 @@ def _tushare_calendar(sdk, call):
                 })
     open_rows.sort(key=lambda item: item['date'])
     dates = [item['date'] for item in open_rows]
-    return {'dates': dates, 'data': open_rows, 'raw': rows, 'complete': True,
+    notes = []
+    complete = bool(dates)
+    if not dates:
+        notes.append(f'Tushare trade_cal({exchange}) 返回 0 个交易日，不视为成功（请检查权限/积分或换用其他来源）。')
+    return {'dates': dates, 'data': open_rows, 'raw': rows, 'complete': complete,
             'calendar_mode': 'native', 'strategy': 'native_full',
-            'upstream': f'Tushare trade_cal ({exchange})', 'notes': []}
+            'upstream': f'Tushare trade_cal ({exchange})', 'notes': notes}
 
 
 def _calendar_rows_from_dates(dates, exchange):
     return [{'date': day, 'exchange': exchange, 'is_open': True, 'pretrade_date': None} for day in dates]
 
 
+def _akshare_trade_calendar_frame(sdk):
+    tried = []
+    for name in ('tool_trade_date_hist_sina', 'calendar_trade_date_hist_sina', 'tool_trade_date_hist'):
+        fn = getattr(sdk, name, None)
+        tried.append(name)
+        if callable(fn):
+            return fn(), name
+    raise RuntimeError('AKShare 无可用交易日历函数（已尝试 ' + '/'.join(tried) + '）')
+
+
 def _akshare_calendar(sdk, call):
     exchange = call.get('exchange') or 'SSE'
-    frame = sdk.tool_trade_date_hist_sina()
+    try:
+        frame, fn_name = _akshare_trade_calendar_frame(sdk)
+    except Exception as exc:
+        raise RuntimeError(f'AKShare 交易日历失败：{type(exc).__name__}: {str(exc).strip() or "空错误"}') from exc
     raw = records(frame)
     all_dates = sorted({d for row in raw if (d := norm_date(row.get('trade_date')))})
     start_date, end_date = call['start_date'], call['end_date']
     dates = [d for d in all_dates if start_date <= d <= end_date]
     notes = []
-    complete = True
+    complete = bool(dates)
+    if not dates:
+        notes.append(f'AKShare {fn_name} 在 {start_date}～{end_date} 返回 0 个交易日。')
     if all_dates and end_date > all_dates[-1]:
         complete = False
         notes.append(f'AKShare 新浪交易日历当前覆盖至 {all_dates[-1]}，请求结束日期 {end_date} 超出已发布范围。')
     return {'dates': dates, 'data': _calendar_rows_from_dates(dates, exchange), 'raw': raw[-30:] if len(raw) > 500 else raw,
             'complete': complete, 'calendar_mode': 'native', 'strategy': 'native_full',
-            'upstream': 'AKShare tool_trade_date_hist_sina', 'notes': notes}
+            'upstream': f'AKShare {fn_name}', 'notes': notes}
 
 
 def _index_calendar_notes(provider_label, end_date):
@@ -239,7 +258,7 @@ def _wind_calendar(remote, call):
         if (d := norm_date(row.get('TIME') or row.get('date') or row.get('日期')))
         and start_date <= d <= end_date
     })
-    complete = end_date <= date.today().isoformat()
+    complete = bool(dates) and end_date <= date.today().isoformat()
     return {'dates': dates, 'data': _calendar_rows_from_dates(dates, exchange), 'raw': raw,
             'complete': complete, 'calendar_mode': 'index_derived', 'strategy': 'index_derived',
             'upstream': 'Wind MCP get_stock_kline (000001.SH)',
@@ -270,7 +289,7 @@ def _tdx_calendar(remote, call):
         if min(page_dates) <= start_date or len(page_dates) < page_size:
             break
     dates = sorted(dates_set)
-    complete = end_date <= date.today().isoformat()
+    complete = bool(dates) and end_date <= date.today().isoformat()
     return {'dates': dates, 'data': _calendar_rows_from_dates(dates, exchange), 'raw': raw_pages,
             'complete': complete, 'calendar_mode': 'index_derived', 'strategy': 'index_derived',
             'upstream': '通达信 MCP tdx_kline (000001.SH)',
@@ -288,7 +307,7 @@ def _choice_calendar(remote, call):
         if (d := norm_date(row.get('date') or row.get('日期') or row.get('交易日期')))
         and start_date <= d <= end_date
     })
-    complete = end_date <= date.today().isoformat()
+    complete = bool(dates) and end_date <= date.today().isoformat()
     return {'dates': dates, 'data': _calendar_rows_from_dates(dates, exchange), 'raw': raw,
             'complete': complete, 'calendar_mode': 'index_derived', 'strategy': 'index_derived',
             'upstream': '东方财富妙想 MCP mx_index_block_finance_data (000001.SH)',
@@ -314,7 +333,7 @@ def _ifind_calendar(remote, call):
         if vol is not None and vol > 0:
             dates_set.add(d)
     dates = sorted(dates_set)
-    complete = end_date <= date.today().isoformat()
+    complete = bool(dates) and end_date <= date.today().isoformat()
     return {'dates': dates, 'data': _calendar_rows_from_dates(dates, exchange), 'raw': raw,
             'complete': complete, 'calendar_mode': 'index_derived', 'strategy': 'index_derived',
             'upstream': 'iFinD MCP get_security_indicators (000001.SH 成交量)',

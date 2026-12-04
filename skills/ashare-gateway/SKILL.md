@@ -11,7 +11,7 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 
 1. **跨券或全市场行情先用专用市场工具**：名单用 `query_market_universe`，多券／全市场日线用 `query_market_daily`，区间收益排名用 `query_market_returns`，不要循环旧单券工具。`symbols=None`（省略）才是全市场，空数组无效。`provider="auto"` 的市场查询优先原生全量／批量能力，不沿用旧单券逐券优先级。
 2. 单券及其他需求用 `search_metrics` 找常用字段或个人取法。只有含义匹配才复用；相近字段不能替代用户所要的名单、范围或口径。需要时用 `data_catalog(dataset, field)` 定点查定义，不读整本字典。
-3. **没有精确匹配时，统一使用多源探针 `explore_field`**：直接传入需求描述、证券（单券 `symbol` / 多券 `symbols` / 省略即全市场）与时间参数。`explore_field` **不重查字典、不早停**，按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引）。若想指定某来源的工具或 SDK 接口，传 `tool_overrides={"tushare": "cb_daily"}`。
+3. **没有精确匹配时，统一使用多源探针 `explore_field`**：直接传入需求描述、证券（单券 `symbol` / 多券 `symbols` / 省略即全市场）与时间参数。`request` **最多 300 字符**，批量代码必须放 `symbols` 数组，不要写进 `request`。`explore_field` **不重查字典、不早停**，按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引）。若想指定某来源的工具或 SDK 接口，传 `tool_overrides={"tushare": "cb_daily"}`。Choice 批量资金流会按约 120 行预算分片、保留部分成功，金额列统一为元；无日期行为 `row_kind=snapshot`。有资金流但无总市值（如新上市）会标注 `market_cap_status=unpublished_or_unlisted`，不要直接算流入/市值比。
 4. **预览 + `describe` + 本地 CSV（防爆 Token）**：大表工具（`explore_field`、`query_market_cross_section`、`query_market_time_series`、`helper_market_symbols`、`query_etf_daily` 及三大扩展源）会在返回 JSON **最顶部**给出 `csv_path`、`preview_notice`、`full_row_count`、`full_col_count`，正文仅保留受字节预算约束的少量行列预览。需要做统计计算（全市场回撤/年化/排名/画图）时，**直接用 Python/`pandas.read_csv(csv_path)` 读取本地 CSV**，切勿把预览当全量。
 5. **批量与频控最佳实践**：
    - 全市场 ETF 一整年日线/复权收益回撤计算：优先用 `query_market_time_series(scope="etf", adjust="hfq", provider="tushare")`（已修复全市场 50 列截断并内置 Tushare 历史日线并发+磁盘缓存）；若首次冷缓存跨度超 6 个月，可按季度/半年分 2~3 段并发拉取再在 pandas 拼接，避免触发客户端 30s 超时。
@@ -34,7 +34,7 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 
 | 工具 | 用途 |
 | --- | --- |
-| `helper_trade_calendar` | 辅助函数：拉取 A 股交易日历（多源路由，优先 Tushare/AKShare 原生，回退各 MCP 上证指数日线，不锁定 Tushare） |
+| `helper_trade_calendar` | 辅助函数：拉取 A 股交易日历（多源路由，优先 Tushare/AKShare 原生；空结果不视为成功，自动回退指数推导日历；错误带来源名） |
 | `helper_market_symbols` | 辅助函数：拉取全市场 A 股／可转债代码列表（返回 `symbols` 数组及明细，支持多源探测与截断标注） |
 | `helper_search_securities` | 辅助函数：按名称/简称或代码双向搜索 A 股与可转债（名称搜代码 / 代码搜名称），多源自动路由 |
 | `helper_capabilities` | 辅助函数：查看六家数据源在交易日历、全市场代码与搜索证券上的实测能力矩阵与限制 |
@@ -46,7 +46,7 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 | `query_market_returns` | 同源区间价格收益及稳定排名；检查 `ranking_complete` 和排除原因 |
 | `search_metrics` | 搜常用字段和个人取法；返回 `query_tool` / `query_id` 时按提示复用 |
 | `search_capabilities` | 搜上游工具能力，区分已适配、尚未适配和未验证 |
-| `explore_field` | 统一多源探针：并发查全六家来源（MCP+SDK），返回预览、`describe` 与本地 `csv_path` |
+| `explore_field` | 统一多源探针：并发查全六家来源（MCP+SDK），返回预览、`describe` 与本地 `csv_path`。`request` 限 300 字，批量代码用 `symbols` |
 | `save_explored_field` | 基于 `exploration_id` 一次将一家或多家来源入库到个人字典 |
 | `sync_sdk_catalog` | 刷新 Tushare 官方 skills 目录与本地 AKShare 函数索引 |
 | `query_data` | 按 `query_id` 复用已保存的记录型个人取法，可更换证券和时间 |

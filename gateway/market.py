@@ -277,11 +277,18 @@ async def _calendar(start_date, end_date, provider, c, deadline, settings):
         outcome = (await _run_tasks([{'provider': name, 'call': call, 'timeout': p.get('timeout_seconds', 60)}], deadline, settings))[0]
         if outcome['status'] == 'success':
             result = outcome['result']
+            dates = list(result.get('dates') or [])
+            if not dates:
+                attempts.append({'provider': name, 'operation': 'calendar', 'status': 'empty',
+                                 'error': f'{name} 交易日历返回 0 个交易日'})
+                continue
             attempts.append({'provider': name, 'operation': 'calendar', 'status': 'success'})
             raws.append({'provider': name, 'query': call, 'raw': result['raw']})
-            return result['dates'], attempts, raws, name
-        attempts.append({'provider': name, 'operation': 'calendar', 'status': outcome['status'], 'error': outcome.get('error')})
-    raise ValueError('市场查询需要可用的交易日历；请配置至少一个可用数据源（如 AKShare / Tushare / MCP）')
+            return dates, attempts, raws, name
+        err = outcome.get('error') or outcome.get('status') or '未知错误'
+        attempts.append({'provider': name, 'operation': 'calendar', 'status': outcome['status'], 'error': f'{name}: {err}'})
+    detail = '；'.join(f"{a.get('provider')}:{a.get('error') or a.get('status')}" for a in attempts if a.get('status') != 'skipped') or '无可用来源'
+    raise ValueError(f'市场查询需要可用的交易日历（{detail}）')
 
 
 def _filter_universe(data, start_date, end_date):

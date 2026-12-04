@@ -30,7 +30,7 @@ from .generic_data import (
 )
 from .market_provider import is_cb_symbol, is_etf_symbol, normalize_symbol
 from .panel import PANEL_DEFAULT_ROUTE
-from .parsing import tables
+from .parsing import normalize_exploration_rows, tables
 from .sdk_catalog import (
     build_akshare_params,
     build_tushare_params,
@@ -78,8 +78,16 @@ def _infer_scope(symbol: str | None, symbols: list[str] | None, scope: Scope | N
     return scope or 'stock'
 
 
+CHOICE_OUTPUT_ROW_BUDGET = 120
+CHOICE_MAX_ISOLATION_CALLS = 40
+
+
 class ExploreFieldRequest(BaseModel):
-    request: str = Field(min_length=1, max_length=300)
+    request: str = Field(
+        min_length=1,
+        max_length=300,
+        description='自然语言需求描述，最多 300 字符。批量代码必须放 symbols 数组，不要写进 request。',
+    )
     symbol: str | None = None
     symbols: list[str] | None = None
     scope: Scope | None = None
@@ -191,7 +199,8 @@ def _build_mcp_prompt(req: ExploreFieldRequest, provider: str = '') -> str:
     if mode == 'single':
         entity = f'{market} {fmt_sym(req.symbol)}'
     elif mode == 'batch':
-        entity = f'{market} {"、".join(fmt_sym(s) for s in req.symbols[:20])}' + (f' 等{len(req.symbols)}只' if len(req.symbols) > 20 else '')
+        shown = req.symbols
+        entity = f'{market} {"、".join(fmt_sym(s) for s in shown)}' + (f' 共{len(shown)}只' if len(shown) > 1 else '')
     else:
         entity = f'全部{market}'
     if req.period:
@@ -305,15 +314,161 @@ def _summarize_rows(rows: list[dict], units_map: dict | None = None, preview_lim
 
 
 def _detect_market_truncation(req: ExploreFieldRequest, desc: dict, cov_status: str) -> tuple[bool, str | None]:
-    if cov_status == 'partial':
-        return True, '【警告】上游明确提示数据已截断，切勿当作完整样本。'
+    # Explicit symbol batches are never "all-market truncated"; Choice "部分数据" banners
+    # on a 5-name request used to false-alarm here.
     if _query_mode(req) != 'market' or desc['row_count'] == 0:
         return False, None
+    if cov_status == 'partial':
+        return True, '【警告】上游明确提示数据已截断，切勿当作完整样本。'
     uniq = desc.get('unique_symbols') or 0
     row_count = desc.get('row_count') or 0
     if row_count == 100 or (req.scope == 'stock' and 0 < uniq < 200) or (req.scope in {'convertible_bond', 'etf'} and 0 < uniq < 150):
         return True, f'【警告】全市场请求仅返回 {uniq} 只证券（{row_count} 行），疑似被上游静默截断，切勿当作全市场完整样本！'
     return False, None
+
+
+def _choice_chunk_size(req: ExploreFieldRequest) -> int:
+    if req.start_date and req.end_date:
+        try:
+            span = (date.fromisoformat(req.end_date) - date.fromisoformat(req.start_date)).days + 1
+        except ValueError:
+            span = 5
+        trading_est = max(1, min(span, 15))
+        return max(1, min(15, CHOICE_OUTPUT_ROW_BUDGET // (trading_est + 1)))
+    return 15
+
+
+def _symbol_of_row(row: dict) -> str | None:
+    for key in ('证券代码', 'symbol', 'ts_code', 'code', '基金代码'):
+        val = row.get(key)
+        if val:
+            return str(val).upper()
+    return None
+
+
+def _chunked(items: list[str], size: int) -> list[list[str]]:
+    return [items[i:i + size] for i in range(0, len(items), size)]
+
+
+def _code6(value) -> str | None:
+    m = re.search(r'(\d{6})', str(value or ''))
+    return m.group(1) if m else None
+
+
+def _quota_error_text(text: str) -> bool:
+    return bool(re.search(r'HTTP\s*error\s*:\s*[45]\d\d|请求过于频繁|用量已耗尽|积分已用完', text or '', re.I))
+
+
+def _mcp_text_preview(raw) -> str:
+    if not isinstance(raw, dict):
+        return ''
+    parts = [c.get('text', '') for c in (raw.get('content') or []) if isinstance(c, dict) and c.get('type') == 'text']
+    return '\n'.join(parts)[:600]
+
+
+def _rows_from_raw(raw) -> tuple[list[dict], dict]:
+    extracted = tables(raw)
+    rows = [r for r, _ in extracted]
+    units = extracted[0][1] if extracted else {}
+    return rows, units
+
+
+def _missing_symbols(requested: list[str], rows: list[dict]) -> list[str]:
+    got = {_code6(_symbol_of_row(r)) for r in rows}
+    got.discard(None)
+    return [s for s in requested if _code6(s) not in got]
+
+
+def _finalize_explore_rows(rows: list[dict], units: dict | None = None) -> tuple[list[dict], dict, list[str]]:
+    normalized, amount_units, missing_mv = normalize_exploration_rows(rows)
+    merged = dict(units or {})
+    merged.update(amount_units)
+    return normalized, merged, missing_mv
+
+
+async def _invoke_mcp_tool(provider: str, tool: dict, req: ExploreFieldRequest, timeout: int):
+    args = _build_mcp_args(tool, req, provider=provider)
+    raw = await core.invoke(provider, {'generic_call': {'tool': tool['name'], 'arguments': args}}, timeout)
+    rows, units = _rows_from_raw(raw)
+    return args, raw, rows, units, _mcp_text_preview(raw)
+
+
+async def _choice_collect(provider: str, tool: dict, req: ExploreFieldRequest, timeout: int):
+    """Chunk Choice batches and isolate invalid symbols instead of dropping the whole batch."""
+    symbols = list(req.symbols or [])
+    chunk_size = _choice_chunk_size(req)
+    missing: list[str] = []
+    rows: list[dict] = []
+    units: dict = {}
+    raws: list = []
+    args_last = None
+    preview = ''
+    calls = 0
+
+    async def one(chunk: list[str]):
+        nonlocal calls, args_last, preview, units
+        calls += 1
+        sub = req.model_copy(update={'symbols': chunk, 'symbol': None})
+        try:
+            args, raw, chunk_rows, chunk_units, text = await _invoke_mcp_tool(provider, tool, sub, timeout)
+        except Exception as exc:
+            msg = config.redact(str(exc).strip() or f'{type(exc).__name__}: 请求失败')
+            preview = msg or preview
+            raws.append({'symbols': chunk, 'error': msg, 'row_count': 0})
+            if _quota_error_text(msg):
+                return 'quota', [], msg
+            return 'empty', [], msg
+        args_last = args
+        preview = text or preview
+        if chunk_units:
+            units = chunk_units
+        raws.append({'symbols': chunk, 'raw': raw, 'row_count': len(chunk_rows)})
+        if _quota_error_text(text):
+            return 'quota', chunk_rows, text
+        return ('ok' if chunk_rows else 'empty'), chunk_rows, text
+
+    async def isolate(chunk: list[str]) -> str | None:
+        if calls >= CHOICE_MAX_ISOLATION_CALLS:
+            missing.extend(s for s in chunk if s not in missing)
+            return None
+        status, chunk_rows, text = await one(chunk)
+        if status == 'quota':
+            return text
+        if chunk_rows:
+            rows.extend(chunk_rows)
+            return None
+        if len(chunk) == 1:
+            if chunk[0] not in missing:
+                missing.append(chunk[0])
+            return None
+        mid = max(1, len(chunk) // 2)
+        err = await isolate(chunk[:mid])
+        if err:
+            return err
+        return await isolate(chunk[mid:])
+
+    for chunk in _chunked(symbols, chunk_size):
+        status, chunk_rows, text = await one(chunk)
+        if status == 'quota':
+            return 'quota', rows, units, text, missing, raws, args_last
+        if chunk_rows:
+            rows.extend(chunk_rows)
+            continue
+        if len(chunk) == 1:
+            missing.extend(chunk)
+            continue
+        mid = max(1, len(chunk) // 2)
+        err = await isolate(chunk[:mid])
+        if err:
+            return 'quota', rows, units, err, missing, raws, args_last
+        err = await isolate(chunk[mid:])
+        if err:
+            return 'quota', rows, units, err, missing, raws, args_last
+    extra_missing = _missing_symbols(symbols, rows)
+    for s in extra_missing:
+        if s not in missing:
+            missing.append(s)
+    return 'ok', rows, units, preview, missing, raws, args_last
 
 
 async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, timeout: int, exp_id: str) -> tuple[dict, dict]:
@@ -338,22 +493,32 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             'elapsed_seconds': round(time.monotonic() - tick, 2),
         }, {'provider': provider, 'status': 'unsupported'})
     try:
-        args = _build_mcp_args(tool, req, provider=provider)
-        raw = await core.invoke(provider, {'generic_call': {'tool': tool['name'], 'arguments': args}}, timeout)
-        extracted = tables(raw)
-        rows = [r for r, _ in extracted]
-        units = extracted[0][1] if extracted else {}
-        text_preview = ''
-        if not rows and isinstance(raw, dict):
-            parts = [c.get('text', '') for c in (raw.get('content') or []) if isinstance(c, dict) and c.get('type') == 'text']
-            text_preview = '\n'.join(parts)[:600]
-            if re.search(r'HTTP\s*error\s*:\s*[45]\d\d|请求过于频繁|用量已耗尽|积分已用完', text_preview, re.I):
+        missing_symbols: list[str] = []
+        raws: list | dict | None = None
+        if provider == 'choice' and req.symbols and len(req.symbols) > 1:
+            status, rows, units, text_preview, missing_symbols, raws, args = await _choice_collect(
+                provider, tool, req, timeout)
+            raw = {'chunks': raws}
+            if status == 'quota' and not rows:
+                core.record(provider, False, (text_preview or 'Choice 额度/频控')[:160])
+                return ({
+                    'provider': provider, 'kind': 'mcp', 'status': 'error',
+                    'tool': tool['name'], 'available_tools': available_tools[:10],
+                    'error': (text_preview or 'Choice 额度/频控')[:240],
+                    'elapsed_seconds': round(time.monotonic() - tick, 2),
+                }, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw})
+        else:
+            args, raw, rows, units, text_preview = await _invoke_mcp_tool(provider, tool, req, timeout)
+            if not rows and _quota_error_text(text_preview):
                 core.record(provider, False, text_preview[:160])
                 return ({
                     'provider': provider, 'kind': 'mcp', 'status': 'error',
                     'tool': tool['name'], 'available_tools': available_tools[:10],
                     'error': text_preview[:240], 'elapsed_seconds': round(time.monotonic() - tick, 2),
                 }, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw})
+            if req.symbols:
+                missing_symbols = _missing_symbols(req.symbols, rows)
+        rows, units, missing_mv = _finalize_explore_rows(rows, units)
         from .coverage import coverage
         cov = coverage(raw, rows)
         core.record(provider, bool(rows))
@@ -363,6 +528,27 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         if rows:
             csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/explorations' / f'{exp_id}_{provider}.csv', summary['columns'])
         truncated, trunc_warn = _detect_market_truncation(req, desc, cov.get('status', ''))
+        requested_n = len(req.symbols) if req.symbols else None
+        returned_n = desc.get('unique_symbols') or 0
+        coverage_info = {
+            **cov,
+            'requested_symbols': requested_n,
+            'returned_symbols': returned_n,
+            'missing_symbols': missing_symbols,
+            'symbols_missing_market_cap': missing_mv,
+            'row_budget': CHOICE_OUTPUT_ROW_BUDGET if provider == 'choice' else None,
+            'symbol_chunk_size': _choice_chunk_size(req) if provider == 'choice' and req.symbols else None,
+        }
+        if truncated and not trunc_warn:
+            trunc_warn = (
+                f'【警告】上游单次约 {CHOICE_OUTPUT_ROW_BUDGET} 行上限，本次返回 {returned_n} 只/'
+                f'{desc.get("row_count", 0)} 行，结果可能被截断。'
+            )
+        if provider == 'choice' and _query_mode(req) == 'market':
+            coverage_info['choice_market_note'] = (
+                f'东方财富妙想单次约 {CHOICE_OUTPUT_ROW_BUDGET} 行。全市场请用 symbols 分批'
+                f'（建议每批 {_choice_chunk_size(req)} 只），网关不对未给代码的全市场请求自动拆成上千次调用。'
+            )
         entry = {
             'provider': provider,
             'kind': 'mcp',
@@ -374,16 +560,24 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             'describe': desc,
             'csv_path': csv_path,
             'truncated': truncated,
+            'coverage': coverage_info,
+            'amount_unit': '元' if any(v == '元' for v in (units or {}).values()) else None,
         }
         if trunc_warn:
             entry['truncation_warning'] = trunc_warn
+        if missing_symbols:
+            entry['missing_symbols'] = missing_symbols
+        if missing_mv:
+            entry['symbols_missing_market_cap'] = missing_mv
         if len(rows) > len(summary['preview']):
             entry['preview_notice'] = preview_notice(len(summary['preview']), len(rows), csv_path)
-        if text_preview:
+            entry['rows_in_response'] = len(summary['preview'])
+            entry['rows_in_csv'] = len(rows)
+        if not rows and text_preview:
             entry['text_preview'] = text_preview
         return entry, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw}
     except Exception as exc:
-        msg = config.redact(str(exc) or '请求超时')
+        msg = config.redact(str(exc).strip() or f'{type(exc).__name__}: 请求失败')
         core.record(provider, False, msg)
         return ({
             'provider': provider, 'kind': 'mcp', 'status': 'error',
@@ -465,9 +659,14 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         }
         if len(rows) > len(summary['preview']):
             entry['preview_notice'] = preview_notice(len(summary['preview']), len(rows), csv_path)
+        if not rows:
+            entry['note'] = (
+                f'{provider} {top["api_name"]} 返回 0 行（status=empty），不视为成功取数；'
+                '若为 Tushare 请检查权限、积分或 Token，并查看上游原始 msg。'
+            )
         return entry, {'provider': provider, 'api_name': top['api_name'], 'kwargs': kwargs, 'row_count': len(rows), 'csv_path': csv_path}
     except Exception as exc:
-        msg = config.redact(str(exc) or 'SDK 调用失败')
+        msg = config.redact(str(exc).strip() or f'{type(exc).__name__}: SDK 调用失败')
         core.record(provider, False, msg)
         return ({
             'provider': provider, 'kind': 'sdk', 'status': 'error',

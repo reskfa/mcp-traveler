@@ -80,7 +80,21 @@ def load():
     return c
 
 def secrets():
-    return {k: v or '' for k, v in dotenv_values(ROOT / '.env').items()}
+    """Read .env, then fill known provider keys from the process environment if the file is empty.
+
+    Cloud/runtime secrets are often injected as env vars without being written to disk.
+    Never log or persist those values from this helper.
+    """
+    out = {k: v or '' for k, v in dotenv_values(ROOT / '.env').items()}
+    wanted = set(KEYS.values()) | set(EXTENSION_KEYS.values())
+    for key in wanted:
+        file_val = str(out.get(key) or '').strip()
+        if file_val and '填写' not in file_val:
+            continue
+        env_val = str(os.environ.get(key) or '').strip()
+        if env_val and '填写' not in env_val:
+            out[key] = env_val
+    return out
 
 def _session_secret_values():
     values = []
