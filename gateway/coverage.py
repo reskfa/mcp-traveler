@@ -47,22 +47,20 @@ def coverage(raw, data, query=None):
         result['auxiliary_blocks']=hints['auxiliary_blocks']
         result['note']=(result['note']+' 月度或盘中块已隔离，未并入日度收盘价。').strip()
     truncated=bool(hints.get('truncated') or partial)
-    if not truncated and query and query.get('dataset')=='cb_daily' and len(data)>=100 and end and result['last_date']:
+    wind_cb=(query or {}).get('dataset')=='cb_daily' and (query or {}).get('provider')=='wind'
+    if not truncated and wind_cb and len(data)>=100 and end and result['last_date']:
         if (date.fromisoformat(end)-date.fromisoformat(result['last_date'])).days>7:
             truncated=True
-            result['upstream_row_limit']=hints.get('upstream_row_limit') or 100
     if truncated:
         result['truncated']=True
         result['status']='partial'
         if hints.get('upstream_row_limit') is not None:
             result['upstream_row_limit']=hints['upstream_row_limit']
-        elif result.get('upstream_row_limit') is None and len(data)>=100:
+        elif wind_cb and len(data)>=100:
             result['upstream_row_limit']=100
         result['note']='上游结果被截断或只展示部分数据；当前结果不是完整时间序列。'
     elif hints.get('truncated') is False:
         result['truncated']=False
-        if hints.get('upstream_row_limit') is not None:
-            result['upstream_row_limit']=hints['upstream_row_limit']
     if query:
         requested=list(query.get('fields') or [])
         empty=[field for field in requested if not data or all(row.get(field) is None for row in data)]

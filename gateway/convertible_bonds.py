@@ -168,8 +168,6 @@ def fetch_cb_daily_mcp(recipe,bindings,q,remote):
     provider=recipe.get('provider')
     days=sorted({r['date'] for r in data if r.get('date')})
     need_month=provider=='wind' and len(data)>=UPSTREAM_ROW_LIMIT
-    if provider=='wind' and days and len(data)>=UPSTREAM_ROW_LIMIT:
-        hints['upstream_row_limit']=UPSTREAM_ROW_LIMIT
     def _fill(windows):
         parts=list(data);capped=False;local_aux=list(aux)
         for chunk_start,chunk_end in windows:
@@ -189,7 +187,8 @@ def fetch_cb_daily_mcp(recipe,bindings,q,remote):
         days=sorted({r['date'] for r in data if r.get('date')})
         short=bool(days) and _has_weekday_gap(days[-1], end)
         hints['truncated']=short or month_capped
-        if hints['truncated']:hints['upstream_row_limit']=hints.get('upstream_row_limit') or UPSTREAM_ROW_LIMIT
+        if hints['truncated']:
+            hints['upstream_row_limit']=UPSTREAM_ROW_LIMIT
     else:
         mismatch=False
         if days:

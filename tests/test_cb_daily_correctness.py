@@ -49,8 +49,8 @@ def _wind_bindings(*names):
     return {name: fields[name]['sources']['wind'][0] for name in names}
 
 
-def _query(fields, start='2026-06-01', end='2026-12-04', symbol='123157.SZ'):
-    return core.Query(dataset='cb_daily', symbol=symbol, start_date=start, end_date=end, fields=list(fields)).model_dump()
+def _query(fields, start='2026-06-01', end='2026-12-04', symbol='123157.SZ', provider='auto'):
+    return core.Query(dataset='cb_daily', symbol=symbol, start_date=start, end_date=end, fields=list(fields), provider=provider).model_dump()
 
 
 def test_normalize_column_key_strips_wind_range_prefix():
@@ -218,7 +218,7 @@ def test_wind_month_split_and_truncation_flags():
             }
 
     fields = ['conversion_value', 'conversion_premium', 'outstanding']
-    q = _query(fields)
+    q = _query(fields, provider='wind')
     data, raw = fetch_wind(DICTIONARY['recipes']['wind_cb_daily'], _wind_bindings(*fields), q, Remote())
     assert len(calls) > 1
     assert len(data) > 100
@@ -227,7 +227,12 @@ def test_wind_month_split_and_truncation_flags():
     cov = coverage(raw, data, query=q)
     assert cov['requested_range'] == {'start_date': '2026-06-01', 'end_date': '2026-12-04'}
     assert cov['actual_range']['start_date'] == min(r['date'] for r in data)
-    assert cov.get('upstream_row_limit') in {100, None} or cov.get('truncated') in {True, False}
+    assert cov['actual_range']['end_date'] == last
+    if last < q['end_date']:
+        assert cov.get('truncated') is True
+        assert cov.get('upstream_row_limit') == 100
+    else:
+        assert cov.get('upstream_row_limit') is None
 
 
 def test_choice_long_window_year_split_and_requested_vs_actual():
@@ -251,7 +256,7 @@ def test_choice_long_window_year_split_and_requested_vs_actual():
             }])
 
     fields = ['close', 'conversion_premium', 'conversion_value']
-    q = _query(fields, start='2022-09-01', end='2026-12-04')
+    q = _query(fields, start='2022-09-01', end='2026-12-04', provider='choice')
     data, raw = fetch_wind(DICTIONARY['recipes']['choice_cb_daily'], _cb_bindings(*fields), q, Remote())
     assert len(calls) > 1
     dates = {r['date'] for r in data}
@@ -261,6 +266,21 @@ def test_choice_long_window_year_split_and_requested_vs_actual():
     assert cov['actual_range']['start_date'] in dates
     assert 'conversion_premium' not in cov['empty_requested_fields']
     assert 'close' in cov['empty_requested_fields']
+    assert cov.get('upstream_row_limit') is None
+    assert cov.get('truncated') is not True
+
+
+def test_choice_long_series_does_not_inherit_wind_row_cap():
+    q = _query(['conversion_premium', 'close'], start='2022-09-01', end='2026-12-04', provider='choice')
+    data = [{'symbol': '123157.SZ', 'date': (date(2023, 1, 2) + timedelta(days=i)).isoformat(),
+             'conversion_premium': 10.0, 'close': None} for i in range(120)]
+    data[-1]['date'] = '2026-11-20'
+    cov = coverage([{'_coverage_hints': {'truncated': False, 'upstream_row_limit': None}}], data, query=q)
+    assert cov['range_mismatch'] is True
+    assert cov.get('truncated') is not True
+    assert cov.get('upstream_row_limit') is None
+    assert 'close' in cov['empty_requested_fields']
+    assert 'conversion_premium' not in cov['empty_requested_fields']
 
 
 def test_empty_tushare_cb_universe_falls_back_to_choice(home, monkeypatch):
