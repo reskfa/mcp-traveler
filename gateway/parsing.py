@@ -7,8 +7,24 @@ from datetime import date
 from .dictionary import DICTIONARY
 ALIASES = {ds:{f:m['aliases'] for f,m in g['fields'].items()} for ds,g in DICTIONARY['datasets'].items()}
 
+# Longest-first: matching only 万|亿 drops 万元/亿元 (fullmatch fails, values look missing).
+_UNIT_TOKEN = r'(万亿元|亿元|万元|万股|亿股|万份|亿份|万亿|亿|万|千元|人民币|元|股|手|份|倍|%)'
+_NUMBER_RE = re.compile(r'^([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*' + _UNIT_TOKEN + r'?(?:人民币)?$')
+_YUAN_UNITS = {
+    '万亿元': 10**12, '万亿': 10**12,
+    '亿元': 10**8, '亿': 10**8,
+    '万元': 10**4, '万': 10**4,
+    '千元': 10**3,
+    '元': 1, '人民币': 1,
+}
+
 def scale_factor(unit):
-    return 10**12 if '万亿' in unit else 10**8 if '亿' in unit else 10**4 if '万' in unit else 1
+    u = str(unit or '')
+    if '万亿' in u: return 10**12
+    if '亿' in u: return 10**8
+    if '万' in u: return 10**4
+    if '千' in u: return 10**3
+    return 1
 
 def number(value, unit=''):
     if value is None: return None
@@ -18,10 +34,32 @@ def number(value, unit=''):
         return float(Decimal(str(n)) * scale_factor(unit))
     s = str(value).strip().replace(',','')
     if s in ('','--','—','None','nan','N/A'): return None
-    m = re.fullmatch(r'([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*(万亿|亿|万)?(?:人民币|元|股|手|倍|%)?', s)
+    m = _NUMBER_RE.fullmatch(s)
     if not m: return None
     scale = m[2] or unit
     return float(Decimal(m[1]) * scale_factor(scale))
+
+def parse_yuan(value, unit=''):
+    """Parse mixed 万元/亿元/万/亿/元 amounts to yuan. Returns None for 万股/非金额."""
+    if value is None: return None
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value): return None
+        token = str(unit or '').strip()
+        if token in _YUAN_UNITS:
+            return float(Decimal(str(value)) * _YUAN_UNITS[token])
+        if token and not any(k in token for k in _YUAN_UNITS):
+            return None
+        return float(value)
+    s = str(value).strip().replace(',','')
+    if s in ('','--','—','None','nan','N/A'): return None
+    m = _NUMBER_RE.fullmatch(s)
+    if not m: return None
+    token = m[2] or str(unit or '').strip()
+    if token in _YUAN_UNITS:
+        return float(Decimal(m[1]) * _YUAN_UNITS[token])
+    if not token:
+        return float(m[1])
+    return None
 
 def norm_date(value):
     if value is None: return None
@@ -69,6 +107,14 @@ def choice_date(header):
         if m:return f'{m[1]}-{month_day}'
     return norm_date(s)
 
+def choice_timestamp(header):
+    s=str(header or '').strip()
+    if re.search(r'\d{1,2}:\d{2}', s) or any(k in s for k in ('实时','快照','时间戳')):
+        return s
+    if s in ('时间','最新','值'):
+        return s
+    return None
+
 CHOICE_ROW_TABLE_COLUMNS = {'序号', '代码', '证券代码', '股票代码', '债券代码', '基金代码', '产品代码', '名称', '股票简称', '证券简称', '债券简称', '基金简称', '基金名称', '产品简称'}
 
 def is_choice_row_table(block):
@@ -89,23 +135,91 @@ def is_choice_sheet(block):
     return bool(isinstance(columns,list) and columns and isinstance(columns[0],str) and isinstance(items,list)
                 and all(isinstance(item,list) and item for item in items))
 
+def _choice_label_row(identity=None, day=None, row_kind='history', snapshot_time=None):
+    row={}
+    if identity:row['证券代码']=identity
+    if day:row['date']=day
+    row['row_kind']=row_kind
+    if snapshot_time:row['snapshot_time']=snapshot_time
+    return row
+
 def unpivot_choice_sheet(sheet):
-    """Turn Choice data-browser sheets (indicator rows × date columns) into record rows."""
+    """Turn Choice data-browser sheets into long records.
+
+    Align values to the column-header symbol (or date), never by row-major flatten
+    or by copying a single sheetName/columns[0] identity onto every column.
+    Snapshot sheets (timestamp / no dates) are marked row_kind=snapshot.
+    """
     if is_choice_row_table(sheet):
         columns=list(sheet.get('columns') or [])
         return [dict(zip(columns, item)) for item in (sheet.get('items') or [])]
     columns=list(sheet.get('columns') or [])
-    identity=choice_identity(columns[0] if columns else '') or choice_identity(sheet.get('sheetName',''))
-    headers=columns[1:] if len(columns)>1 else ['值']
+    items=list(sheet.get('items') or [])
+    if not columns:
+        return []
+    sheet_identity=choice_identity(columns[0]) or choice_identity(sheet.get('sheetName',''))
+    headers=columns[1:] if len(columns)>1 else []
+    n_date_headers=sum(1 for h in headers if choice_date(h))
+    n_symbol_headers=sum(1 for h in headers if choice_identity(h))
+    n_date_items=sum(1 for item in items if item and choice_date(item[0]))
+    snapshot_time=choice_timestamp(columns[0])
+    # Date columns + at most one identity → classic indicator-row × date-column sheet.
+    if n_date_headers and n_date_headers>=n_symbol_headers:
+        rows=[]
+        for i,header in enumerate(headers or ['值']):
+            day=choice_date(header)
+            row=_choice_label_row(sheet_identity, day, 'history')
+            src=headers or ['值']
+            col_index=i+1 if headers else 0
+            for item in items:
+                if col_index<len(item):row[str(item[0])]=item[col_index]
+            if any(k not in ('证券代码','date','row_kind','snapshot_time') for k in row):
+                rows.append(row)
+        return rows
+    # Symbol columns: each header is a security. Values in that column belong to that code.
+    if n_symbol_headers:
+        is_snapshot=bool(snapshot_time) or n_date_items==0
+        row_kind='snapshot' if is_snapshot else 'history'
+        rows=[]
+        if n_date_items and n_date_items>=max(1, len(items)//2):
+            for item in items:
+                if not item:continue
+                day=choice_date(item[0])
+                if not day:continue
+                for i,header in enumerate(headers):
+                    code=choice_identity(header)
+                    if not code or i+1>=len(item):continue
+                    row=_choice_label_row(code, day, row_kind, snapshot_time)
+                    row['value']=item[i+1]
+                    metric=str(columns[0]).strip() if columns[0] and not choice_identity(columns[0]) and not snapshot_time else None
+                    if metric and metric not in ('日期','时间','时间戳'):row[metric]=row.pop('value')
+                    rows.append(row)
+            return rows
+        for i,header in enumerate(headers):
+            code=choice_identity(header)
+            if not code:continue
+            row=_choice_label_row(code, choice_date(columns[0]) if not snapshot_time else None, row_kind, snapshot_time)
+            if snapshot_time and not row.get('date'):
+                day=choice_date(columns[0])
+                if day:row['date']=day
+            for item in items:
+                if i+1<len(item):row[str(item[0])]=item[i+1]
+            if any(k not in ('证券代码','date','row_kind','snapshot_time') for k in row):
+                rows.append(row)
+        return rows
+    # Fallback: original single-identity × header columns behaviour.
+    identity=sheet_identity
     rows=[]
-    for i,header in enumerate(headers):
-        row={}
-        if identity:row['证券代码']=identity
+    use_headers=headers or ['值']
+    for i,header in enumerate(use_headers):
         day=choice_date(header)
-        if day:row['date']=day
-        for item in sheet.get('items') or []:
-            if i+1<len(item):row[str(item[0])]=item[i+1]
-        if any(k not in ('证券代码','date') for k in row):rows.append(row)
+        kind='snapshot' if (snapshot_time and not day) else 'history'
+        row=_choice_label_row(identity, day, kind, snapshot_time if kind=='snapshot' else None)
+        col_index=i+1 if headers else 0
+        for item in items:
+            if col_index<len(item):row[str(item[0])]=item[col_index]
+        if any(k not in ('证券代码','date','row_kind','snapshot_time') for k in row):
+            rows.append(row)
     return rows
 
 def tables(obj):
@@ -116,7 +230,13 @@ def tables(obj):
             data=x.get('data')
             if isinstance(data,list) and data and all(is_choice_sheet(sheet) for sheet in data):
                 rows=[]
-                for sheet in data:rows.extend(unpivot_choice_sheet(sheet))
+                for sheet in data:
+                    part=unpivot_choice_sheet(sheet)
+                    sheet_codes={row.get('证券代码') for row in part if row.get('证券代码')}
+                    if len(sheet_codes)==1:
+                        code=next(iter(sheet_codes))
+                        for row in part:row.setdefault('证券代码',code)
+                    rows.extend(part)
                 codes={row.get('证券代码') for row in rows if row.get('证券代码')}
                 if len(codes)==1:
                     code=next(iter(codes))
@@ -207,3 +327,56 @@ def map_rows(table_rows, fields, symbol, category, requested_date=None, bindings
             row[field]=value
         if row_matched:output.append(row)
     return output,matched
+
+_SKIP_AMOUNT_KEYS={'证券代码','symbol','ts_code','code','date','row_kind','snapshot_time',
+                   'market_cap_status','flow_status','availability_note','证券简称','名称','基金简称'}
+_MV_KEYS=('总市值','流通市值','基金规模','资产净值','fundscale','total_mv','circ_mv')
+_FLOW_KEYS=('净流入','流入资金','流出资金','小单','资金流','净申赎')
+
+def _is_mv_key(key):
+    k=compact(key)
+    return any(compact(n) in k for n in _MV_KEYS)
+
+def _is_flow_key(key):
+    k=compact(key)
+    return any(compact(n) in k for n in _FLOW_KEYS)
+
+def normalize_exploration_rows(rows):
+    """Convert mixed 万元/亿元/万/亿/元 cells to yuan; annotate flow vs market-cap availability."""
+    units={}
+    out=[]
+    by_symbol={}
+    for raw in rows:
+        row=dict(raw)
+        for key,val in list(row.items()):
+            if key in _SKIP_AMOUNT_KEYS or val is None or isinstance(val,(int,float,list,dict,bool)):
+                continue
+            yuan=parse_yuan(val)
+            if yuan is None:
+                continue
+            row[key]=yuan
+            units[key]='元'
+        out.append(row)
+        code=row.get('证券代码') or row.get('symbol')
+        if code:by_symbol.setdefault(str(code).upper(),[]).append(row)
+    missing_mv=[]
+    for code, group in by_symbol.items():
+        has_flow=False;has_mv=False
+        for row in group:
+            for k,v in row.items():
+                if v in (None,''):continue
+                if _is_flow_key(k):has_flow=True
+                if _is_mv_key(k):
+                    num=v if isinstance(v,(int,float)) else parse_yuan(v)
+                    if num not in (None,0):has_mv=True
+        if has_flow and not has_mv:
+            missing_mv.append(code)
+            for row in group:
+                row['market_cap_status']='unpublished_or_unlisted'
+                row['flow_status']='available'
+                row['availability_note']='有资金流、无总市值（未上市或尚未公布），勿直接计算资金流/市值比'
+        elif has_flow and has_mv:
+            for row in group:
+                row.setdefault('market_cap_status','available')
+                row.setdefault('flow_status','available')
+    return out, units, missing_mv

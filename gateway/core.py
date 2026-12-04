@@ -196,4 +196,15 @@ async def query(request:Query):
     return redacted
 
 class QueryFailure(Exception):
-    def __init__(self,attempts):self.attempts=attempts;super().__init__('没有来源完成查询')
+    def __init__(self,attempts):
+        self.attempts=attempts
+        parts=[]
+        for a in attempts or []:
+            if a.get('status') in {'error','timeout','empty'} and (a.get('error') or a.get('provider')):
+                prov=a.get('provider') or '?'
+                err=(a.get('error') or a.get('status') or '').strip() or a.get('status')
+                parts.append(f'{prov}: {err}')
+        msg='没有来源完成查询'
+        if parts:
+            msg += '（' + '；'.join(parts[:6]) + '）'
+        super().__init__(msg)

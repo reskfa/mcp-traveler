@@ -15,10 +15,21 @@ def home(tmp_path,monkeypatch):
     return tmp_path
 
 def test_units():
+    from gateway.parsing import parse_yuan
     assert number('1708.9915亿','元')==170899150000
     assert number('2.5万','亿元')==25000
     assert number('--') is None
     assert number('15.3%')==15.3
+    # Two-character currency units: matching only 万|亿 makes fullmatch fail on 万元/亿元.
+    assert number('7454.75万元') == 74547500
+    assert number('2.44亿元') == 244000000
+    assert number('7.007亿元') == 700700000
+    assert parse_yuan('7454.75万元') == 74547500
+    assert parse_yuan('2.44亿元') == 244000000
+    assert parse_yuan('5.24亿') == 524000000
+    assert parse_yuan('7937.00元') == 7937
+    assert parse_yuan('1326万元') == 13260000
+    assert parse_yuan('344.8万股') is None
 
 def test_vendor_tables():
     wind={'content':[{'text':json.dumps({'data':{'columns':[{'name':'MATCH'}],'rows':[['1420.08']]}})}]}
@@ -39,6 +50,17 @@ def test_secrets_and_config(home):
     assert (home/'.env').stat().st_mode & 0o777 == 0o600
     config.save_routes({'daily_prices':['akshare','tushare']})
     assert config.load()['routes']['daily_prices'][0]=='akshare'
+
+
+def test_empty_dotenv_falls_back_to_process_env(home, monkeypatch):
+    (home / '.env').write_text('TUSHARE_TOKEN=\nCHOICE_MX_KEY="请填写"\n')
+    monkeypatch.setenv('TUSHARE_TOKEN', 'from-process-env-token')
+    monkeypatch.setenv('CHOICE_MX_KEY', 'from-process-choice-key')
+    monkeypatch.delenv('WIND_API_KEY', raising=False)
+    secrets = config.secrets()
+    assert secrets['TUSHARE_TOKEN'] == 'from-process-env-token'
+    assert secrets['CHOICE_MX_KEY'] == 'from-process-choice-key'
+    assert 'from-process-env-token' not in json.dumps(config.public())
 
 def test_public_survives_unknown_provider(home):
     c=json.loads((home/'config.json').read_text())

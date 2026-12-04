@@ -125,6 +125,39 @@ def test_htbr_rejects_unknown_api_id():
         asyncio.run(htbr.invoke('not-a-real-api', {}))
 
 
+def test_htbr_empty_http_body_is_diagnosable(monkeypatch):
+    monkeypatch.setattr(htbr, 'MIN_INTERVAL_SECONDS', 0.0)
+    htbr._token_cache.update({'token': 'tok', 'expires_at': 9999999999.0, 'api_key_hash': '20:9999'})
+    monkeypatch.setattr(config, 'secrets', lambda: {'HTBR_API_KEY': 'secret_htbr_key_9999'})
+
+    def handler(method, url, headers, params, json_body):
+        return httpx.Response(502, text='', request=httpx.Request('POST', 'https://mock.local'))
+
+    monkeypatch.setattr(htbr.httpx, 'AsyncClient', lambda *a, **kw: _FakeAsyncClient(handler))
+    res = asyncio.run(htbr.invoke('etf-capital-flow', {'fundCode': '510300.OF', 'beginDate': '20261126', 'endDate': '20261203'}))
+    assert res['status'] == 'error'
+    assert res['error']
+    assert 'htbr' in res['error'] and 'etf-capital-flow' in res['error']
+    assert '502' in res['error']
+    assert 'secret_htbr_key_9999' not in json.dumps(res)
+
+
+def test_htbr_capital_flow_surfaces_empty_exception(monkeypatch):
+    monkeypatch.setattr(htbr, 'MIN_INTERVAL_SECONDS', 0.0)
+    htbr._token_cache.update({'token': 'tok', 'expires_at': 9999999999.0, 'api_key_hash': '20:9999'})
+    monkeypatch.setattr(config, 'secrets', lambda: {'HTBR_API_KEY': 'secret_htbr_key_9999'})
+
+    async def boom(*a, **k):
+        raise RuntimeError()
+
+    monkeypatch.setattr(htbr, 'invoke', boom)
+    res = asyncio.run(htbr.query_etf_capital_flow('510300.SH', start_date='2026-11-26', end_date='2026-12-03'))
+    assert res['status'] == 'error'
+    assert res['error']
+    assert 'etf-capital-flow' in res['error']
+    assert 'RuntimeError' in res['error']
+
+
 def test_efund_wrappers_whitelist_and_csv_truncation(monkeypatch, tmp_path):
     monkeypatch.setattr(config, 'secrets', lambda: {'EFUND_API_KEY': 'secret_efund_key_8888'})
     monkeypatch.setattr(config, 'ROOT', tmp_path)

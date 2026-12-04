@@ -123,7 +123,7 @@ async def query_daily_prices(symbol:str,start_date:str,end_date:str,fields:list[
 
 @mcp.tool()
 async def helper_trade_calendar(start_date:str,end_date:str,exchange:str='SSE',provider:str='auto')->dict:
-    """辅助函数：拉取 A 股交易日历（返回有序交易日列表 dates 及明细）。支持多源自动路由（优先 Tushare/AKShare 原生交易日历，缺失时自动回退 Wind/通达信/东方财富妙想/iFinD 上证指数历史交易日），不锁定 Tushare。日期格式 YYYY-MM-DD。"""
+    """辅助函数：拉取 A 股交易日历（返回有序交易日列表 dates 及明细）。支持多源自动路由（优先 Tushare/AKShare 原生交易日历，空结果不视为成功并继续回退 Wind/通达信/东方财富妙想/iFinD 上证指数历史交易日），不锁定 Tushare。失败时错误会带来源名。日期格式 YYYY-MM-DD。"""
     return await run_trade_calendar(TradeCalendarRequest(start_date=start_date,end_date=end_date,exchange=exchange,provider=provider))
 
 @mcp.tool()
@@ -195,7 +195,7 @@ def search_metrics(query:str='',dataset:str|None=None,limit:int=10)->dict:
 
 @mcp.tool()
 async def explore_field(request:str,symbol:str|None=None,symbols:list[str]|None=None,scope:str|None=None,date:str|None=None,start_date:str|None=None,end_date:str|None=None,period:str|None=None,providers:list[str]|None=None,tool_overrides:dict[str,str]|None=None,stop_on_first:bool=False,per_provider_timeout:int=25)->dict:
-    """统一多源探针：字典未命中或口径不符时，直接按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引），不重查字典、不早停。时间参数说明：交易日用 date（YYYY-MM-DD），区间用 start_date+end_date，财报报告期（如年报 2024-12-31）用 period。支持单券 symbol、多券 symbols、全市场（均省略）及 tool_overrides={provider: tool_or_api}。每源返回前 10 行 preview + describe + 完整本地 csv_path，确认后调 save_explored_field 入库。"""
+    """统一多源探针：字典未命中或口径不符时，直接按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引），不重查字典、不早停。request 最多 300 字符，批量代码必须放 symbols 数组。时间参数说明：交易日用 date（YYYY-MM-DD），区间用 start_date+end_date，财报报告期（如年报 2024-12-31）用 period。支持单券 symbol、多券 symbols、全市场（均省略）及 tool_overrides={provider: tool_or_api}。Choice 资金流等批量会按约 120 行预算分片并保留部分成功；金额列统一为元。每源返回前 10 行 preview + describe + 完整本地 csv_path（看 rows_in_csv，勿把 preview 当全量），确认后调 save_explored_field 入库。"""
     return await run_explore_field(ExploreFieldRequest(request=request,symbol=symbol,symbols=symbols,scope=scope,date=date,start_date=start_date,end_date=end_date,period=period,providers=providers,tool_overrides=tool_overrides,stop_on_first=stop_on_first,per_provider_timeout=per_provider_timeout))
 
 @mcp.tool()

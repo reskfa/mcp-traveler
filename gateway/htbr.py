@@ -136,6 +136,41 @@ def _api_key() -> str:
     return key
 
 
+def _exc_text(exc: BaseException) -> str:
+    msg = str(exc).strip()
+    return msg if msg else type(exc).__name__
+
+
+def _safe_params(params: dict[str, Any] | None) -> dict[str, Any]:
+    return {k: v for k, v in (params or {}).items() if k.lower() not in {'apikey', 'api_key', 'token', 'access_token', 'authorization'}}
+
+
+def _htbr_diag(api_id: str, params: dict[str, Any] | None, detail: str, *, http_status: int | None = None, body: str | None = None) -> str:
+    bits = [f'来源=htbr', f'接口={api_id or "-"}']
+    if http_status is not None:
+        bits.append(f'HTTP={http_status}')
+    shown = _safe_params(params)
+    if shown:
+        bits.append(f'参数={json.dumps(shown, ensure_ascii=False, default=str)[:240]}')
+    bits.append(detail.strip() or '空错误')
+    if body:
+        bits.append(f'响应体={(body or "")[:240] or "(empty body)"}')
+    return config.redact('；'.join(bits))
+
+
+def _error_payload(api_id: str, params: dict[str, Any] | None, detail: str, **extra: Any) -> dict[str, Any]:
+    out = {
+        'provider': 'htbr',
+        'api_id': api_id,
+        'status': 'error',
+        'error': _htbr_diag(api_id, params, detail, http_status=extra.get('http_status'), body=extra.get('body')),
+        'params': _safe_params(params),
+    }
+    if extra.get('http_status') is not None:
+        out['http_status'] = extra['http_status']
+    return config.redact(out)
+
+
 def _norm_code6(symbol: str) -> str:
     raw = str(symbol or '').strip().upper()
     m = re.match(r'^(\d{6})(?:\.(?:SH|SZ|OF|BJ))?$', raw)
@@ -194,12 +229,16 @@ async def _get_access_token(force_refresh: bool = False) -> str:
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
             resp = await client.post(f'{BASE_URL}/auth/token', json=payload)
         if resp.status_code != 200:
-            raise RuntimeError(config.redact(f'华泰柏瑞鉴权失败 HTTP {resp.status_code}: {resp.text[:240]}'))
+            raise RuntimeError(config.redact(
+                f'华泰柏瑞鉴权失败 HTTP {resp.status_code}: {resp.text[:240] or "(empty body)"}'
+            ))
         body = resp.json()
         data = body.get('data') if isinstance(body, dict) else None
         token = data.get('accessToken') if isinstance(data, dict) else None
         if not token:
-            raise RuntimeError(config.redact(f'华泰柏瑞鉴权未返回 accessToken: {str(body)[:240]}'))
+            raise RuntimeError(config.redact(
+                f'华泰柏瑞鉴权未返回 accessToken: {(str(body)[:240] if body else "(empty body)")}'
+            ))
         expires_in = int(data.get('expiresIn') or 86400)
         _token_cache['token'] = token
         _token_cache['expires_at'] = time.time() + expires_in
@@ -360,14 +399,29 @@ async def invoke(api_id: str, params: dict[str, Any] | None = None, *, unit_note
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
             return await client.post(f'{BASE_URL}/business/{api_id}:invoke', headers=headers, json=body_params)
 
-    resp = await _do_call(force_refresh=False)
-    if resp.status_code == 401:
-        resp = await _do_call(force_refresh=True)
+    try:
+        resp = await _do_call(force_refresh=False)
+        if resp.status_code == 401:
+            resp = await _do_call(force_refresh=True)
+    except Exception as exc:
+        return _error_payload(api_id, body_params, f'{type(exc).__name__}: {_exc_text(exc)}')
 
     if resp.status_code != 200:
-        raise RuntimeError(config.redact(f'华泰柏瑞 {api_id} 调用失败 HTTP {resp.status_code}: {resp.text[:300]}'))
+        return _error_payload(
+            api_id, body_params,
+            f'调用失败 HTTP {resp.status_code}',
+            http_status=resp.status_code, body=resp.text[:300] or '(empty body)',
+        )
 
-    parsed = resp.json()
+    try:
+        parsed = resp.json()
+    except Exception as exc:
+        return _error_payload(
+            api_id, body_params,
+            f'响应不是 JSON（{type(exc).__name__}: {_exc_text(exc)}）',
+            http_status=resp.status_code, body=resp.text[:300] or '(empty body)',
+        )
+
     if isinstance(parsed, dict) and parsed.get('success') is False:
         code = parsed.get('code') or parsed.get('errorCode') or ''
         msg = parsed.get('message') or parsed.get('errorMessage') or str(parsed)[:200]
@@ -378,11 +432,14 @@ async def invoke(api_id: str, params: dict[str, Any] | None = None, *, unit_note
                 'status': 'empty',
                 'row_count': 0,
                 'data': [],
-                'message': msg,
+                'message': msg or 'NO_DATA',
             }
-        raise RuntimeError(config.redact(f'华泰柏瑞 {api_id} 返回错误 ({code}): {msg}'))
+        return _error_payload(api_id, body_params, f'返回错误 ({code or "unknown"}): {msg or "空消息"}')
 
-    return _package_response(api_id, parsed if isinstance(parsed, dict) else {'data': parsed}, unit_note=unit_note)
+    try:
+        return _package_response(api_id, parsed if isinstance(parsed, dict) else {'data': parsed}, unit_note=unit_note)
+    except Exception as exc:
+        return _error_payload(api_id, body_params, f'解析响应失败 {type(exc).__name__}: {_exc_text(exc)}')
 
 
 async def resolve_inner_code(symbol: str) -> str:
@@ -390,9 +447,11 @@ async def resolve_inner_code(symbol: str) -> str:
     if code6 in _inner_code_cache:
         return _inner_code_cache[code6]
     res = await invoke('fund-resolve', {'secuCode': code6})
+    if res.get('status') == 'error':
+        raise RuntimeError(res.get('error') or f'华泰柏瑞 fund-resolve 失败（{code6}）')
     rows = res.get('data') if isinstance(res.get('data'), list) else []
     if not rows:
-        raise ValueError(f'华泰柏瑞 fund-resolve 未找到代码 {code6} 对应的基金内码')
+        raise ValueError(f'华泰柏瑞 fund-resolve 未找到代码 {code6} 对应的基金内码（status={res.get("status")}）')
     # 优先精确匹配 secuCode == code6 的候选
     chosen = next((r for r in rows if str(r.get('secuCode') or '').strip() == code6), rows[0])
     inner = str(chosen.get('innerCode') or '').strip()
@@ -472,32 +531,37 @@ async def query_etf_capital_flow(
         )
 
     code6 = _norm_code6(symbol)
-    if report:
-        inner = await resolve_inner_code(code6)
-        params = {'innerCode': inner, 'unit': unit}
-        if start_date:
-            params['beginDate'] = _norm_date_dash(start_date)
-        if end_date:
-            params['endDate'] = _norm_date_dash(end_date)
+    try:
+        if report:
+            inner = await resolve_inner_code(code6)
+            params = {'innerCode': inner, 'unit': unit}
+            if start_date:
+                params['beginDate'] = _norm_date_dash(start_date)
+            if end_date:
+                params['endDate'] = _norm_date_dash(end_date)
+            res = await invoke(
+                'etf-capital-report',
+                params,
+                unit_note=f'单只 ETF 资金报表（规模/份额/净申赎/融资净买入单位={_UNIT_LABELS[unit]}；注意：盘后当日 T 行的净申赎份额为 0、净值为空属交易所 T+1 结算占位，最新实际申赎以 T-1 交易日为准）',
+            )
+            res['symbol'] = code6
+            res['inner_code'] = inner
+            return res
+
+        # etf-capital-flow 要求 .OF 后缀与 yyyyMMdd 必填日期
+        end_d = _norm_date_compact(end_date) or datetime.now().strftime('%Y%m%d')
+        start_d = _norm_date_compact(start_date) or (datetime.strptime(end_d, '%Y%m%d') - timedelta(days=30)).strftime('%Y%m%d')
         res = await invoke(
-            'etf-capital-report',
-            params,
-            unit_note=f'单只 ETF 资金报表（规模/份额/净申赎/融资净买入单位={_UNIT_LABELS[unit]}；注意：盘后当日 T 行的净申赎份额为 0、净值为空属交易所 T+1 结算占位，最新实际申赎以 T-1 交易日为准）',
+            'etf-capital-flow',
+            {'fundCode': f'{code6}.OF', 'beginDate': start_d, 'endDate': end_d},
+            unit_note='单只 ETF 每日分层资金流（自动转换为 .OF 后缀与 yyyyMMdd）',
         )
         res['symbol'] = code6
-        res['inner_code'] = inner
         return res
-
-    # etf-capital-flow 要求 .OF 后缀与 yyyyMMdd 必填日期
-    end_d = _norm_date_compact(end_date) or datetime.now().strftime('%Y%m%d')
-    start_d = _norm_date_compact(start_date) or (datetime.strptime(end_d, '%Y%m%d') - timedelta(days=30)).strftime('%Y%m%d')
-    res = await invoke(
-        'etf-capital-flow',
-        {'fundCode': f'{code6}.OF', 'beginDate': start_d, 'endDate': end_d},
-        unit_note='单只 ETF 每日分层资金流（自动转换为 .OF 后缀与 yyyyMMdd）',
-    )
-    res['symbol'] = code6
-    return res
+    except Exception as exc:
+        api = 'etf-capital-report' if report else 'etf-capital-flow'
+        return _error_payload(api, {'symbol': symbol, 'start_date': start_date, 'end_date': end_date},
+                              f'{type(exc).__name__}: {_exc_text(exc)}')
 
 
 async def query_etf_margin(
