@@ -286,3 +286,37 @@ def test_market_calendar_skips_empty_tushare(monkeypatch, tmp_path):
     assert provider == 'wind'
     assert dates == ['2026-12-02', '2026-12-03']
     assert any(a['provider'] == 'tushare' and a['status'] == 'empty' for a in attempts)
+
+
+def test_auto_calendar_continues_after_tushare_init_error(monkeypatch, tmp_path):
+    from gateway import config, market as m
+    monkeypatch.setattr(config, 'ROOT', tmp_path)
+    (tmp_path / 'config.json').write_text(json.dumps({
+        'global_route': ['tushare', 'akshare', 'wind'],
+        'routes': {},
+        'providers': {n: {'enabled': True, 'timeout_seconds': 10} for n in config.PROVIDERS},
+        'market': {'min_request_interval_seconds': 0, 'max_concurrency': 4,
+                   'per_provider_concurrency': 2, 'max_elapsed_seconds': 30},
+    }))
+    monkeypatch.setattr(core, 'available', lambda name, p: name in {'tushare', 'akshare'})
+
+    async def fake_invoke(name, query, timeout):
+        if query['market_call']['operation'] != 'calendar':
+            raise AssertionError(query)
+        if name == 'tushare':
+            raise RuntimeError('Exception: api init error.')
+        if name == 'akshare':
+            return {'dates': ['2026-12-02', '2026-12-03'], 'data': [], 'raw': [], 'complete': True,
+                    'calendar_mode': 'native', 'strategy': 'native_full', 'upstream': 'AKShare'}
+        raise AssertionError(name)
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    c = config.load()
+    dates, attempts, _, provider = asyncio.run(
+        m._calendar('2026-12-01', '2026-12-03', 'auto', c, 1e12, m._settings(c))
+    )
+    assert provider == 'akshare'
+    assert dates == ['2026-12-02', '2026-12-03']
+    tushare_attempt = next(a for a in attempts if a['provider'] == 'tushare')
+    assert tushare_attempt['status'] == 'error'
+    assert 'api init error' in (tushare_attempt.get('error') or '')

@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 import pytest
 from fastapi.testclient import TestClient
 
-from gateway import config, core, market_provider as mp, panel
+from gateway import config, core, helpers, market, market_provider as mp, panel
 from gateway.app import app
 
 
@@ -192,9 +192,7 @@ def test_cross_section_and_time_series_shapes_weekly_and_http(home, monkeypatch)
 
 def test_full_market_etf_time_series_not_truncated_to_50_cols(home, monkeypatch):
     """Regression: symbols=None must resolve ALL >50 ETFs into CSV, while keeping MCP preview compact."""
-    import json
     from pathlib import Path
-    from gateway import helpers
 
     etf_codes = [f'51{i:04d}.SH' for i in range(80)]
 
@@ -217,9 +215,12 @@ def test_full_market_etf_time_series_not_truncated_to_50_cols(home, monkeypatch)
 
     monkeypatch.setattr(panel, '_run_tasks', fake_run)
     monkeypatch.setattr(helpers, '_run_tasks', fake_run)
+    # Calendar lives in market._calendar → market._run_tasks; panel/helpers patches
+    # do not intercept it. Without this stub CI hits live Tushare (api init error).
+    monkeypatch.setattr(market, '_run_tasks', fake_run)
 
     res = asyncio.run(panel.query_market_time_series(panel.TimeSeriesRequest(
-        scope='etf', start_date='2025-11-03', end_date='2025-11-04', field='close', provider='tushare',
+        scope='etf', start_date='2025-11-03', end_date='2025-11-04', field='close', provider='auto',
     )))
     # Full 80 columns written to CSV (1 date + 80 symbols = 81 columns)
     csv_header = Path(res['csv_path']).read_text(encoding='utf-8-sig').splitlines()[0].split(',')
@@ -234,8 +235,6 @@ def test_full_market_etf_time_series_not_truncated_to_50_cols(home, monkeypatch)
 
 def test_native_full_auto_does_not_fallback_for_suspended_stocks(home, monkeypatch):
     """Regression: when Tushare native_full succeeds with some suspended stocks absent, auto must NOT fall back."""
-    from gateway import helpers
-
     called_providers = []
 
     async def fake_run(tasks, deadline, settings):
@@ -265,6 +264,7 @@ def test_native_full_auto_does_not_fallback_for_suspended_stocks(home, monkeypat
 
     monkeypatch.setattr(panel, '_run_tasks', fake_run)
     monkeypatch.setattr(helpers, '_run_tasks', fake_run)
+    monkeypatch.setattr(market, '_run_tasks', fake_run)
 
     res = asyncio.run(panel.query_market_cross_section(panel.CrossSectionRequest(
         scope='stock', date='2026-06-05', fields=['close'], adjust='none', provider='auto',
