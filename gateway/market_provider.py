@@ -174,8 +174,9 @@ def _tushare_universe(sdk, scope, call):
             else:
                 entry[field] = value
     data = sorted(merged.values(), key=lambda row: row['symbol'])
-    return _result(data, raw, 'native_full', not truncated, truncated=truncated,
-                   universe_complete=not truncated, conflicts=conflicts, upstream='Tushare security directory')
+    complete = bool(data) and not truncated
+    return _result(data, raw, 'native_full', complete, truncated=truncated,
+                   universe_complete=complete, conflicts=conflicts, upstream='Tushare security directory')
 
 
 def _tushare_calendar(sdk, call):

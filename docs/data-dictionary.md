@@ -4721,7 +4721,7 @@
 | `initial_conversion_price` | wind | — | — | 尚未确认同口径取法 |
 | `initial_conversion_price` | ifind | — | — | 未核实该来源对应字段、日期与单位，不作推断。 |
 | `initial_conversion_price` | tdx | — | — | 固定K线未提供；tdx_indicator_select仅支持AG/ZS/JJ，实测转债实体返回400未找到相关实体。 |
-| `initial_conversion_price` | choice | — | — | 已向东方财富妙想 MCP 询问该指标；返回未包含可核对的同口径列，暂不接入。 |
+| `initial_conversion_price` | choice | `choice_cb_basic` → `mx_bond_finance_data` | 初始转股价格 / 初始转股价；问句：初始转股价格 | 原单位：返回表头或数值后缀；×1；东方财富妙想 MCP 数据浏览器；日期与单位取自返回表，不从请求补写。采用来源原生口径。 |
 | `outstanding` | tushare | `tushare_cb_basic` → `cb_basic` | remain_size | 原单位：元；×1；当前可用档案快照；不代表指定历史时点。 |
 | `outstanding` | akshare | `akshare_cb_redeem_snapshot` → `bond_cb_redeem_jsl` | 剩余规模 | 原单位：按返回单位；×100000000 |
 | `outstanding` | wind | — | — | 尚未确认同口径取法 |
@@ -4757,7 +4757,7 @@
 | `reset_clause` | wind | — | — | 尚未确认同口径取法 |
 | `reset_clause` | ifind | `ifind_cb_basic` → `get_security_indicators` | 特别向下修正条款全文；问句：特别向下修正条款全文 | 原单位：按返回单位；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
 | `reset_clause` | tdx | — | — | 固定K线未提供；tdx_indicator_select仅支持AG/ZS/JJ，实测转债实体返回400未找到相关实体。 |
-| `reset_clause` | choice | `choice_cb_basic` → `mx_bond_finance_data` | 特别向下修正条款全文；问句：特别向下修正条款全文 | 原单位：按返回单位；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
+| `reset_clause` | choice | `choice_cb_basic` → `mx_bond_finance_data` | 特别向下修正条款全文 / 特别向下修正条款说明 / 特别向下修正条款；问句：特别向下修正条款全文 | 原单位：按返回单位；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
 | `rate_clause` | tushare | `tushare_cb_basic` → `cb_basic` | rate_clause | 原单位：文本；×1；当前可用档案快照；不代表指定历史时点。 |
 | `rate_clause` | akshare | `akshare_cb_profile` → `bond_cb_profile_sina` | 利率说明 | 原单位：按返回单位；×1 |
 | `rate_clause` | wind | — | — | 尚未确认同口径取法 |
@@ -4804,7 +4804,7 @@
 | `open` | wind | — | — | 尚未确认同口径取法 |
 | `open` | ifind | `ifind_cb_daily` → `get_security_indicators` | 债券开盘价；问句：债券开盘价 | 原单位：按返回单位；×1；2026-11-18原生债券MCP实测；逐行实际交易日，保留供应商原口径；成交额统一元，成交量手。 |
 | `open` | tdx | `tdx_cb_daily` → `tdx_kline` | Open | 原单位：元/100元面值；×1；TDX固定日K实测。 |
-| `open` | choice | `choice_cb_daily` → `mx_bond_finance_data` | 债券开盘价；问句：债券开盘价 | 原单位：按返回单位；×1；2026-11-18原生债券MCP实测；逐行实际交易日，保留供应商原口径；成交额统一元，成交量手。 |
+| `open` | choice | `choice_cb_daily` → `mx_bond_finance_data` | 债券开盘价 / 开盘价；问句：债券开盘价 | 原单位：按返回单位；×1；2026-11-18原生债券MCP实测；逐行实际交易日，保留供应商原口径；成交额统一元，成交量手。 |
 | `high` | tushare | `tushare_cb_daily` → `cb_daily` | high | 原单位：元/100元面值；×1；Tushare cb_daily；成交量为上游手数，不换算成张；百分比保留百分数。 |
 | `high` | akshare | `akshare_cb_daily` → `bond_zh_hs_cov_daily` | high | 原单位：按返回单位；×1 |
 | `high` | wind | — | — | 尚未确认同口径取法 |
@@ -4822,7 +4822,7 @@
 | `close` | wind | — | — | 尚未确认同口径取法 |
 | `close` | ifind | `ifind_cb_daily` → `get_security_indicators` | 收盘价；问句：收盘价 | 原单位：按上游表头单位；金额统一元；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
 | `close` | tdx | `tdx_cb_daily` → `tdx_kline` | Close | 原单位：元/100元面值；×1；TDX固定日K实测。 |
-| `close` | choice | `choice_cb_daily` → `mx_bond_finance_data` | 收盘价；问句：收盘价 | 原单位：按上游表头单位；金额统一元；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
+| `close` | choice | `choice_cb_daily` → `mx_bond_finance_data` | 收盘价 / 债券收盘价 / 转债收盘价；问句：收盘价 | 原单位：按上游表头单位；金额统一元；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。Choice 日度透视表若无收盘价则留空，不用月度 OHLC 或正股收盘价回填。 |
 | `pre_close` | tushare | `tushare_cb_daily` → `cb_daily` | pre_close | 原单位：元/100元面值；×1；Tushare cb_daily；成交量为上游手数，不换算成张；百分比保留百分数。 |
 | `pre_close` | akshare | — | — | 未核实该来源对应字段、日期与单位，不作推断。 |
 | `pre_close` | wind | — | — | 尚未确认同口径取法 |
@@ -4852,7 +4852,7 @@
 | `conversion_value` | wind | `wind_cb_daily` → `get_stock_fundamentals` | 转换价值 / 转股价值；问句：转股价值（平价） | 原单位：以返回列单位为准；×1；真实MCP验证；日期与单位取自返回列，不从请求补写。 |
 | `conversion_value` | ifind | `ifind_cb_daily` → `get_security_indicators` | 转换价值；问句：转换价值 | 原单位：按上游表头单位；金额统一元；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
 | `conversion_value` | tdx | — | — | 固定K线未提供；tdx_indicator_select仅支持AG/ZS/JJ，实测转债实体返回400未找到相关实体。 |
-| `conversion_value` | choice | `choice_cb_daily` → `mx_bond_finance_data` | 转换价值；问句：转换价值 | 原单位：按上游表头单位；金额统一元；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
+| `conversion_value` | choice | `choice_cb_daily` → `mx_bond_finance_data` | 转换价值 / 转股价值；问句：转换价值 | 原单位：按上游表头单位；金额统一元；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
 | `conversion_premium` | tushare | `tushare_cb_daily` → `cb_daily` | cb_over_rate | 原单位：%；×1；Tushare cb_daily；成交量为上游手数，不换算成张；百分比保留百分数。 |
 | `conversion_premium` | akshare | `akshare_cb_value` → `bond_zh_cov_value_analysis` | SWAPOR | 原单位：按返回单位；×1 |
 | `conversion_premium` | wind | `wind_cb_daily` → `get_stock_fundamentals` | 转股溢价率；问句：转股溢价率 | 原单位：以返回列单位为准；×1；真实MCP验证；日期与单位取自返回列，不从请求补写。 |
@@ -4882,7 +4882,7 @@
 | `remaining_years` | wind | — | — | 尚未确认同口径取法 |
 | `remaining_years` | ifind | `ifind_cb_daily` → `get_security_indicators` | 剩余期限(年)；问句：剩余期限（年） | 原单位：按上游表头单位；金额统一元；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
 | `remaining_years` | tdx | — | — | 固定K线未提供；tdx_indicator_select仅支持AG/ZS/JJ，实测转债实体返回400未找到相关实体。 |
-| `remaining_years` | choice | `choice_cb_daily` → `mx_bond_finance_data` | 剩余期限(年)；问句：剩余期限（年） | 原单位：按上游表头单位；金额统一元；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
+| `remaining_years` | choice | `choice_cb_daily` → `mx_bond_finance_data` | 剩余期限(年) / 剩余期限；问句：剩余期限（年） | 原单位：按上游表头单位；金额统一元；×1；真实债券MCP验证；仅匹配证券身份及指标列；历史必须逐行交易日，锁定或缺失保留空。 |
 | `outstanding` | tushare | — | — | 尚未确认同口径取法 |
 | `outstanding` | akshare | — | — | 未核实该来源对应字段、日期与单位，不作推断。 |
 | `outstanding` | wind | `wind_cb_daily` → `get_stock_fundamentals` | 未转股余额；问句：未转股余额 | 原单位：以返回列单位为准；×1；真实MCP验证；日期与单位取自返回列，不从请求补写。 |
