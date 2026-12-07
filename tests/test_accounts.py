@@ -342,3 +342,26 @@ def test_choice_curl_points_import(home, monkeypatch):
     assert len(summary['breakdown']) == 4
 
 
+def test_tushare_refresh_http_failure_does_not_invent_points(home, monkeypatch):
+    from gateway.tushare_client import TushareHttpError
+
+    def boom(*args, **kwargs):
+        raise TushareHttpError(
+            'Tushare user failed on all bases ('
+            'https://api.tushare.pro/dataapi: Tushare HTTP 500 (user @ https://api.tushare.pro/dataapi): (empty body); '
+            'http://api.waditu.com/dataapi: Tushare HTTP 500 (user @ http://api.waditu.com/dataapi): (empty body))'
+        )
+
+    monkeypatch.setattr('gateway.tushare_client.pro_api', boom)
+    with pytest.raises(TushareHttpError, match='HTTP 500'):
+        asyncio.run(accounts._refresh_tushare_sdk())
+
+    res = asyncio.run(accounts.refresh_account('tushare'))
+    assert res['status'] == 'login_required'
+    assert 'permission_points' not in (res.get('account') or {})
+    message = res.get('message') or ''
+    assert 'HTTP 500' in message
+    assert '积分已用完' not in message
+    assert '权限、积分或 Token' not in message
+
+

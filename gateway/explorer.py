@@ -922,9 +922,10 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         if len(rows) > len(summary['preview']):
             entry['preview_notice'] = preview_notice(len(summary['preview']), len(rows), csv_path)
         if not rows:
+            # Genuine HTTP 200 / code=0 empty table. Do not blame Token/积分
+            # unless the upstream actually said so (those land in except).
             entry['note'] = (
-                f'{provider} {top["api_name"]} 返回 0 行（status=empty），不视为成功取数；'
-                '若为 Tushare 请检查权限、积分或 Token，并查看上游原始 msg。'
+                f'{provider} {top["api_name"]} 返回 0 行（status=empty），不视为成功取数。'
             )
         return entry, {'provider': provider, 'api_name': top['api_name'], 'kwargs': kwargs, 'row_count': len(rows), 'csv_path': csv_path, 'raw': raw}
     except Exception as exc:

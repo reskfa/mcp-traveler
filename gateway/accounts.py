@@ -864,8 +864,10 @@ async def _refresh_tushare_sdk() -> dict[str, Any] | None:
         return None
 
     def _call():
-        import tushare as ts
-        pro = ts.pro_api(token)
+        from .tushare_client import pro_api
+        # Official Tushare rejects api_name `user` (code 40101). Leave that
+        # failure intact; do not invent permission_points from an empty frame.
+        pro = pro_api(token)
         df = pro.query('user', fields='id,nick,credits')
         if df is None or getattr(df, 'empty', True):
             return []
