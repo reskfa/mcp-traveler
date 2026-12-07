@@ -201,3 +201,51 @@ def test_save_explored_field_multi_source_and_anti_hallucination(home, monkeypat
         assert 'net_interest_margin' in fields
         assert len(fields['net_interest_margin']['sources']['wind']) == 1
         assert len(fields['net_interest_margin']['sources']['ifind']) == 1
+
+
+def test_tushare_http_failure_is_error_not_empty_points_hint(home, monkeypatch):
+    from gateway.tushare_client import TushareHttpError
+
+    recorded = []
+
+    def capture_record(name, ok, error=None):
+        recorded.append((name, ok, error))
+
+    monkeypatch.setattr(core, 'record', capture_record)
+
+    async def fake_invoke(name, query, timeout):
+        raise TushareHttpError('Tushare HTTP 500 (daily): (empty body)')
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request='日线行情', symbol='000001.SZ', date='2026-01-05',
+        providers=['tushare'], tool_overrides={'tushare': 'daily'},
+    )))
+    r0 = res['results'][0]
+    assert r0['status'] == 'error'
+    assert 'HTTP 500' in (r0.get('error') or '')
+    blob = json.dumps(r0, ensure_ascii=False)
+    assert '权限' not in blob and '积分' not in blob
+    assert 'Token' not in blob
+    assert recorded == [('tushare', False, r0['error'])]
+
+
+def test_tushare_genuine_empty_has_no_points_token_hint(home, monkeypatch):
+    recorded = []
+    monkeypatch.setattr(core, 'record', lambda name, ok, error=None: recorded.append((name, ok, error)))
+
+    async def fake_invoke(name, query, timeout):
+        return {'rows': [], 'columns': ['ts_code', 'trade_date'], 'row_count': 0}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request='日线行情', symbol='000001.SZ', date='2026-01-05',
+        providers=['tushare'], tool_overrides={'tushare': 'daily'},
+    )))
+    r0 = res['results'][0]
+    assert r0['status'] == 'empty'
+    assert r0['row_count'] == 0
+    note = r0.get('note') or ''
+    assert '0 行' in note
+    assert '权限' not in note and '积分' not in note and 'Token' not in note
+    assert recorded == [('tushare', True, None)]

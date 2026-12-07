@@ -56,8 +56,8 @@ def fetch(name,q,p,key):
             r=Remote(name,p,key).rpc('tools/list',{})
             return {'tools':[{'name':t['name'],'description':t.get('description',''),'inputSchema':t.get('inputSchema',{}),'annotations':t.get('annotations',{})} for t in r.get('tools',[])]}
         if name=='tushare':
-            import tushare as ts
-            df=ts.pro_api(key).trade_cal(exchange='SSE',start_date='20251105',end_date='20251105')
+            from .tushare_client import pro_api
+            df=pro_api(key).trade_cal(exchange='SSE',start_date='20251105',end_date='20251105')
             return {'rows':len(df)}
         import akshare as ak
         return {'version':ak.__version__,'note':'本地库可用；网络取数请到试查验证'}
@@ -67,9 +67,9 @@ def fetch(name,q,p,key):
 
 
 def tushare_fetch(q,key):
-    import tushare as ts
     from .acquisition import acquire
-    return acquire('tushare',q,sdk=ts.pro_api(key))
+    from .tushare_client import pro_api
+    return acquire('tushare',q,sdk=pro_api(key))
 
 
 def akshare_fetch(q):
@@ -89,8 +89,8 @@ def _sdk_probe(name, call, key):
         raise ValueError(f'非法的 SDK 接口名：{api_name}')
     kwargs = dict(call.get('kwargs') or {})
     if name == 'tushare':
-        import tushare as ts
-        pro = ts.pro_api(key)
+        from .tushare_client import pro_api
+        pro = pro_api(key)
         fn = getattr(pro, api_name, None)
         if not callable(fn):
             raise ValueError(f'Tushare 不存在接口：{api_name}')

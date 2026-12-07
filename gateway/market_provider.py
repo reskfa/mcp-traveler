@@ -201,7 +201,7 @@ def _tushare_calendar(sdk, call):
     notes = []
     complete = bool(dates)
     if not dates:
-        notes.append(f'Tushare trade_cal({exchange}) 返回 0 个交易日，不视为成功（请检查权限/积分或换用其他来源）。')
+        notes.append(f'Tushare trade_cal({exchange}) 返回 0 个交易日，不视为成功。')
     return {'dates': dates, 'data': open_rows, 'raw': rows, 'complete': complete,
             'calendar_mode': 'native', 'strategy': 'native_full',
             'upstream': f'Tushare trade_cal ({exchange})', 'notes': notes}
@@ -1504,8 +1504,8 @@ def fetch(name, p, key, call):
     operation = call['operation']
     scope = call.get('scope', 'stock')
     if name == 'tushare':
-        import tushare as ts
-        sdk = ts.pro_api(key)
+        from .tushare_client import pro_api
+        sdk = pro_api(key)
         if operation == 'universe':
             return _tushare_universe(sdk, scope, call)
         if operation == 'search_securities':
