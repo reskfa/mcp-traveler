@@ -86,7 +86,7 @@ def compact(text):return re.sub(r'[\s，,。:：；;（）()\-_]','',str(text)).
 
 def topic(text):
     """Remove request framing, not business qualifiers such as 流通 or 控股."""
-    value=re.sub(r'\d{6}\.(?:SH|SZ|BJ)','',text,flags=re.I)
+    value=re.sub(r'\d{6}\.(?:SH|SZ|BJ|CSI)','',text,flags=re.I)
     value=re.sub(DATE_PATTERN,'',value)
     value=re.sub(r'20\d{2}年','',value)
     value=re.sub(r'^(?:请|帮我|帮忙|查一下|找一下|找|看一下|获取|查看)+','',value)
@@ -201,7 +201,27 @@ async def search_capabilities(query,provider='auto',refresh=False,limit=8,market
                 capabilities.append((priority,-score,{'kind':'upstream_tool','provider':p,'tool':t['name'],'description':t.get('description','')[:600],'status':'explorable' if runnable(t) else 'not_adapted','permission_status':'not_verified','required_parameters':t.get('inputSchema',{}).get('required',[]),'parameter_names':list(t.get('inputSchema',{}).get('properties',{}))[:24],'read_only':t.get('annotations',{}).get('readOnlyHint',runnable(t)),'score':score,'match_kind':'broad_readonly_candidate' if fallback else 'topic_match','confidence':'low' if fallback else 'topic_match','market_support':'not_verified'}))
     capabilities.sort(key=lambda x:(x[0],x[1]))
     results.extend(x[2] for x in capabilities)
-    return {'query':query,'query_scope':query_scope,'market_kind':market_kind,'results':results[:limit],'total':len(results),'errors':errors,'next_step':'字典未精确命中时调用 explore_data；未适配不等于供应商没有能力。','external_search_recommended':False}
+    payload={'query':query,'query_scope':query_scope,'market_kind':market_kind,'results':results[:limit],'total':len(results),'errors':errors,'next_step':'字典未精确命中时调用 explore_data；未适配不等于供应商没有能力。','external_search_recommended':False}
+    if _regulatory_news_query(query) and not _has_news_corpus(results, errors):
+        payload['note']='已连接来源没有证监会政策/官网新闻检索库；当前空结果不是对真实新闻语料的成功检索。盈米 fund_research_content 是基金投研资讯，不能替代证监会官网。'
+        payload['external_search_recommended']=True
+        payload['news_corpus']='none'
+    return payload
+
+
+def _regulatory_news_query(query):
+    text=str(query or '')
+    if re.search(r'证监会', text) and re.search(r'政策|新闻|资讯|公告|讲话|监管', text):
+        return True
+    return bool(re.search(r'监管政策|政策新闻|官网新闻', text))
+
+
+def _has_news_corpus(results, errors):
+    for item in results or []:
+        blob=' '.join(str(item.get(k) or '') for k in ('tool','description','field','label'))
+        if re.search(r'news|新闻|公告检索|政策库', blob, re.I) and item.get('kind')=='upstream_tool':
+            return True
+    return False
 
 
 def build_arguments(tool,request):

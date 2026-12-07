@@ -118,7 +118,7 @@ def data_catalog(dataset:str|None=None,field:str|None=None)->dict:
     return dictionary_view(dataset,field) if dataset else catalog()
 @mcp.tool()
 async def query_daily_prices(symbol:str,start_date:str,end_date:str,fields:list[str]|None=None,provider:str='auto',adjust:str='none')->dict:
-    """查询 A 股历史日线。日期 YYYY-MM-DD，代码如 600519.SH。大结果返回预览和本地路径。"""
+    """查询 A 股或中证指数历史日线。日期 YYYY-MM-DD。股票/ETF 代码如 600519.SH；中证指数须保留 .CSI（如 000922.CSI、932000.CSI），不要改写成 SH/SZ。大结果返回预览和本地路径。"""
     return await core.query(core.Query(dataset='daily_prices',symbol=symbol,start_date=start_date,end_date=end_date,fields=fields,provider=provider,adjust=adjust))
 
 @mcp.tool()
@@ -148,7 +148,7 @@ async def query_market_cross_section(scope:str,date:str,symbols:list[str]|None=N
 
 @mcp.tool()
 async def query_market_time_series(scope:str,start_date:str,end_date:str,field:str='close',frequency:str='daily',symbols:list[str]|None=None,adjust:str='none',provider:str='auto',include_capabilities:bool=False)->dict:
-    """多券/全市场时序数据：取日期区间（frequency 支持 daily/weekly/monthly）多个券（省略 symbols 为全市场）的单个指标。scope 为 stock、convertible_bond 或 etf；field 支持 open/high/low/close/volume/amount/turnover_rate/pre_close/pct_change。返回二维表（index=dates, columns=codes）及本地 csv_path 与 describe；超过 50 行仅返回前 50 行预览。"""
+    """多券/全市场时序数据：取日期区间（frequency 支持 daily/weekly/monthly）多个券（省略 symbols 为全市场）的单个指标。scope 为 stock、convertible_bond、etf 或 index；中证指数代码（.CSI）必须用 scope=index 并显式给 symbols。field 支持 open/high/low/close/volume/amount/turnover_rate/pre_close/pct_change。返回二维表（index=dates, columns=codes）及本地 csv_path 与 describe；超过 50 行仅返回前 50 行预览。"""
     return await market_time_series(TimeSeriesRequest(scope=scope,start_date=start_date,end_date=end_date,field=field,frequency=frequency,symbols=symbols,adjust=adjust,provider=provider,include_capabilities=include_capabilities))
 
 @mcp.tool()
@@ -163,7 +163,7 @@ async def query_market_universe(scope:str,as_of_date:str|None=None,provider:str=
 
 @mcp.tool()
 async def query_market_daily(scope:str,start_date:str,end_date:str,symbols:list[str]|None=None,fields:list[str]|None=None,provider:str='auto',adjust:str='none',sort_by:str|None=None,order:str='asc',top_n:int|None=None)->dict:
-    """跨券查询A股或转债日线。省略symbols查询历史时点全市场，显式symbols一次查询多只证券；fields支持OHLC、量额、pre_close、pct_change等。非交易日开始日顺延、结束日提前，单日优先取前一交易日，实际日期见window。默认完整JSON，不用旧单券工具循环。top_n只在完整取数排序后裁剪响应；逐券缺失、失败和覆盖率见coverage。"""
+    """跨券查询A股、转债、ETF 或中证指数日线。省略symbols查询历史时点全市场（指数必须显式给 symbols）。中证指数代码（.CSI）须使用 scope=index。fields支持OHLC、量额、pre_close、pct_change等。非交易日开始日顺延、结束日提前，单日优先取前一交易日，实际日期见window。默认完整JSON，不用旧单券工具循环。top_n只在完整取数排序后裁剪响应；逐券缺失、失败和覆盖率见coverage。"""
     return await market_daily(MarketDailyRequest(scope=scope,start_date=start_date,end_date=end_date,symbols=symbols,fields=fields,provider=provider,adjust=adjust,sort_by=sort_by,order=order,top_n=top_n))
 
 @mcp.tool()
@@ -215,7 +215,7 @@ def sync_sdk_catalog(refresh_tushare:bool=True,refresh_akshare:bool=True)->dict:
 
 @mcp.tool()
 async def search_capabilities(query:str,provider:str='auto',refresh:bool=False,limit:int=8,market_hint:str|None=None,query_scope:str='security',market_kind:str|None=None)->dict:
-    """搜索字典与供应商能力。query_scope=market时不填代码，须同时给market_hint及market_kind=universe|daily。返回已接入、可探索或未适配状态。"""
+    """搜索字典与供应商能力。query_scope=market时不填代码，须同时给market_hint及market_kind=universe|daily。返回已接入、可探索或未适配状态。若查询证监会政策/官网新闻而已连接来源没有新闻库，空结果会明确说明，不代表已检索真实新闻语料。"""
     return await find_capabilities(query,provider,refresh,limit,market_hint=market_hint,query_scope=query_scope,market_kind=market_kind)
 
 @mcp.tool()

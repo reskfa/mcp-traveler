@@ -13,11 +13,14 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 from . import config, core
-from .market_provider import CAPABILITIES, MARKET_FIELDS, is_cb_symbol, is_etf_symbol, normalize_symbol
+from .market_provider import (
+    CAPABILITIES, INDEX_SYMBOL_RE, MARKET_FIELDS, STOCK_SYMBOL_RE,
+    is_cb_symbol, is_etf_symbol, is_index_symbol, normalize_symbol,
+)
 
 
 Provider = Literal['auto', 'tushare', 'akshare', 'wind', 'ifind', 'tdx', 'choice']
-Scope = Literal['stock', 'convertible_bond', 'etf']
+Scope = Literal['stock', 'convertible_bond', 'etf', 'index']
 
 FIELD_META = {
     'open': ('开盘价', '元'), 'high': ('最高价', '元'), 'low': ('最低价', '元'), 'close': ('收盘价', '元'),
@@ -60,16 +63,22 @@ def _scope_symbols(scope, symbols):
     for value in symbols:
         symbol = str(value).upper()
         normalized = normalize_symbol(symbol)
-        if not re.fullmatch(r'\d{6}\.(?:SH|SZ|BJ)', symbol) or normalized != symbol:
-            raise ValueError(f'证券代码格式不正确：{value}')
-        if scope == 'convertible_bond' and not _is_cb(symbol):
-            raise ValueError(f'{symbol}不是网关支持的可转债代码')
-        if scope == 'etf' and not _is_etf(symbol):
-            raise ValueError(f'{symbol}不是网关支持的ETF代码')
-        if scope == 'stock' and _is_cb(symbol):
-            raise ValueError(f'{symbol}是转债，请使用convertible_bond范围')
-        if scope == 'stock' and _is_etf(symbol):
-            raise ValueError(f'{symbol}是ETF，请使用etf范围')
+        if scope == 'index':
+            if not re.fullmatch(INDEX_SYMBOL_RE, symbol) or normalized != symbol:
+                raise ValueError(f'指数代码格式不正确：{value}；请使用 000922.CSI 这类 .CSI 代码')
+        else:
+            if is_index_symbol(symbol):
+                raise ValueError(f'{symbol}是中证指数代码，请使用 scope=index，不能当作股票/转债/ETF')
+            if not re.fullmatch(STOCK_SYMBOL_RE, symbol) or normalized != symbol:
+                raise ValueError(f'证券代码格式不正确：{value}')
+            if scope == 'convertible_bond' and not _is_cb(symbol):
+                raise ValueError(f'{symbol}不是网关支持的可转债代码')
+            if scope == 'etf' and not _is_etf(symbol):
+                raise ValueError(f'{symbol}不是网关支持的ETF代码')
+            if scope == 'stock' and _is_cb(symbol):
+                raise ValueError(f'{symbol}是转债，请使用convertible_bond范围')
+            if scope == 'stock' and _is_etf(symbol):
+                raise ValueError(f'{symbol}是ETF，请使用etf范围')
         if symbol not in output:
             output.append(symbol)
     return output
@@ -83,6 +92,8 @@ class MarketUniverseRequest(BaseModel):
     @model_validator(mode='after')
     def valid(self):
         _iso(self.as_of_date)
+        if self.scope == 'index':
+            raise ValueError('指数没有全市场名单接口；请用 query_daily_prices / query_market_daily(scope=index, symbols=[...])')
         return self
 
 
@@ -104,6 +115,10 @@ class MarketDailyRequest(BaseModel):
         if self.start_date > self.end_date:
             raise ValueError('开始日期不能晚于结束日期')
         self.symbols = _scope_symbols(self.scope, self.symbols)
+        if self.scope == 'index' and self.symbols is None:
+            raise ValueError('指数日线必须显式提供 symbols，不支持全市场指数')
+        if self.scope == 'index' and self.adjust != 'none':
+            raise ValueError('指数日线不接受复权参数')
         if self.scope == 'convertible_bond' and self.adjust != 'none':
             raise ValueError('转债不接受复权参数')
         self.fields = list(dict.fromkeys(self.fields or ['close', 'pct_change']))
@@ -132,6 +147,8 @@ class MarketReturnsRequest(BaseModel):
         if self.start_date and self.start_date > self.end_date:
             raise ValueError('开始日期不能晚于结束日期')
         self.symbols = _scope_symbols(self.scope, self.symbols)
+        if self.scope == 'index' and self.symbols is None:
+            raise ValueError('指数收益必须显式提供 symbols')
         return self
 
 
@@ -184,7 +201,7 @@ async def _invoke_limited(name, query, timeout, deadline, settings):
 def _route(c, scope, provider):
     if provider != 'auto':
         return [provider]
-    dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily'}[scope]
+    dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily', 'index': 'daily_prices'}[scope]
     route = c['routes'].get(dataset, c.get('global_route', config.PROVIDERS))
 
     def priority(name):
@@ -412,7 +429,11 @@ def _daily_tasks(name, request, symbols, trade_dates, p, settings, adjustment_an
             'full_market': request.symbols is None, 'adjustment_anchor_date': adjustment_anchor_date}
     timeout = p.get('timeout_seconds', 60)
     tasks = []
-    native_full = capability.get('native_full') and (name == 'tushare' or request.symbols is None) and not (name == 'tushare' and request.adjust == 'hfq')
+    native_full = (
+        capability.get('native_full') and (name == 'tushare' or request.symbols is None)
+        and not (name == 'tushare' and request.adjust == 'hfq')
+        and request.scope != 'index'
+    )
     if native_full:
         # Adjusted series must share one anchor across the whole window.
         calls = [{**base, 'symbols': symbols}] if request.adjust != 'none' else [

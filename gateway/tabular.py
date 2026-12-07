@@ -11,7 +11,7 @@ from .parsing import norm_date, number
 PREVIEW_ROW_LIMIT = 50
 PREVIEW_COL_LIMIT = 12
 MAX_MCP_PREVIEW_BYTES = 18000
-_SYMBOL_COL_RE = re.compile(r'^\d{6}\.(?:SH|SZ|BJ)$')
+_SYMBOL_COL_RE = re.compile(r'^\d{6}\.(?:SH|SZ|BJ|CSI)$')
 
 
 def preview_notice(shown: int, total: int, csv_path: str | None, *, shown_cols: int | None = None, total_cols: int | None = None) -> str:
@@ -89,7 +89,7 @@ def describe_rows(rows: list[dict], columns: list[str] | None = None, max_numeri
     symbols = set()
     numeric_vals: dict[str, list[float]] = {c: [] for c in cols[:max_numeric_cols * 2]}
     date_keys = {'date', 'trade_date', 'cal_date', 'end_date', '日期', '交易日期', '报告期'}
-    sym_keys = {'symbol', 'ts_code', 'code', '证券代码', '股票代码', '债券代码', '代码', 'Wind代码'}
+    sym_keys = {'symbol', 'ts_code', 'code', '证券代码', '股票代码', '债券代码', '基金代码', '指数代码', '代码', 'Wind代码'}
 
     for row in rows:
         for c in cols:

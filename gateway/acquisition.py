@@ -10,9 +10,15 @@ def records(df):
 
 def context(q, recipe, bindings):
     code, market=q['symbol'].split('.')
-    ctx={**q,'code':code,'sina_symbol':market.lower()+code,'market_code':{'SH':'1','SZ':'0','BJ':'2'}[market],
-         'ak_adjust':'' if q['adjust']=='none' else q['adjust'],
-         'adjust_code':recipe.get('adjust_codes',{}).get(q['adjust']), 'offset':'0'}
+    ctx={**q,'code':code,'market':market,'offset':'0',
+         'ak_adjust':'' if q.get('adjust')=='none' else (q.get('adjust') or ''),
+         'adjust_code':recipe.get('adjust_codes',{}).get(q.get('adjust'))}
+    if market in {'SH','SZ','BJ'}:
+        ctx['sina_symbol']=market.lower()+code
+        ctx['market_code']={'SH':'1','SZ':'0','BJ':'2'}[market]
+    else:
+        ctx['sina_symbol']=code
+        ctx['market_code']=''
     for source,target in [('start_date','start_compact'),('end_date','end_compact'),('date','date_compact'),('period','period_compact')]:
         ctx[target]=(q.get(source) or '').replace('-','')
     ctx['source_fields']=','.join(dict.fromkeys(recipe.get('select_columns',[])+[b['columns'][0] for b in bindings.values()]))
@@ -74,6 +80,9 @@ def indicator_dates(obj):
 
 
 def execute_recipe(rid,recipe,bindings,q,sdk,remote):
+    from .index_series import adapt_index_recipe, align_index_identities, drop_cloned_index_base_row
+    from .market_provider import is_index_symbol
+    recipe=adapt_index_recipe(recipe,q)
     if recipe.get('provider')=='choice' and q.get('dataset')=='daily_prices' and q.get('adjust') in {'qfq','hfq'}:
         from .market_provider import _choice_daily
         res=_choice_daily(remote,'stock',{
@@ -152,6 +161,16 @@ def execute_recipe(rid,recipe,bindings,q,sdk,remote):
             dates=[norm_date(row.get(pagination['date_column'])) for row,_ in batch];dates=[d for d in dates if d]
             if not batch or len(batch)<pagination['size'] or (dates and min(dates)<=q['start_date']):break
         else:raise RuntimeError('历史分页达到上限，请缩小日期范围')
+    extra_hints={}
+    if is_index_symbol(q.get('symbol')):
+        raw_rows=[row for row,_ in table]
+        kept, conflict=align_index_identities(raw_rows, q['symbol'])
+        kept_ids={id(row) for row in kept}
+        table=[(row, units) for row, units in table if id(row) in kept_ids]
+        if conflict:
+            extra_hints['identity_conflict']=conflict
+            if not table:
+                raise RuntimeError(conflict['note'])
     expected=q.get('date') or q.get('period');assumed=None
     if recipe.get('date_evidence')=='year_columns' and expected and expected.endswith('-12-31') and table and all(any(expected[:4] in str(k) for k in row) for row,_ in table):assumed=expected
     if recipe.get('date_evidence')=='indicator_params' and expected:
@@ -175,6 +194,14 @@ def execute_recipe(rid,recipe,bindings,q,sdk,remote):
         data=[r for r in data if r['date']==expected]
     elif data and all(r.get('date') for r in data):
         latest=max(r['date'] for r in data);data=[r for r in data if r['date']==latest]
+    if is_index_symbol(q.get('symbol')) and data:
+        data, clone_meta=drop_cloned_index_base_row(data)
+        if clone_meta:
+            extra_hints.update(clone_meta)
+        for row in data:
+            row['symbol']=q['symbol']
+    if extra_hints:
+        raw.append({'_coverage_hints': extra_hints})
     return data,raw
 
 
@@ -208,7 +235,8 @@ def acquire(provider,q,sdk=None,remote=None):
         try:
             data,response=execute_recipe(rid,recipe,bindings,q,sdk,remote)
         except Exception as exc:
-            fallback=recipe.get('fallback')
+            from .index_series import adapt_index_recipe
+            fallback=adapt_index_recipe(recipe,q).get('fallback')
             if not fallback:
                 if q['dataset'] in ['basic_info','cb_basic','cb_clauses']:
                     from .config import redact

@@ -276,8 +276,10 @@ def load_akshare_catalog(force_refresh: bool = False) -> list[dict]:
         doc_head = ' '.join(ln.strip() for ln in doc.splitlines()[:6] if ln.strip())[:320]
         cat = 'convertible_bond' if ('cov' in name or '转债' in doc_head) else (
             'etf' if ('etf' in name or name.startswith('fund_etf') or 'ETF' in doc_head.upper()) else (
-                'stock' if name.startswith('stock_') else (
-                    'bond' if name.startswith('bond_') else 'other'
+                'index' if name.startswith('index_') or '指数' in doc_head else (
+                    'stock' if name.startswith('stock_') else (
+                        'bond' if name.startswith('bond_') else 'other'
+                    )
                 )
             )
         )
@@ -339,7 +341,8 @@ def search_sdk_candidates(provider: str, query: str, scope: str = 'stock', limit
         ])
         cat = item.get('category', 'other')
         score = _score_text(query, corpus, api_name=item.get('api_name', ''), fields=item.get('fields'))
-        if cat == scope:
+        api_lower = item.get('api_name', '').lower()
+        if cat == scope or (scope == 'index' and api_lower.startswith('index_')):
             scope_fallbacks.append(item)
         if score <= 0:
             continue
@@ -349,7 +352,6 @@ def search_sdk_candidates(provider: str, query: str, scope: str = 'stock', limit
             elif cat in {'stock', 'etf'}:
                 score *= 0.3
         elif scope == 'etf':
-            api_lower = item.get('api_name', '').lower()
             if api_lower.startswith(('macro_', 'fx_', 'futures_', 'option_', 'crypto_', 'energy_', 'air_', 'movie_', 'car_')):
                 continue
             if cat == 'etf':
@@ -358,10 +360,15 @@ def search_sdk_candidates(provider: str, query: str, scope: str = 'stock', limit
                 score *= 0.3
             elif cat == 'other':
                 score *= 0.25
+        elif scope == 'index':
+            if cat == 'index' or api_lower.startswith('index_'):
+                score += 50.0
+            elif cat in {'stock', 'convertible_bond', 'etf'}:
+                score *= 0.25
         elif scope == 'stock':
             if cat == 'stock':
                 score += 20.0
-            elif cat in {'convertible_bond', 'etf'}:
+            elif cat in {'convertible_bond', 'etf', 'index'}:
                 score *= 0.3
         scored.append((score, item))
     scored.sort(key=lambda x: (-x[0], x[1]['api_name']))

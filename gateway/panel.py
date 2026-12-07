@@ -44,7 +44,7 @@ from .tabular import (
 )
 
 Provider = Literal['auto', 'tushare', 'akshare', 'wind', 'ifind', 'tdx', 'choice']
-Scope = Literal['stock', 'convertible_bond', 'etf']
+Scope = Literal['stock', 'convertible_bond', 'etf', 'index']
 Frequency = Literal['daily', 'weekly', 'monthly']
 
 PANEL_DEFAULT_ROUTE = ['tushare', 'choice', 'ifind', 'tdx', 'wind', 'akshare']
@@ -213,6 +213,10 @@ class CrossSectionRequest(BaseModel):
     def valid(self):
         _iso(self.date)
         self.symbols = _scope_symbols(self.scope, self.symbols)
+        if self.scope == 'index' and self.symbols is None:
+            raise ValueError('指数截面必须显式提供 symbols')
+        if self.scope == 'index' and self.adjust != 'none':
+            raise ValueError('指数不接受复权参数')
         if self.scope == 'convertible_bond' and self.adjust != 'none':
             raise ValueError('转债不接受复权参数')
         self.fields = list(dict.fromkeys(self.fields or ['close', 'pct_change']))
@@ -242,6 +246,10 @@ class TimeSeriesRequest(BaseModel):
         if self.start_date > self.end_date:
             raise ValueError('开始日期不能晚于结束日期')
         self.symbols = _scope_symbols(self.scope, self.symbols)
+        if self.scope == 'index' and self.symbols is None:
+            raise ValueError('指数时序必须显式提供 symbols')
+        if self.scope == 'index' and self.adjust != 'none':
+            raise ValueError('指数不接受复权参数')
         if self.scope == 'convertible_bond' and self.adjust != 'none':
             raise ValueError('转债不接受复权参数')
         if self.field not in MARKET_FIELDS:
