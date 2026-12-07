@@ -95,7 +95,7 @@ def markdown_rows(text):
     return result
 
 def choice_identity(text):
-    m=re.search(r'(\d{6}\.(?:SH|SZ|BJ))',str(text or ''),re.I)
+    m=re.search(r'(\d{6}\.(?:SH|SZ|BJ|CSI))',str(text or ''),re.I)
     return m.group(1).upper() if m else None
 
 def choice_date(header):
@@ -117,7 +117,7 @@ def choice_timestamp(header):
         return s
     return None
 
-CHOICE_ROW_TABLE_COLUMNS = {'序号', '代码', '证券代码', '股票代码', '债券代码', '基金代码', '产品代码', '名称', '股票简称', '证券简称', '债券简称', '基金简称', '基金名称', '产品简称'}
+CHOICE_ROW_TABLE_COLUMNS = {'序号', '代码', '证券代码', '股票代码', '债券代码', '基金代码', '指数代码', '产品代码', '名称', '股票简称', '证券简称', '债券简称', '基金简称', '基金名称', '指数名称', '指数简称', '产品简称'}
 
 def is_choice_row_table(block):
     columns=block.get('columns') if isinstance(block,dict) else None

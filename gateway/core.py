@@ -27,7 +27,7 @@ def missing_fields(fields, data, dataset=None):
 
 class Query(BaseModel):
     dataset: Literal['daily_prices','valuations','financials','technical_indicators','basic_info','cb_basic','cb_daily','cb_clauses','etf_basic','etf_daily']
-    symbol: str = Field(pattern=r'^\d{6}\.(SH|SZ|BJ)$')
+    symbol: str = Field(pattern=r'^\d{6}\.(SH|SZ|BJ|CSI)$')
     start_date: str | None = None
     end_date: str | None = None
     date: str | None = None
@@ -54,8 +54,13 @@ class Query(BaseModel):
         for value in [self.start_date,self.end_date,self.date,self.period]:
             if value and date.fromisoformat(value).isoformat()!=value:raise ValueError('日期使用 YYYY-MM-DD')
         if self.dataset in ['daily_prices','cb_daily','etf_daily'] and (not self.start_date or not self.end_date):raise ValueError('日线需要起止日期')
+        is_index=self.symbol.endswith('.CSI')
         is_cb=(self.symbol.startswith('11') and self.symbol.endswith('.SH')) or (self.symbol.startswith('12') and self.symbol.endswith('.SZ'))
         is_etf=bool(__import__('re').fullmatch(r'(?:5[1-8]\d{4}\.SH|15\d{4}\.SZ)',self.symbol))
+        if is_index and self.dataset!='daily_prices':
+            raise ValueError('中证指数代码（.CSI）仅支持 daily_prices 日线，不能当作股票/转债/ETF 档案或财务接口')
+        if is_index and self.adjust not in (None,'none'):
+            raise ValueError('指数日线不接受复权参数')
         if is_cb and not self.dataset.startswith('cb_'):raise ValueError('可转债代码请使用 cb_basic、cb_daily 或 cb_clauses 数据类别')
         if is_etf and not self.dataset.startswith('etf_'):raise ValueError('ETF 代码请使用 etf_basic 或 etf_daily 数据类别')
         if self.dataset.startswith('cb_'):
@@ -198,11 +203,17 @@ async def query(request:Query):
     from .coverage import coverage
     from .tabular import MAX_MCP_PREVIEW_BYTES, PREVIEW_ROW_LIMIT, preview_notice, prioritize_keys, write_csv_and_describe
     data_coverage=coverage(raws,data,query=q)
-    if data_coverage['status']=='partial' or data_coverage.get('truncated') or data_coverage.get('range_mismatch'):
+    if data_coverage['status']=='partial' or data_coverage.get('truncated') or data_coverage.get('range_mismatch') or data_coverage.get('frequency_downgraded'):
         notes.append(data_coverage['note'])
+    queried_meta={}
+    if str(q.get('symbol') or '').endswith('.CSI'):
+        from .index_series import queried_identity
+        queried_meta=queried_identity(q['symbol'], data)
+        if queried_meta.get('queried_symbol'):
+            notes.append('实际查询代码 '+queried_meta['queried_symbol']+(('（'+queried_meta['actual_name']+'）') if queried_meta.get('actual_name') else ''))
     csv_cols=['symbol','date']+list(request.fields) if data else None
     csv_path,desc=write_csv_and_describe(data,folder/f'{rid}.csv',csv_cols)
-    answer={'status':'unsupported' if unsupported else 'success','requested_provider':request.provider,'alternatives':[{'dataset':'cb_basic','fields':['call_clause','put_clause','reset_clause'],'description':'当前合同条款原文（非历史公告）','provider':'auto'}] if unsupported else [],'coverage':data_coverage,'id':rid,'dataset':q['dataset'],'provider':contributors[0] if len(contributors)==1 else ('mixed' if contributors else None),'providers':contributors,'upstream':' + '.join(upstreams),'query':q,'fetched_at':now(),'elapsed_seconds':round(time.monotonic()-start,2),'row_count':len(data),'csv_path':csv_path,'data':data[:100],'field_sources':provenance[:100],'missing_fields':missing,'complete':not missing and data_coverage['status']!='partial','fields':{f:{'label':FIELDS[q['dataset']][f],'unit':UNITS[q['dataset']][f],'source_definitions':source_definitions(q['dataset'],f,contributors),**{k:v for k,v in dictionary_fields(q['dataset'])[f].items() if k in ['data_type','group','record_schema']}} for f in request.fields},'notes':notes,'attempts':attempts,'raw_path':str(folder/f'{rid}.raw.json'),'data_path':str(folder/f'{rid}.json'),'download_url':f'/api/results/{rid}/csv','raw_url':f'/api/results/{rid}/raw'}
+    answer={'status':'unsupported' if unsupported else 'success','requested_provider':request.provider,'alternatives':[{'dataset':'cb_basic','fields':['call_clause','put_clause','reset_clause'],'description':'当前合同条款原文（非历史公告）','provider':'auto'}] if unsupported else [],'coverage':data_coverage,'id':rid,'dataset':q['dataset'],'provider':contributors[0] if len(contributors)==1 else ('mixed' if contributors else None),'providers':contributors,'upstream':' + '.join(upstreams),'query':q,'fetched_at':now(),'elapsed_seconds':round(time.monotonic()-start,2),'row_count':len(data),'csv_path':csv_path,'data':data[:100],'field_sources':provenance[:100],'missing_fields':missing,'complete':not missing and data_coverage['status']!='partial','fields':{f:{'label':FIELDS[q['dataset']][f],'unit':UNITS[q['dataset']][f],'source_definitions':source_definitions(q['dataset'],f,contributors),**{k:v for k,v in dictionary_fields(q['dataset'])[f].items() if k in ['data_type','group','record_schema']}} for f in request.fields},'notes':notes,'attempts':attempts,'raw_path':str(folder/f'{rid}.raw.json'),'data_path':str(folder/f'{rid}.json'),'download_url':f'/api/results/{rid}/csv','raw_url':f'/api/results/{rid}/raw',**{k:v for k,v in queried_meta.items() if v}}
     config.write_json(folder/f'{rid}.json',config.redact({**answer,'data':data,'field_sources':provenance}))
     redacted=config.redact(answer)
     if len(data)>PREVIEW_ROW_LIMIT or len(json.dumps(redacted,ensure_ascii=False,default=str).encode('utf-8'))>MAX_MCP_PREVIEW_BYTES+8000:

@@ -3,6 +3,8 @@ import json
 import re
 from datetime import date
 
+from .index_series import infer_series_frequency, row_date
+
 
 def _walk_hints(raw, hints):
     if isinstance(raw, dict):
@@ -14,18 +16,39 @@ def _walk_hints(raw, hints):
                 for block in extra['auxiliary_blocks']:
                     if block not in blocks:
                         blocks.append(block)
-        for value in raw.values():
+            if extra.get('failed_windows'):
+                failed=hints.setdefault('failed_windows', [])
+                for block in extra['failed_windows']:
+                    if block not in failed:
+                        failed.append(block)
+        elif raw.get('error') and (raw.get('symbols') or raw.get('start_date')):
+            failed=hints.setdefault('failed_windows', [])
+            attempt={'status':'error','error':raw.get('error')}
+            if raw.get('symbols'):
+                attempt['symbols']=raw['symbols']
+            if raw.get('start_date'):
+                attempt['start_date']=raw['start_date']
+                attempt['end_date']=raw.get('end_date')
+            if attempt not in failed:
+                failed.append(attempt)
+        for key, value in raw.items():
+            if key == '_coverage_hints':
+                continue
             _walk_hints(value, hints)
     elif isinstance(raw, list):
         for value in raw:
             _walk_hints(value, hints)
 
 
+def _looks_like_row_cap(n):
+    return n in (100, 200)
+
+
 def coverage(raw, data, query=None):
     text=json.dumps(raw,ensure_ascii=False)
     partial=bool(re.search(r'以下为部分数据|仅[展示返回]+前\s*\d+|部分数据展示|数据已截断',text))
     counts=[int(n) for n in re.findall(r'(?:找到|共计|共)\s*(\d+)\s*条数据',text)]
-    days=sorted({row['date'] for row in data if row.get('date')})
+    days=sorted({d for row in data if isinstance(row, dict) and (d:=row_date(row))})
     result={'status':'partial' if partial else 'not_verified','source_reported_rows':max(counts) if counts else None,
             'returned_rows':len(data),'returned_dates':len(days),'first_date':days[0] if days else None,'last_date':days[-1] if days else None,
             'note':'上游明确只展示部分数据；当前结果不是完整时间序列。' if partial else '未校验完整交易日覆盖；取法成功不代表数据已取全。'}
@@ -49,27 +72,80 @@ def coverage(raw, data, query=None):
     for key in ('failed_windows','empty_windows','split_attempts'):
         if hints.get(key):
             result[key]=hints[key]
-    truncated=bool(hints.get('truncated') or partial)
-    wind_cb=(query or {}).get('dataset')=='cb_daily' and (query or {}).get('provider')=='wind'
-    if not truncated and wind_cb and len(data)>=100 and end and result['last_date']:
-        if (date.fromisoformat(end)-date.fromisoformat(result['last_date'])).days>7:
+    if hints.get('identity_conflict'):
+        result['identity_conflict']=hints['identity_conflict']
+        result['status']='partial'
+        note=hints['identity_conflict'].get('note') if isinstance(hints['identity_conflict'], dict) else None
+        if note:
+            result['note']=(result['note']+' '+note).strip()
+    if hints.get('cloned_base_row_dropped') or (isinstance(hints.get('cloned_base_row_dropped'), dict)):
+        meta=hints['cloned_base_row_dropped'] if isinstance(hints.get('cloned_base_row_dropped'), dict) else hints
+        result['cloned_base_row_dropped']=True
+        if meta.get('dropped_date'):
+            result['dropped_cloned_first_date']=meta.get('dropped_date')
+        if meta.get('note'):
+            result['note']=(result['note']+' '+meta['note']).strip()
+    truncated=bool(hints.get('truncated') or partial or hints.get('failed_windows'))
+    cap_hit=bool(hints.get('upstream_row_limit') is not None)
+    if not truncated and start and end and result['last_date'] and data:
+        end_gap=(date.fromisoformat(end)-date.fromisoformat(result['last_date'])).days
+        span=(date.fromisoformat(end)-date.fromisoformat(start)).days+1
+        expected=max(1, int(span*5/7))
+        short=span>60 and len(data)<expected*0.35 and len(data)>=50
+        cut=end_gap>30
+        cap_shaped=_looks_like_row_cap(len(data))
+        if cut and (short or cap_shaped):
             truncated=True
+            cap_hit=cap_hit or cap_shaped
     if truncated:
         result['truncated']=True
         result['status']='partial'
-        if hints.get('upstream_row_limit') is not None:
-            result['upstream_row_limit']=hints['upstream_row_limit']
+        if cap_hit and not hints.get('failed_windows'):
+            result['upstream_row_limit']=hints.get('upstream_row_limit')
+            if result['upstream_row_limit'] is None and _looks_like_row_cap(len(data)):
+                result['upstream_row_limit']=len(data)
         if hints.get('failed_windows'):
             result['note']='部分拆分窗口取数失败，已保留其余结果；当前结果不是完整时间序列。'
         else:
             result['note']='上游结果被截断或只展示部分数据；当前结果不是完整时间序列。'
+        if start and end:
+            result.setdefault('requested_range', {'start_date':start,'end_date':end})
+            result.setdefault('actual_range', {'start_date':result['first_date'],'end_date':result['last_date']})
     elif hints.get('truncated') is False:
         result['truncated']=False
+    observed=infer_series_frequency(data) if data else None
+    requested_freq=(query or {}).get('frequency') or 'daily'
+    if observed:
+        result['observed_frequency']=observed
+        if requested_freq=='daily' and observed!='daily':
+            result['frequency_downgraded']=True
+            result['status']='partial'
+            result['note']=(result['note']+f' 请求日频，实际上游返回 {observed}，不能当作完整日线序列。').strip()
     if query:
         requested=list(query.get('fields') or [])
-        empty=[field for field in requested if not data or all(row.get(field) is None for row in data)]
+        empty=[field for field in requested if not data or all(not _row_has_field(row, field) for row in data)]
         result['empty_requested_fields']=empty
         key_empty=sorted({'close','conversion_value','conversion_price','outstanding'} & set(empty))
-        if query.get('dataset')=='cb_daily' and key_empty and data:
-            result['note']=(result['note']+' 请求的 '+', '.join(key_empty)+' 仍为空，不能视为已取到日度价格/平价/余额/转股价。').strip()
+        if key_empty and data:
+            if query.get('dataset')=='cb_daily':
+                result['note']=(result['note']+' 请求的 '+', '.join(key_empty)+' 仍为空，不能视为已取到日度价格/平价/余额/转股价。').strip()
+            elif 'close' in key_empty:
+                result['note']=(result['note']+' 请求的 close 仍为空，不能视为已取到日度收盘价。').strip()
+                result['status']='partial'
     return result
+
+
+def _row_has_field(row, field):
+    if not isinstance(row, dict):
+        return False
+    if row.get(field) is not None:
+        return True
+    if field != 'close':
+        return False
+    for key, val in row.items():
+        if val in (None, ''):
+            continue
+        compact=re.sub(r'\s+', '', str(key))
+        if compact in {'收盘', 'close', 'CLOSE', 'Close'} or '收盘价' in compact:
+            return True
+    return False

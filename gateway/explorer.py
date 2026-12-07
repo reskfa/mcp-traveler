@@ -28,7 +28,21 @@ from .generic_data import (
     relevance,
     runnable,
 )
-from .market_provider import is_cb_symbol, is_etf_symbol, normalize_symbol
+from .index_series import (
+    align_index_identities,
+    drop_cloned_index_base_row,
+    looks_like_price_request,
+    queried_identity,
+)
+from .market_provider import (
+    IDENTITY_COLUMNS,
+    INDEX_SYMBOL_RE,
+    STOCK_SYMBOL_RE,
+    is_cb_symbol,
+    is_etf_symbol,
+    is_index_symbol,
+    normalize_symbol,
+)
 from .panel import PANEL_DEFAULT_ROUTE
 from .parsing import normalize_exploration_rows, tables
 from .sdk_catalog import (
@@ -40,7 +54,7 @@ from .sdk_catalog import (
 )
 from .tabular import describe_rows, preview_notice, write_csv_and_describe
 
-Scope = Literal['stock', 'convertible_bond', 'etf']
+Scope = Literal['stock', 'convertible_bond', 'etf', 'index']
 
 
 def _iso(value):
@@ -57,21 +71,39 @@ def _normalize_explore_symbol(raw: str) -> str:
     s = str(raw or '').strip().upper()
     if re.fullmatch(r'\d{6}\.OF', s):
         return s
+    if re.fullmatch(INDEX_SYMBOL_RE, s):
+        norm = normalize_symbol(s)
+        if norm != s:
+            raise ValueError(f'证券代码格式不正确：{raw}')
+        return s
     norm = normalize_symbol(s)
-    if not norm or not re.fullmatch(r'\d{6}\.(?:SH|SZ|BJ)', norm):
+    if not norm or not re.fullmatch(STOCK_SYMBOL_RE, norm):
         raise ValueError(f'证券代码格式不正确：{raw}')
+    if s.endswith('.CSI') or ('.CSI' in s and not re.fullmatch(STOCK_SYMBOL_RE, s)):
+        raise ValueError(f'证券代码格式不正确：{raw}；中证指数请保留 .CSI，不要改写成 SH/SZ/BJ')
     return norm
 
 
 def _infer_scope(symbol: str | None, symbols: list[str] | None, scope: Scope | None) -> Scope:
     sample = symbol or (symbols[0] if symbols else None)
     if sample:
-        if is_cb_symbol(sample):
-            inferred: Scope = 'convertible_bond'
+        if is_index_symbol(sample):
+            inferred: Scope = 'index'
+        elif is_cb_symbol(sample):
+            inferred = 'convertible_bond'
         elif _is_fund_like(sample):
             inferred = 'etf'
         else:
             inferred = 'stock'
+        if symbols:
+            kinds = {
+                'index' if is_index_symbol(s) else
+                'convertible_bond' if is_cb_symbol(s) else
+                'etf' if _is_fund_like(s) else 'stock'
+                for s in symbols
+            }
+            if len(kinds) > 1:
+                raise ValueError('同一请求不能混用指数、股票、转债或 ETF 代码；请拆开查询')
         if scope and scope != inferred:
             raise ValueError(f'证券代码 {sample} 与 scope={scope} 不一致')
         return inferred
@@ -194,11 +226,14 @@ def _resolve_route(c: dict, req: ExploreFieldRequest) -> list[str]:
 
 
 def _build_mcp_prompt(req: ExploreFieldRequest, provider: str = '') -> str:
-    market = {'stock': 'A股', 'convertible_bond': '可转债', 'etf': 'ETF基金'}[req.scope]
+    market = {'stock': 'A股', 'convertible_bond': '可转债', 'etf': 'ETF基金', 'index': '中证指数'}[req.scope]
     mode = _query_mode(req)
     def fmt_sym(s: str) -> str:
-        # TDX NLP tools expect 6-digit codes without .SH/.SZ/.BJ suffix
-        return s.split('.')[0] if provider == 'tdx' else s
+        # TDX NLP tools expect 6-digit codes without .SH/.SZ/.BJ suffix.
+        # Never strip .CSI: that suffix is what distinguishes 000922.CSI from 000922.SZ.
+        if provider == 'tdx' and not is_index_symbol(s):
+            return s.split('.')[0]
+        return s
     if mode == 'single':
         entity = f'{market} {fmt_sym(req.symbol)}'
     elif mode == 'batch':
@@ -214,15 +249,20 @@ def _build_mcp_prompt(req: ExploreFieldRequest, provider: str = '') -> str:
         when = f'{req.date}'
     else:
         when = '最新可用日期或最新报告期'
+    suffix_note = (
+        '证券代码必须保留原始后缀（如 000922.CSI），不要改写成 .SH/.SZ/.BJ，也不要把指数和同码股票混在一张表。'
+        if req.scope == 'index' else ''
+    )
     return (
         f'查询{entity}，{when}的{req.request}。'
         '返回结构化数据表，每行包含证券代码、实际日期/报告期及指标数值与单位，保留原始口径说明；'
+        f'{suffix_note}'
         '无法提供请留空，不要编造。'
     )
 
 
 def _pick_mcp_tool(provider: str, req: ExploreFieldRequest, tools: list[dict]) -> dict | None:
-    market_hint = {'convertible_bond': 'convertible_bond', 'etf': 'etf', 'stock': 'equity'}[req.scope]
+    market_hint = {'convertible_bond': 'convertible_bond', 'etf': 'etf', 'stock': 'equity', 'index': 'index'}[req.scope]
     mode = _query_mode(req)
     scored = []
     for t in tools:
@@ -260,6 +300,11 @@ def _pick_mcp_tool(provider: str, req: ExploreFieldRequest, tools: list[dict]) -
                 score = 0
             elif re.search(r'mx_fund_finance_data|fund|基金|etf|tdx_indicator_select|get_security_indicators', name + ' ' + t.get('description', ''), re.I):
                 score += 50
+        elif market_hint == 'index':
+            if re.search(r'mx_(?:bond|hk|us|fund|macro)_', name, re.I):
+                score = 0
+            elif re.search(r'index|指数|kline|行情|get_stock_fundamentals|get_security_indicators|mx_ashare_finance_data', name + ' ' + t.get('description', ''), re.I):
+                score += 50
         elif market_hint == 'equity':
             if re.search(r'mx_(?:bond|hk|us|fund|macro)_', name, re.I):
                 score = 0
@@ -278,7 +323,7 @@ def _build_mcp_args(tool: dict, req: ExploreFieldRequest, provider: str = '') ->
     args = {nl_key: _build_mcp_prompt(req, provider=provider)}
     if 'rang' in props:
         args['rang'] = 'JJ' if req.scope == 'etf' else 'AG'
-    market_val = {'convertible_bond': '债券', 'etf': '基金', 'stock': 'A股'}[req.scope]
+    market_val = {'convertible_bond': '债券', 'etf': '基金', 'stock': 'A股', 'index': '指数'}[req.scope]
     if 'market' in props:
         enum_vals = props['market'].get('enum') or []
         if enum_vals:
@@ -286,6 +331,8 @@ def _build_mcp_args(tool: dict, req: ExploreFieldRequest, provider: str = '') ->
                 args['market'] = '债券' if '债券' in enum_vals else enum_vals[0]
             elif req.scope == 'etf':
                 args['market'] = '基金' if '基金' in enum_vals else enum_vals[0]
+            elif req.scope == 'index':
+                args['market'] = '指数' if '指数' in enum_vals else ('A股' if 'A股' in enum_vals else enum_vals[0])
             else:
                 args['market'] = 'A股' if 'A股' in enum_vals else ('股票' if '股票' in enum_vals else enum_vals[0])
         else:
@@ -314,6 +361,43 @@ def _summarize_rows(rows: list[dict], units_map: dict | None = None, preview_lim
         'units': units_map or {},
         'preview': rows[:preview_limit],
     }
+
+
+def _coverage_query(req: ExploreFieldRequest, provider: str) -> dict:
+    fields = ['close'] if looks_like_price_request(req.request) else []
+    return {
+        'start_date': req.start_date,
+        'end_date': req.end_date,
+        'provider': provider,
+        'frequency': 'daily',
+        'fields': fields,
+        'dataset': 'daily_prices' if req.scope in {'stock', 'index'} else None,
+    }
+
+
+def _apply_index_row_guards(req: ExploreFieldRequest, rows: list[dict], raw):
+    hints = {}
+    requested = req.symbol or (req.symbols[0] if req.symbols and len(req.symbols) == 1 else None)
+    if requested and is_index_symbol(requested):
+        rows, conflict = align_index_identities(rows, requested)
+        if conflict:
+            hints['identity_conflict'] = conflict
+            if not rows:
+                hints['identity_unresolved'] = True
+        rows, clone_meta = drop_cloned_index_base_row(rows)
+        if clone_meta:
+            hints.update(clone_meta)
+    identity = queried_identity(requested, rows) if requested else None
+    if hints:
+        if isinstance(raw, dict):
+            merged = dict(raw.get('_coverage_hints') or {})
+            merged.update(hints)
+            raw = {**raw, '_coverage_hints': merged}
+        elif isinstance(raw, list):
+            raw = list(raw) + [{'_coverage_hints': hints}]
+        else:
+            raw = [{'_coverage_hints': hints}]
+    return rows, raw, hints, identity
 
 
 def _detect_market_truncation(req: ExploreFieldRequest, desc: dict, cov_status: str) -> tuple[bool, str | None]:
@@ -398,7 +482,7 @@ def _save_choice_cache(tool_name: str, req: ExploreFieldRequest, new_rows: list[
         sym = _symbol_of_row(row)
         if not sym:
             continue
-        code = _code6(sym) or sym
+        code = normalize_symbol(sym) or str(sym).upper()
         grouped.setdefault(code, []).append(row)
     if not grouped:
         return
@@ -418,7 +502,7 @@ def _save_choice_cache(tool_name: str, req: ExploreFieldRequest, new_rows: list[
 
 
 def _symbol_of_row(row: dict) -> str | None:
-    for key in ('证券代码', 'symbol', 'ts_code', 'code', '基金代码'):
+    for key in IDENTITY_COLUMNS:
         val = row.get(key)
         if val:
             return str(val).upper()
@@ -453,9 +537,19 @@ def _rows_from_raw(raw) -> tuple[list[dict], dict]:
 
 
 def _missing_symbols(requested: list[str], rows: list[dict]) -> list[str]:
-    got = {_code6(_symbol_of_row(r)) for r in rows}
+    got = {normalize_symbol(_symbol_of_row(r)) or _code6(_symbol_of_row(r)) for r in rows}
     got.discard(None)
-    return [s for s in requested if _code6(s) not in got]
+    missing = []
+    for s in requested:
+        ns = normalize_symbol(s) or s
+        if ns in got:
+            continue
+        code = _code6(s)
+        same_code = [g for g in got if g and _code6(g) == code]
+        if same_code:
+            continue
+        missing.append(s)
+    return missing
 
 
 def _finalize_explore_rows(rows: list[dict], units: dict | None = None) -> tuple[list[dict], dict, list[str]]:
@@ -493,7 +587,7 @@ async def _choice_collect(provider: str, tool: dict, req: ExploreFieldRequest, t
         units.update(cached['units'])
     uncached_symbols: list[str] = []
     for sym in symbols:
-        c6 = _code6(sym) or sym.upper()
+        c6 = normalize_symbol(sym) or str(sym).upper()
         hit = cached_by_sym.get(c6)
         if hit:
             rows.extend(dict(r) for r in hit)
@@ -636,7 +730,7 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             hit_rows = None
             if provider == 'choice' and single_sym:
                 cached = _load_choice_cache(tool['name'], req)
-                c6 = _code6(single_sym) or single_sym.upper()
+                c6 = normalize_symbol(single_sym) or str(single_sym).upper()
                 if (cached.get('by_symbol') or {}).get(c6):
                     hit_rows = [dict(r) for r in cached['by_symbol'][c6]]
                     units = dict(cached.get('units') or {})
@@ -657,8 +751,11 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             if req.symbols:
                 missing_symbols = _missing_symbols(req.symbols, rows)
         rows, units, missing_mv = _finalize_explore_rows(rows, units)
+        rows, raw, index_hints, identity = _apply_index_row_guards(req, rows, raw)
         from .coverage import coverage
-        cov = coverage(raw, rows)
+        cov = coverage(raw, rows, query=_coverage_query(req, provider))
+        if index_hints.get('identity_conflict'):
+            cov['identity_conflict'] = index_hints['identity_conflict']
         core.record(provider, bool(rows))
         summary = _summarize_rows(rows, units, preview_limit=10)
         csv_path = None
@@ -666,6 +763,9 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         if rows:
             csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/explorations' / f'{exp_id}_{provider}.csv', summary['columns'])
         truncated, trunc_warn = _detect_market_truncation(req, desc, cov.get('status', ''))
+        if cov.get('truncated'):
+            truncated = True
+            trunc_warn = trunc_warn or cov.get('note')
         requested_n = len(req.symbols) if req.symbols else None
         returned_n = desc.get('unique_symbols') or 0
         coverage_info = {
@@ -688,10 +788,13 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 f'东方财富妙想单次约 {CHOICE_OUTPUT_ROW_BUDGET} 行。全市场请用 symbols 分批'
                 f'（建议每批 {_choice_chunk_size(req)} 只），网关不对未给代码的全市场请求自动拆成上千次调用。'
             )
+        status = 'ok' if rows else 'empty'
+        if index_hints.get('identity_unresolved'):
+            status = 'identity_conflict'
         entry = {
             'provider': provider,
             'kind': 'mcp',
-            'status': 'ok' if rows else 'empty',
+            'status': status,
             'tool': tool['name'],
             'available_tools': available_tools[:10],
             'elapsed_seconds': round(time.monotonic() - tick, 2),
@@ -702,6 +805,10 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             'coverage': coverage_info,
             'amount_unit': '元' if any(v == '元' for v in (units or {}).values()) else None,
         }
+        if identity:
+            entry.update({k: v for k, v in identity.items() if v})
+        if index_hints.get('identity_conflict'):
+            entry['identity_conflict'] = index_hints['identity_conflict']
         if trunc_warn:
             entry['truncation_warning'] = trunc_warn
         if missing_symbols:
@@ -777,16 +884,25 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
     try:
         res = await core.invoke(provider, {'sdk_probe': {'api_name': top['api_name'], 'kwargs': kwargs}}, timeout)
         rows = res.get('rows') or []
+        raw = {'rows': rows, 'api_name': top['api_name'], 'kwargs': kwargs}
+        rows, raw, index_hints, identity = _apply_index_row_guards(req, rows, raw)
+        from .coverage import coverage
+        cov = coverage(raw, rows, query=_coverage_query(req, provider))
+        if index_hints.get('identity_conflict'):
+            cov['identity_conflict'] = index_hints['identity_conflict']
         core.record(provider, True)
         summary = _summarize_rows(rows, preview_limit=10)
         csv_path = None
         desc = describe_rows(rows, summary['columns'])
         if rows:
             csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/explorations' / f'{exp_id}_{provider}.csv', summary['columns'])
+        status = 'ok' if rows else 'empty'
+        if index_hints.get('identity_unresolved'):
+            status = 'identity_conflict'
         entry = {
             'provider': provider,
             'kind': 'sdk',
-            'status': 'ok' if rows else 'empty',
+            'status': status,
             'tool': top['api_name'],
             'sdk_kwargs': kwargs,
             'candidate_apis': compact_candidates,
@@ -794,8 +910,15 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             **summary,
             'describe': desc,
             'csv_path': csv_path,
-            'truncated': False,
+            'truncated': bool(cov.get('truncated')),
+            'coverage': cov,
         }
+        if identity:
+            entry.update({k: v for k, v in identity.items() if v})
+        if index_hints.get('identity_conflict'):
+            entry['identity_conflict'] = index_hints['identity_conflict']
+        if cov.get('truncated') and cov.get('note'):
+            entry['truncation_warning'] = cov['note']
         if len(rows) > len(summary['preview']):
             entry['preview_notice'] = preview_notice(len(summary['preview']), len(rows), csv_path)
         if not rows:
@@ -803,7 +926,7 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 f'{provider} {top["api_name"]} 返回 0 行（status=empty），不视为成功取数；'
                 '若为 Tushare 请检查权限、积分或 Token，并查看上游原始 msg。'
             )
-        return entry, {'provider': provider, 'api_name': top['api_name'], 'kwargs': kwargs, 'row_count': len(rows), 'csv_path': csv_path}
+        return entry, {'provider': provider, 'api_name': top['api_name'], 'kwargs': kwargs, 'row_count': len(rows), 'csv_path': csv_path, 'raw': raw}
     except Exception as exc:
         msg = config.redact(str(exc).strip() or f'{type(exc).__name__}: SDK 调用失败')
         core.record(provider, False, msg)

@@ -28,51 +28,114 @@ CAPABILITIES = {
 }
 
 MARKET_FIELDS = ('open', 'high', 'low', 'close', 'volume', 'amount', 'turnover_rate', 'pre_close', 'pct_change')
-IDENTITY_COLUMNS = ('symbol', 'ts_code', 'code', 'security_code', '证券代码', '股票代码', '债券代码', '基金代码', '代码', 'Wind代码')
+IDENTITY_COLUMNS = ('symbol', 'ts_code', 'code', 'security_code', '证券代码', '股票代码', '债券代码', '基金代码', '指数代码', '代码', 'Wind代码')
 DATE_COLUMNS = ('date', 'trade_date', '日期', '交易日期', '数据日期')
 SOURCE_COLUMNS = {
     'open': ('open',), 'high': ('high',), 'low': ('low',), 'close': ('close',),
     'pre_close': ('pre_close',), 'pct_change': ('pct_chg',), 'volume': ('vol',), 'amount': ('amount',),
 }
+_EXCHANGE_ALIASES = {'XSHG': 'SH', 'XSHE': 'SZ', 'XBSE': 'BJ'}
+_EQUITY_MARKETS = {'SH', 'SZ', 'BJ'}
+_INDEX_MARKETS = {'CSI'}
+_KNOWN_MARKETS = _EQUITY_MARKETS | _INDEX_MARKETS | set(_EXCHANGE_ALIASES)
+STOCK_SYMBOL_RE = r'\d{6}\.(?:SH|SZ|BJ)'
+INDEX_SYMBOL_RE = r'\d{6}\.CSI'
+SECURITY_SYMBOL_RE = r'\d{6}\.(?:SH|SZ|BJ|CSI)'
 
 
 class MarketUnsupported(RuntimeError):
     pass
 
 
+def is_index_symbol(symbol):
+    return bool(re.fullmatch(INDEX_SYMBOL_RE, str(symbol or '').upper()))
+
+
+def coerce_symbol_to_requested(value, requested_symbols=None):
+    """Honor an explicit suffix; only fill a suffix from the request when the 6-digit code is unique.
+
+    A CSI request may arrive from vendors as SH000922 / 000922.SH; that is rewritten
+    back to the requested .CSI code. 000922.SZ is never treated as the CSI index.
+    """
+    from .index_series import index_vendor_aliases
+    text = str(value or '').strip().upper()
+    explicit = re.search(r'(\d{6})\.(CSI|SH|SZ|BJ|XSHG|XSHE|XBSE)\b', text)
+    matches = []
+    code = None
+    if explicit:
+        code = explicit.group(1)
+        matches = [s for s in (requested_symbols or []) if str(s).split('.')[0] == code]
+        sym = normalize_symbol(explicit.group(0))
+        if len(matches) == 1 and is_index_symbol(matches[0]) and sym in index_vendor_aliases(matches[0]):
+            return matches[0]
+        return sym
+    code_match = re.search(r'(\d{6})', text)
+    if not code_match:
+        return normalize_symbol(value)
+    code = code_match.group(1)
+    matches = [s for s in (requested_symbols or []) if str(s).split('.')[0] == code]
+    if len(matches) == 1:
+        return normalize_symbol(matches[0]) or matches[0]
+    return normalize_symbol(value)
+
+
+def infer_equity_market(code):
+    """Heuristic SH/SZ/BJ for suffix-less 6-digit stock/CB/ETF codes. Never used for .CSI."""
+    if code.startswith('11'):
+        return 'SH'
+    if code.startswith('12'):
+        return 'SZ'
+    if code.startswith(('4', '8', '92')):
+        return 'BJ'
+    if code.startswith(('5', '6', '9')):
+        return 'SH'
+    return 'SZ'
+
+
 def normalize_symbol(value):
+    """Keep an explicit market suffix, including .CSI.
+
+    `.CSI` is never rewritten to SH/SZ/BJ. Unknown suffixes are not invented into
+    an exchange. Suffix-less 6-digit codes still use the stock/CB/ETF heuristic.
+    """
     if value is None:
         return None
     text = str(value).strip().upper()
     if re.fullmatch(r'[A-Z]\d{6}\.(?:SH|SZ|BJ)', text):
         return text
-    match = re.search(r'(\d{6})(?:\.(SH|SZ|BJ|XSHG|XSHE|XBSE))?', text)
-    if not match:
-        match = re.search(r'(SH|SZ|BJ)(\d{6})', text)
-        if match:
-            code, market = match[2], match[1]
-        else:
-            return None
-    else:
+    unknown = re.search(r'(\d{6})\.([A-Z]{1,5})\b', text)
+    if unknown and unknown[2] not in _KNOWN_MARKETS:
+        return None
+    match = re.search(r'(\d{6})\.(CSI|SH|SZ|BJ|XSHG|XSHE|XBSE)\b', text)
+    if match:
         code, market = match[1], match[2]
-    market = {'XSHG': 'SH', 'XSHE': 'SZ', 'XBSE': 'BJ'}.get(market, market)
-    if not market:
-        if code.startswith('11'):
-            market = 'SH'
-        elif code.startswith('12'):
-            market = 'SZ'
-        elif code.startswith(('4', '8', '92')):
-            market = 'BJ'
-        elif code.startswith(('5', '6', '9')):
-            market = 'SH'
-        else:
-            market = 'SZ'
-    return f'{code}.{market}'
+        market = _EXCHANGE_ALIASES.get(market, market)
+        return f'{code}.{market}'
+    match = re.search(r'(SH|SZ|BJ)(\d{6})', text)
+    if match:
+        return f'{match[2]}.{match[1]}'
+    match = re.search(r'(\d{6})', text)
+    if not match:
+        return None
+    code = match[1]
+    return f'{code}.{infer_equity_market(code)}'
 
 
 def symbol_for_row(row):
     symbols = {symbol for column in IDENTITY_COLUMNS if (symbol := normalize_symbol(row.get(column)))}
     return next(iter(symbols)) if len(symbols) == 1 else None
+
+
+def resolve_row_symbol(row, requested_symbols=None):
+    """Honor an explicit suffix on the row; fill from the request only when the 6-digit code is unique."""
+    requested = list(requested_symbols or [])
+    for column in IDENTITY_COLUMNS:
+        if row.get(column) in (None, ''):
+            continue
+        coerced = coerce_symbol_to_requested(row.get(column), requested)
+        if coerced:
+            return coerced
+    return symbol_for_row(row)
 
 
 def is_cb_symbol(symbol):
@@ -88,7 +151,9 @@ def symbol_matches_scope(symbol, scope):
         return is_cb_symbol(symbol)
     if scope == 'etf':
         return is_etf_symbol(symbol)
-    return not is_cb_symbol(symbol) and not is_etf_symbol(symbol)
+    if scope == 'index':
+        return is_index_symbol(symbol)
+    return not is_cb_symbol(symbol) and not is_etf_symbol(symbol) and not is_index_symbol(symbol)
 
 
 def _result(data, raw, strategy, complete=True, **extra):
@@ -539,7 +604,7 @@ def _is_choice_factor_key(key, adjust):
 
 
 def _choice_question(scope, call):
-    market = {'stock': 'A股', 'convertible_bond': '可转债', 'etf': 'ETF基金'}[scope]
+    market = {'stock': 'A股', 'convertible_bond': '可转债', 'etf': 'ETF基金', 'index': '中证指数'}[scope]
     symbols = call.get('symbols')
     entity = '全部' + market if not symbols else market + '证券' + '、'.join(symbols)
     labels = {'open': '开盘价', 'high': '最高价', 'low': '最低价', 'close': '收盘价', 'volume': '成交量',
@@ -556,10 +621,10 @@ def _choice_question(scope, call):
 
 
 def _choice_daily(remote, scope, call):
-    tool = {'stock': 'mx_ashare_finance_data', 'convertible_bond': 'mx_bond_finance_data', 'etf': 'mx_fund_finance_data'}[scope]
+    tool = {'stock': 'mx_ashare_finance_data', 'convertible_bond': 'mx_bond_finance_data', 'etf': 'mx_fund_finance_data', 'index': 'mx_ashare_finance_data'}[scope]
     raw = remote.call(tool, {'query': _choice_question(scope, call)})
     skipped = 0
-    dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily'}[scope]
+    dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily', 'index': 'daily_prices'}[scope]
     expected_dates = sorted(call.get('trade_dates') or ([call['start_date']] if call.get('start_date') == call.get('end_date') else []))
     default_date = expected_dates[0] if len(expected_dates) == 1 else None
     requested_fields = list(call['fields'])
@@ -593,10 +658,11 @@ def _choice_daily(remote, scope, call):
             if not (isinstance(cols, list) and isinstance(items, list) and cols and items):
                 continue
             header0 = str(cols[0]).strip()
-            header0_sym = normalize_symbol(header0)
+            requested_syms = call.get('symbols') or []
+            header0_sym = coerce_symbol_to_requested(header0, requested_syms)
             header0_date = norm_date(re.sub(r'[（(]日[）)]$', '', header0))
-            col_syms = [normalize_symbol(h) for h in cols[1:]]
-            item_syms = [normalize_symbol(it[0]) if isinstance(it, list) and it else None for it in items]
+            col_syms = [coerce_symbol_to_requested(h, requested_syms) for h in cols[1:]]
+            item_syms = [coerce_symbol_to_requested(it[0], requested_syms) if isinstance(it, list) and it else None for it in items]
             col_dates = [norm_date(re.sub(r'[（(]日[）)]$', '', str(h).strip())) for h in cols[1:]]
 
             if header0_sym and any(col_dates):
@@ -636,7 +702,7 @@ def _choice_daily(remote, scope, call):
                 for it in items:
                     if not isinstance(it, list) or not it:
                         continue
-                    sym = normalize_symbol(it[0])
+                    sym = coerce_symbol_to_requested(it[0], requested_syms)
                     if not sym or not symbol_matches_scope(sym, scope):
                         skipped += 1
                         continue
@@ -653,8 +719,9 @@ def _choice_daily(remote, scope, call):
 
     if not matrix_parsed:
         table = tables(raw)
+        requested_syms = call.get('symbols') or []
         for source, units in table:
-            symbol = symbol_for_row(source)
+            symbol = resolve_row_symbol(source, requested_syms)
             actual = next((d for key in DATE_COLUMNS if (d := norm_date(source.get(key)))), None) or default_date
             if not symbol or not symbol_matches_scope(symbol, scope) or not actual:
                 skipped += 1
@@ -1167,18 +1234,22 @@ def _normalize_search_text(text):
 
 def _is_code_query(query):
     clean = _normalize_search_text(query)
-    return bool(re.fullmatch(r'(?:[A-Z])?\d{3,6}(?:\.(?:SH|SZ|BJ))?', clean))
+    return bool(re.fullmatch(r'(?:[A-Z])?\d{3,6}(?:\.(?:SH|SZ|BJ|CSI))?', clean))
 
 
 def _filter_search_candidates(rows, query, scope, limit):
     q_norm = _normalize_search_text(query)
-    q_digits = re.sub(r'\.(?:SH|SZ|BJ)$', '', q_norm)
+    q_digits = re.sub(r'\.(?:SH|SZ|BJ|CSI)$', '', q_norm)
     dedup = {}
     for row in rows:
         symbol = normalize_symbol(row.get('symbol'))
         if not symbol:
             continue
-        row_scope = 'convertible_bond' if is_cb_symbol(symbol) else ('etf' if is_etf_symbol(symbol) else 'stock')
+        row_scope = (
+            'convertible_bond' if is_cb_symbol(symbol) else
+            'etf' if is_etf_symbol(symbol) else
+            'index' if is_index_symbol(symbol) else 'stock'
+        )
         if scope != 'all' and row_scope != scope:
             continue
         name = (row.get('name') or '').strip() or None
@@ -1488,7 +1559,7 @@ def _scalar_daily(name, scope, call, sdk=None, remote=None):
     symbols = call.get('symbols') or []
     if len(symbols) != 1:
         raise MarketUnsupported(f'{name}仅支持逐券历史降级')
-    dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily'}[scope]
+    dataset = {'stock': 'daily_prices', 'convertible_bond': 'cb_daily', 'etf': 'etf_daily', 'index': 'daily_prices'}[scope]
     supported = [field for field in call['fields'] if field in FIELDS[dataset]]
     if not supported:
         supported = ['close']
@@ -1513,6 +1584,8 @@ def fetch(name, p, key, call):
         if operation == 'calendar':
             return _tushare_calendar(sdk, call)
         if operation == 'daily':
+            if scope == 'index':
+                return _scalar_daily(name, scope, call, sdk=sdk)
             return _tushare_daily(sdk, scope, call)
     if name == 'akshare':
         import akshare as ak
