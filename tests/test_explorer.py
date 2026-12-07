@@ -214,7 +214,11 @@ def test_tushare_http_failure_is_error_not_empty_points_hint(home, monkeypatch):
     monkeypatch.setattr(core, 'record', capture_record)
 
     async def fake_invoke(name, query, timeout):
-        raise TushareHttpError('Tushare HTTP 500 (daily): (empty body)')
+        raise TushareHttpError(
+            'Tushare daily failed on all bases ('
+            'https://api.tushare.pro/dataapi: Tushare HTTP 500 (daily @ https://api.tushare.pro/dataapi): (empty body); '
+            'http://api.waditu.com/dataapi: Tushare HTTP 500 (daily @ http://api.waditu.com/dataapi): (empty body))'
+        )
 
     monkeypatch.setattr(core, 'invoke', fake_invoke)
     res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(

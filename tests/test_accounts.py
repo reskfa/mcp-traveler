@@ -346,7 +346,11 @@ def test_tushare_refresh_http_failure_does_not_invent_points(home, monkeypatch):
     from gateway.tushare_client import TushareHttpError
 
     def boom(*args, **kwargs):
-        raise TushareHttpError('Tushare HTTP 500 (user): (empty body)')
+        raise TushareHttpError(
+            'Tushare user failed on all bases ('
+            'https://api.tushare.pro/dataapi: Tushare HTTP 500 (user @ https://api.tushare.pro/dataapi): (empty body); '
+            'http://api.waditu.com/dataapi: Tushare HTTP 500 (user @ http://api.waditu.com/dataapi): (empty body))'
+        )
 
     monkeypatch.setattr('gateway.tushare_client.pro_api', boom)
     with pytest.raises(TushareHttpError, match='HTTP 500'):
