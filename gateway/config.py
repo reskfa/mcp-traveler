@@ -6,6 +6,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 ROOT = Path(os.environ.get('MCP_TRAVELER_HOME', Path(__file__).resolve().parents[1]))
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOCK = threading.RLock()
 PROVIDERS = ['tushare', 'akshare', 'wind', 'ifind', 'tdx', 'choice']
 MCP_PROVIDERS = ['wind', 'ifind', 'tdx', 'choice']
@@ -70,8 +71,51 @@ def atomic(path, text):
 def write_json(path, value):
     atomic(path, json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n')
 
+def example_config():
+    """Tracked project defaults. Independent of MCP_TRAVELER_HOME / config.ROOT."""
+    return json.loads((PROJECT_ROOT / 'config.example.json').read_text())
+
+
+def _copy_mcp_server(src):
+    return {field: src[field] for field in ('url', 'auth_header', 'auth_prefix') if field in src}
+
+
+def _fill_empty_mcp_from_example(c):
+    """Copy URL and auth from config.example.json only when the local URL is empty.
+
+    Missing mcp_servers keys (for example iFinD bond/fund after a stock-only local
+    config) are added from the project default. Non-empty URLs are never replaced.
+    """
+    defaults = example_config().get('providers', {})
+    for name, p in c.get('providers', {}).items():
+        if not isinstance(p, dict):
+            continue
+        default_servers = (defaults.get(name) or {}).get('mcp_servers') or {}
+        if not isinstance(default_servers, dict) or not default_servers:
+            continue
+        servers = p.get('mcp_servers')
+        if not isinstance(servers, dict):
+            continue
+        for key, src in default_servers.items():
+            if not isinstance(src, dict) or not str(src.get('url') or '').strip():
+                continue
+            current = servers.get(key)
+            if not isinstance(current, dict):
+                servers[key] = _copy_mcp_server(src)
+                continue
+            if str(current.get('url') or '').strip():
+                continue
+            current['url'] = src['url']
+            if 'auth_header' in src:
+                current['auth_header'] = src['auth_header']
+            if 'auth_prefix' in src:
+                current['auth_prefix'] = src['auth_prefix']
+    return c
+
+
 def load():
     c=json.loads((ROOT / 'config.json').read_text())
+    _fill_empty_mcp_from_example(c)
     if 'global_route' not in c:
         c['global_route']=list(c['routes']['valuations'])
         c['route_overrides']={k:v for k,v in c['routes'].items() if v!=c['global_route']}

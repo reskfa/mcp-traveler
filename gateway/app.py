@@ -215,7 +215,7 @@ def sync_sdk_catalog(refresh_tushare:bool=True,refresh_akshare:bool=True)->dict:
 
 @mcp.tool()
 async def search_capabilities(query:str,provider:str='auto',refresh:bool=False,limit:int=8,market_hint:str|None=None,query_scope:str='security',market_kind:str|None=None)->dict:
-    """搜索字典与供应商能力。query_scope=market时不填代码，须同时给market_hint及market_kind=universe|daily。返回已接入、可探索或未适配状态。若查询证监会政策/官网新闻而已连接来源没有新闻库，空结果会明确说明，不代表已检索真实新闻语料。"""
+    """搜索字典、远程 MCP 工具目录，以及本地 AKShare/Tushare SDK 接口目录。query_scope=market时不填代码，须同时给market_hint及market_kind=universe|daily。返回已接入、可探索、SDK 目录命中或未适配状态。本地 SDK 目录缺失时记入 errors，不假装已检索。若查询证监会政策/官网新闻而已连接来源没有新闻库，空结果会明确说明，不代表已检索真实新闻语料。"""
     return await find_capabilities(query,provider,refresh,limit,market_hint=market_hint,query_scope=query_scope,market_kind=market_kind)
 
 @mcp.tool()

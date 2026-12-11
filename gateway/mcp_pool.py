@@ -161,11 +161,7 @@ class _HttpRpcError(RuntimeError):
 _POOL: dict[tuple[int, str, str, str], _PooledRemote] = {}
 
 
-def _get_remote(name: str, p: dict[str, Any], key: str) -> _PooledRemote:
-    servers = p.get('mcp_servers') or {}
-    if not servers:
-        raise ValueError('尚未配置 MCP 地址')
-    server = next(iter(servers.values()))
+def _get_remote(name: str, server: dict[str, Any], key: str, default_timeout: float) -> _PooledRemote:
     url = str(server.get('url') or '').strip()
     if not url:
         raise ValueError('尚未配置 MCP 地址')
@@ -175,34 +171,62 @@ def _get_remote(name: str, p: dict[str, Any], key: str) -> _PooledRemote:
     if entry is None or entry.client.is_closed:
         auth_header = server.get('auth_header') or 'Authorization'
         auth_prefix = server.get('auth_prefix') or ''
-        entry = _PooledRemote(name, url, auth_header, auth_prefix + key, p.get('timeout_seconds', 60))
+        entry = _PooledRemote(name, url, auth_header, auth_prefix + key, default_timeout)
         _POOL[cache_key] = entry
     return entry
 
 
+def _compact_tool(tool: dict[str, Any]) -> dict[str, Any]:
+    return {
+        'name': tool['name'],
+        'description': tool.get('description', ''),
+        'inputSchema': tool.get('inputSchema', {}),
+        'annotations': tool.get('annotations', {}),
+    }
+
+
 async def invoke_mcp_fast(name: str, query: dict[str, Any], timeout: float) -> Any:
     """Execute generic_call or probe for an HTTP MCP provider via the persistent async pool."""
+    from .providers import resolve_mcp_call
+
     p = config.load()['providers'][name]
     key = config.secrets().get(config.KEYS.get(name, ''), '')
-    remote = _get_remote(name, p, key)
+    servers = p.get('mcp_servers') or {}
+    if not servers:
+        raise ValueError('尚未配置 MCP 地址')
 
     async def _run():
         if query.get('generic_call'):
             call = query['generic_call']
-            return await remote.rpc('tools/call', {'name': call['tool'], 'arguments': call['arguments']}, timeout=timeout)
+            server, tool, args = resolve_mcp_call(name, servers, call.get('tool'), call.get('arguments'))
+            remote = _get_remote(name, server, key, p.get('timeout_seconds', 60))
+            return await remote.rpc('tools/call', {'name': tool, 'arguments': args}, timeout=timeout)
         if query.get('probe'):
-            r = await remote.rpc('tools/list', {}, timeout=timeout)
-            return {
-                'tools': [
-                    {
-                        'name': t['name'],
-                        'description': t.get('description', ''),
-                        'inputSchema': t.get('inputSchema', {}),
-                        'annotations': t.get('annotations', {}),
-                    }
-                    for t in (r.get('tools') or [])
-                ]
-            }
+            tools = []
+            seen = set()
+            errors = []
+            for server_key, server in servers.items():
+                if not str(server.get('url') or '').strip():
+                    continue
+                try:
+                    remote = _get_remote(name, server, key, p.get('timeout_seconds', 60))
+                    result = await remote.rpc('tools/list', {}, timeout=timeout)
+                except Exception as exc:
+                    errors.append({'server': server_key, 'error': config.redact(str(exc))})
+                    continue
+                for tool in result.get('tools') or []:
+                    tool_name = tool.get('name')
+                    if tool_name and tool_name not in seen:
+                        seen.add(tool_name)
+                        tools.append(_compact_tool(tool))
+            if not tools and errors:
+                raise RuntimeError(errors[0]['error'])
+            payload = {'tools': tools}
+            if errors:
+                from .providers import _partial_probe_note
+                payload['server_errors'] = errors
+                payload['note'] = _partial_probe_note(errors)
+            return payload
         raise ValueError(f'Unsupported fast MCP query keys: {list(query)}')
 
     return await asyncio.wait_for(_run(), timeout=timeout)

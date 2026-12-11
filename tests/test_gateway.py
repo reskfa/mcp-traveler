@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from gateway import config,core
@@ -50,6 +51,41 @@ def test_secrets_and_config(home):
     assert (home/'.env').stat().st_mode & 0o777 == 0o600
     config.save_routes({'daily_prices':['akshare','tushare']})
     assert config.load()['routes']['daily_prices'][0]=='akshare'
+
+
+def test_default_mcp_urls_and_empty_local_fallback(home):
+    example=json.loads((Path(__file__).resolve().parents[1]/'config.example.json').read_text())
+    ifind_default=example['providers']['ifind']['mcp_servers']
+    tdx_default=example['providers']['tdx']['mcp_servers']['stock_data']
+    assert ifind_default['stock_data']['url'].startswith('https://api-mcp.51ifind.com:8643/')
+    assert ifind_default['bond_data']['url'].endswith('hexin-ifind-ds-bond-mcp')
+    assert ifind_default['fund_data']['url'].endswith('hexin-ifind-ds-fund-mcp')
+    assert ifind_default['index_data']['url'].endswith('hexin-ifind-ds-index-mcp')
+    assert tdx_default['url']=='https://txmcp.tdx.com.cn:3001/txmcp'
+    assert tdx_default['auth_header']=='Authorization' and tdx_default['auth_prefix']=='Bearer '
+    assert 'vip.tdx.com.cn' not in tdx_default['url']
+    assert 'mcp.51ifind.com/' not in ifind_default['stock_data']['url']
+
+    local=json.loads((home/'config.json').read_text())
+    local['providers']['ifind']['mcp_servers']={'stock_data':{'url':'','auth_header':'Authorization','auth_prefix':''}}
+    local['providers']['tdx']['mcp_servers']['stock_data']={'url':'','auth_header':'Authorization','auth_prefix':'Bearer '}
+    local['providers']['wind']['mcp_servers']['stock_data']={'url':'https://custom.example/mcp','auth_header':'X-Custom','auth_prefix':'Token '}
+    (home/'config.json').write_text(json.dumps(local))
+    loaded=config.load()
+    ifind=loaded['providers']['ifind']['mcp_servers']
+    tdx=loaded['providers']['tdx']['mcp_servers']['stock_data']
+    wind=loaded['providers']['wind']['mcp_servers']['stock_data']
+    assert ifind['stock_data']['url']==ifind_default['stock_data']['url']
+    assert ifind['bond_data']['url']==ifind_default['bond_data']['url']
+    assert ifind['fund_data']['url']==ifind_default['fund_data']['url']
+    assert ifind['index_data']['url']==ifind_default['index_data']['url']
+    assert ifind['stock_data']['auth_header']=='Authorization' and ifind['stock_data']['auth_prefix']==''
+    assert tdx['url']==tdx_default['url']
+    assert tdx['auth_header']==tdx_default['auth_header']
+    assert tdx['auth_prefix']==tdx_default['auth_prefix']
+    assert wind['url']=='https://custom.example/mcp'
+    assert wind['auth_header']=='X-Custom' and wind['auth_prefix']=='Token '
+    assert '填写' not in json.dumps(loaded)
 
 
 def test_empty_dotenv_falls_back_to_process_env(home, monkeypatch):
@@ -108,6 +144,83 @@ def test_remote_session(monkeypatch):
     assert calls[1][1]['Mcp-Session-Id']=='session-123'
     assert calls[1][0]['method']=='notifications/initialized'
     assert 'id' not in calls[1][0]
+
+
+def test_ifind_routes_split_servers_and_compat_tools(monkeypatch):
+    from gateway.providers import Remote, resolve_mcp_call
+    calls=[]
+    class Resp:
+        status_code=200
+        headers={}
+        def __init__(self,b):
+            tools={'https://stock.example/mcp':['get_stock_info','search_stocks'],
+                   'https://bond.example/mcp':['bond_market_data','bond_basic_info'],
+                   'https://fund.example/mcp':['get_fund_market_performance','search_funds'],
+                   'https://index.example/mcp':['index_data','sector_data']}
+            result={'tools':[{'name':n,'description':n,'inputSchema':{'properties':{'query':{'type':'string'}}}} for n in tools.get(getattr(self,'url',''),[])]}
+            if b.get('method')=='tools/call':
+                result={'content':[{'type':'text','text':'ok'}]}
+            self.content=json.dumps({'jsonrpc':'2.0','id':b.get('id'),'result':result}).encode()
+    class Session:
+        def __init__(self):self.headers={}
+        def post(self,url,json,timeout):
+            r=Resp(json);r.url=url;calls.append((url,json));return r
+    monkeypatch.setattr('gateway.providers.requests.Session',Session)
+    servers={
+        'stock_data':{'url':'https://stock.example/mcp','auth_header':'Authorization','auth_prefix':''},
+        'bond_data':{'url':'https://bond.example/mcp','auth_header':'Authorization','auth_prefix':''},
+        'fund_data':{'url':'https://fund.example/mcp','auth_header':'Authorization','auth_prefix':''},
+        'index_data':{'url':'https://index.example/mcp','auth_header':'Authorization','auth_prefix':''},
+    }
+    remote=Remote('ifind',{'timeout_seconds':10,'mcp_servers':servers},'key')
+    remote.call('get_security_indicators',{'market':'A股','query':'茅台收盘价'})
+    remote.call('get_security_indicators',{'market':'债券','query':'转债'})
+    remote.call('get_security_indicators',{'market':'基金','query':'ETF净值'})
+    remote.call('get_security_indicators',{'market':'指数','query':'上证指数 000001.SH 成交量'})
+    remote.call('search_securities',{'market':'股票','query':'茅台'})
+    remote.call('market_statistics',{'market':'债券','query':'全部上市可转债代码、简称、上市日期、摘牌日期'})
+    invoked=[(url,body['params']['name'],body['params']['arguments']) for url,body in calls if body.get('method')=='tools/call']
+    assert invoked[0]==('https://stock.example/mcp','get_stock_info',{'query':'茅台收盘价'})
+    assert invoked[1]==('https://bond.example/mcp','bond_market_data',{'query':'转债'})
+    assert invoked[2]==('https://fund.example/mcp','get_fund_market_performance',{'query':'ETF净值'})
+    assert invoked[3]==('https://index.example/mcp','index_data',{'query':'上证指数 000001.SH 成交量'})
+    assert invoked[4]==('https://stock.example/mcp','search_stocks',{'query':'茅台'})
+    assert invoked[5]==('https://bond.example/mcp','bond_basic_info',{'query':'全部上市可转债代码、简称、上市日期、摘牌日期'})
+    server,tool,args=resolve_mcp_call('wind',{'stock':{'url':'https://wind.example/mcp'}},'get_stock_fundamentals',{'question':'x'})
+    assert tool=='get_stock_fundamentals' and server['url']=='https://wind.example/mcp'
+    idx_server,idx_tool,idx_args=resolve_mcp_call('ifind',servers,'get_security_indicators',{'market':'指数','query':'上证指数成交量'})
+    assert idx_server['url']=='https://index.example/mcp' and idx_tool=='index_data' and 'market' not in idx_args
+    cb_server,cb_tool,cb_args=resolve_mcp_call('ifind',servers,'market_statistics',{'market':'债券','query':'全部上市可转债'})
+    assert cb_server['url']=='https://bond.example/mcp' and cb_tool=='bond_basic_info' and 'market' not in cb_args
+
+
+def test_ifind_partial_probe_records_failed_server(monkeypatch):
+    from gateway.providers import Remote, fetch
+    class Resp:
+        status_code=200
+        headers={}
+        def __init__(self,b,url):
+            if 'bond' in url:
+                raise RuntimeError('simulated bond host down')
+            result={'tools':[{'name':'get_stock_info','description':'stock','inputSchema':{'properties':{'query':{'type':'string'}}}}]}
+            self.content=json.dumps({'jsonrpc':'2.0','id':b.get('id'),'result':result}).encode()
+    class Session:
+        def __init__(self):self.headers={}
+        def post(self,url,json,timeout):
+            return Resp(json,url)
+    monkeypatch.setattr('gateway.providers.requests.Session',Session)
+    servers={
+        'stock_data':{'url':'https://stock.example/mcp','auth_header':'Authorization','auth_prefix':''},
+        'bond_data':{'url':'https://bond.example/mcp','auth_header':'Authorization','auth_prefix':''},
+    }
+    tools, errors=Remote('ifind',{'timeout_seconds':10,'mcp_servers':servers},'key').list_tools()
+    assert [t['name'] for t in tools]==['get_stock_info']
+    assert errors and errors[0]['server']=='bond_data'
+    assert 'simulated bond host down' in errors[0]['error']
+    probe=fetch('ifind',{'probe':True},{'timeout_seconds':10,'mcp_servers':servers},'key')
+    assert [t['name'] for t in probe['tools']]==['get_stock_info']
+    assert probe['server_errors'][0]['server']=='bond_data'
+    assert '部分失败' in probe['note'] and 'bond_data' in probe['note']
 
 
 def test_tdx_dated_valuation_array():

@@ -28,7 +28,22 @@
       "timeout_seconds": 60,
       "mcp_servers": {
         "stock_data": {
-          "url": "",
+          "url": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-stock-mcp",
+          "auth_header": "Authorization",
+          "auth_prefix": ""
+        },
+        "bond_data": {
+          "url": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-bond-mcp",
+          "auth_header": "Authorization",
+          "auth_prefix": ""
+        },
+        "fund_data": {
+          "url": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-fund-mcp",
+          "auth_header": "Authorization",
+          "auth_prefix": ""
+        },
+        "index_data": {
+          "url": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-index-mcp",
           "auth_header": "Authorization",
           "auth_prefix": ""
         }
@@ -40,7 +55,7 @@
       "timeout_seconds": 60,
       "mcp_servers": {
         "stock_data": {
-          "url": "",
+          "url": "https://txmcp.tdx.com.cn:3001/txmcp",
           "auth_header": "Authorization",
           "auth_prefix": "Bearer "
         }

@@ -166,6 +166,86 @@ def _akshare_cache_path() -> Path:
     return config.ROOT / 'local/schemas/akshare_sdk.json'
 
 
+SDK_PROVIDERS = ('tushare', 'akshare')
+_SDK_CATALOG_MISSING = '{provider} 本地 SDK 目录缺失或同步失败'
+
+
+def sdk_catalog_path(provider: str) -> Path:
+    if provider == 'tushare':
+        return _tushare_cache_path()
+    if provider == 'akshare':
+        return _akshare_cache_path()
+    raise ValueError(f'未知 SDK 来源：{provider}')
+
+
+def read_local_sdk_catalog(provider: str) -> tuple[list[dict] | None, str | None]:
+    """Read the on-disk SDK catalog only.
+
+    Does not introspect the installed package, sync from GitHub, or fall back to
+    the in-code Tushare baseline. Missing or unreadable files are errors.
+    """
+    if provider not in SDK_PROVIDERS:
+        raise ValueError(f'未知 SDK 来源：{provider}')
+    path = sdk_catalog_path(provider)
+    if not path.exists():
+        return None, _SDK_CATALOG_MISSING.format(provider=provider)
+    try:
+        data = json.loads(path.read_text())
+    except (ValueError, OSError):
+        return None, _SDK_CATALOG_MISSING.format(provider=provider)
+    apis = data.get('apis') if isinstance(data, dict) else None
+    if not isinstance(apis, list) or not apis:
+        return None, _SDK_CATALOG_MISSING.format(provider=provider)
+    return apis, None
+
+
+def _sdk_item_matches_market(item: dict, market_hint: str | None, query: str) -> bool:
+    if not market_hint:
+        return True
+    api_name = str(item.get('api_name') or '')
+    if api_name and re.search(rf'(?<![a-z0-9_]){re.escape(api_name.casefold())}(?![a-z0-9_])', str(query).casefold()):
+        return True
+    cat = item.get('category') or 'other'
+    corpus = ' '.join([api_name, str(item.get('title') or ''), str(item.get('description') or '')])
+    if market_hint == 'convertible_bond':
+        return cat == 'convertible_bond' or bool(re.search(r'转债|convertible', corpus, re.I))
+    if market_hint == 'etf':
+        return cat == 'etf' or bool(re.search(r'etf', corpus, re.I))
+    if market_hint == 'equity':
+        if cat in {'convertible_bond', 'etf'}:
+            return False
+        if re.search(r'转债', corpus) and not re.search(r'股票|A股|ashare', corpus, re.I):
+            return False
+        return True
+    return True
+
+
+def search_local_sdk_catalog(provider: str, query: str, market_hint: str | None = None, limit: int = 8) -> tuple[list[dict], str | None]:
+    """Search the on-disk SDK catalog. Empty hits with no error means the file was searched."""
+    apis, error = read_local_sdk_catalog(provider)
+    if error:
+        return [], error
+    scored = []
+    for item in apis:
+        if not isinstance(item, dict):
+            continue
+        if not _sdk_item_matches_market(item, market_hint, query):
+            continue
+        corpus = ' '.join([
+            str(item.get('api_name') or ''),
+            str(item.get('title') or ''),
+            str(item.get('description') or ''),
+            ' '.join(item.get('fields') or []),
+        ])
+        score = _score_text(query, corpus, api_name=str(item.get('api_name') or ''), fields=item.get('fields'))
+        if score <= 0:
+            continue
+        scored.append((score, item))
+    scored.sort(key=lambda x: (-x[0], x[1].get('api_name') or ''))
+    hits = [{**item, 'score': round(score, 2)} for score, item in scored[:max(1, min(20, int(limit)))]]
+    return hits, None
+
+
 def load_tushare_catalog() -> list[dict]:
     path = _tushare_cache_path()
     if path.exists():

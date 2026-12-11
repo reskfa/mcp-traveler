@@ -397,3 +397,82 @@ def test_choice_universe_requires_matching_reported_count_and_scope():
 def test_conflicting_identity_columns_are_rejected():
     assert mp.symbol_for_row({'股票代码': '128044.SZ', '债券代码': '118027.SH'}) is None
     assert mp.symbol_for_row({'股票代码': '128044', '债券代码': '128044.SZ'}) == '128044.SZ'
+
+
+def test_ifind_cb_universe_is_not_usable_short_list(home, monkeypatch):
+    config.write_json(home / 'config.json', {
+        'global_route': ['ifind', 'tushare', 'akshare'],
+        'routes': {},
+        'providers': {name: {'enabled': True, 'timeout_seconds': 10} for name in config.PROVIDERS},
+        'market': {'min_request_interval_seconds': 0, 'max_concurrency': 4,
+                   'per_provider_concurrency': 2, 'max_elapsed_seconds': 30},
+    })
+    calls = []
+
+    async def invoke(name, query, timeout):
+        call = query['market_call']
+        calls.append((name, call['operation']))
+        if call['operation'] != 'universe':
+            raise AssertionError(call)
+        if name == 'ifind':
+            raise mp.MarketUnsupported(
+                'iFinD 债券 MCP 不能提供全市场可转债名单（上游截断且 CSV 导出不稳定或无权限，不能把部分名单当作可用目录）'
+            )
+        if name == 'tushare':
+            return result([
+                {'symbol': '113051.SH', 'name': '节能转债', 'list_date': '2021-07-22', 'delist_date': None},
+            ], universe_complete=True, conflicts=[])
+        raise AssertionError(name)
+
+    monkeypatch.setattr(core, 'invoke', invoke)
+
+    with pytest.raises(core.QueryFailure, match='可转债名单') as exc:
+        asyncio.run(m.query_market_universe(m.MarketUniverseRequest(
+            scope='convertible_bond', provider='ifind')))
+    assert not any((a.get('row_count') or 0) > 0 for a in exc.value.attempts)
+    assert all(a.get('status') != 'success' for a in exc.value.attempts)
+
+    calls.clear()
+    response = asyncio.run(m.query_market_universe(m.MarketUniverseRequest(
+        scope='convertible_bond', provider='auto')))
+    assert response['status'] == 'success'
+    assert response['provider'] == 'tushare'
+    assert [row['symbol'] for row in response['data']] == ['113051.SH']
+    assert 'ifind' not in (response.get('providers') or [])
+    assert response['row_count'] == 1
+    assert 'text_preview' not in response
+
+
+def test_ifind_cb_universe_auto_skips_failed_ifind_without_merging_rows(home, monkeypatch):
+    config.write_json(home / 'config.json', {
+        'global_route': ['ifind', 'tushare', 'akshare'],
+        'routes': {},
+        'providers': {name: {'enabled': True, 'timeout_seconds': 10} for name in config.PROVIDERS},
+        'market': {'min_request_interval_seconds': 0, 'max_concurrency': 4,
+                   'per_provider_concurrency': 2, 'max_elapsed_seconds': 30},
+    })
+
+    async def invoke(name, query, timeout):
+        call = query['market_call']
+        if call['operation'] != 'universe':
+            raise AssertionError(call)
+        if name == 'tushare':
+            return result([], universe_complete=False, conflicts=[])
+        if name == 'ifind':
+            raise mp.MarketUnsupported(
+                'iFinD 债券 MCP 不能提供全市场可转债名单（上游截断且 CSV 导出不稳定或无权限，不能把部分名单当作可用目录）'
+            )
+        if name == 'akshare':
+            return result([
+                {'symbol': '113051.SH', 'name': '节能转债', 'list_date': '2021-07-22', 'delist_date': None},
+            ], universe_complete=True, conflicts=[])
+        raise AssertionError(name)
+
+    monkeypatch.setattr(core, 'invoke', invoke)
+    response = asyncio.run(m.query_market_universe(m.MarketUniverseRequest(
+        scope='convertible_bond', provider='auto')))
+    assert response['provider'] == 'akshare'
+    assert [row['symbol'] for row in response['data']] == ['113051.SH']
+    assert 'ifind' not in (response.get('providers') or [])
+    assert any(a.get('provider') == 'ifind' and a.get('status') == 'error' for a in response['attempts'])
+    assert any(a.get('provider') == 'tushare' and a.get('status') == 'empty' for a in response['attempts'])
