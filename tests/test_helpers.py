@@ -196,6 +196,14 @@ def test_tdx_wind_ifind_and_choice_row_table_universe(monkeypatch):
     assert [r['symbol'] for r in ifind_cb['data']] == ['113050.SH', '123001.SZ']
     assert ifind_cb['current_complete'] is True and ifind_cb['truncated'] is False
 
+    ifind_cb_partial = mp._ifind_universe(FakeRemote(lambda tool, args: {
+        'content': [{'type': 'text', 'text': json.dumps({
+            'data': {'answer': '为您找到330条数据，以下为部分数据：\nCSV 下载链接为：http://o.thsi.cn/ifind-python-aime-tools-service.result-cache/partial.csv'}
+        }, ensure_ascii=False)}]
+    }), 'convertible_bond', {})
+    assert ifind_cb_partial['source_reported_rows'] == 330
+    assert ifind_cb_partial['current_complete'] is False and ifind_cb_partial['truncated'] is True
+
     # iFinD A-share 8-slice CSV download
     slice_counter = {'n': 0}
 

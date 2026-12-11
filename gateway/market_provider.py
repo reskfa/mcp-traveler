@@ -1120,7 +1120,7 @@ def _extract_ifind_payload(raw):
     if '请求用量已耗尽' in search_text or '请求过于频繁' in search_text:
         raise RuntimeError(f'iFinD MCP 限流或额度耗尽：{search_text[:160]}')
     if reported is None:
-        m = re.search(r'前\s*(\d+)\s*行', search_text)
+        m = re.search(r'为您找到\s*(\d+)\s*条', search_text) or re.search(r'前\s*(\d+)\s*行', search_text)
         if m:
             reported = int(m.group(1))
     csv_match = re.search(r'https?://o\.thsi\.cn/\S+\.csv', search_text)

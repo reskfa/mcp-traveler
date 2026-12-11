@@ -219,13 +219,60 @@ async def search_capabilities(query,provider='auto',refresh=False,limit=8,market
                 'parameter_names':list(item.get('params') or [])[:24],
             }))
     sdk_hits.sort(key=lambda x:(x[0],x[1]))
-    results.extend(x[2] for x in sdk_hits)
-    payload={'query':query,'query_scope':query_scope,'market_kind':market_kind,'results':results[:limit],'total':len(results),'errors':errors,'next_step':'字典未精确命中时调用 explore_data；未适配不等于供应商没有能力。','external_search_recommended':False}
+    sdk_items=[x[2] for x in sdk_hits]
+    results.extend(sdk_items)
+    payload={'query':query,'query_scope':query_scope,'market_kind':market_kind,'results':_keep_exact_sdk_in_slice(results,sdk_items,query,limit),'total':len(results),'errors':errors,'next_step':'字典未精确命中时调用 explore_data；未适配不等于供应商没有能力。','external_search_recommended':False}
     if _regulatory_news_query(query) and not _has_news_corpus(results, errors):
         payload['note']='已连接来源没有证监会政策/官网新闻检索库；当前空结果不是对真实新闻语料的成功检索。盈米 fund_research_content 是基金投研资讯，不能替代证监会官网。'
         payload['external_search_recommended']=True
         payload['news_corpus']='none'
     return payload
+
+
+def _keep_exact_sdk_in_slice(results, sdk_items, query, limit):
+    """Keep an exact SDK function-name hit in the returned slice.
+
+    Dictionary and MCP hits stay first; an exact api_name match is not dropped
+    just because they already filled `limit`. Exact dictionary hits are never
+    displaced.
+    """
+    sliced=list(results[:limit])
+    wanted=str(query or '').strip().casefold()
+    if not wanted:
+        return sliced
+    exact=[]
+    seen=set()
+    for item in sdk_items:
+        name=str(item.get('function') or item.get('tool') or '')
+        key=(item.get('provider'), name)
+        if name.casefold()==wanted and key not in seen:
+            seen.add(key)
+            exact.append(item)
+    for hit in exact:
+        if any(row.get('kind')=='sdk_function' and row.get('provider')==hit.get('provider')
+               and row.get('function')==hit.get('function') for row in sliced):
+            continue
+        insert_at=0
+        for i, row in enumerate(sliced):
+            if row.get('kind') in ('field','saved_query'):
+                insert_at=i+1
+        drop=None
+        for j in range(len(sliced)-1, -1, -1):
+            row=sliced[j]
+            if row.get('kind') in ('field','saved_query') and row.get('exact_match'):
+                continue
+            drop=j
+            break
+        if drop is None:
+            if len(sliced)<limit:
+                sliced.insert(insert_at, hit)
+            continue
+        sliced.pop(drop)
+        if drop<insert_at:
+            insert_at-=1
+        sliced.insert(min(insert_at, len(sliced)), hit)
+        sliced=sliced[:limit]
+    return sliced
 
 
 def _regulatory_news_query(query):

@@ -205,14 +205,14 @@ async def invoke_mcp_fast(name: str, query: dict[str, Any], timeout: float) -> A
             tools = []
             seen = set()
             errors = []
-            for server in servers.values():
+            for server_key, server in servers.items():
                 if not str(server.get('url') or '').strip():
                     continue
                 try:
                     remote = _get_remote(name, server, key, p.get('timeout_seconds', 60))
                     result = await remote.rpc('tools/list', {}, timeout=timeout)
                 except Exception as exc:
-                    errors.append(str(exc))
+                    errors.append({'server': server_key, 'error': config.redact(str(exc))})
                     continue
                 for tool in result.get('tools') or []:
                     tool_name = tool.get('name')
@@ -220,8 +220,13 @@ async def invoke_mcp_fast(name: str, query: dict[str, Any], timeout: float) -> A
                         seen.add(tool_name)
                         tools.append(_compact_tool(tool))
             if not tools and errors:
-                raise RuntimeError(errors[0])
-            return {'tools': tools}
+                raise RuntimeError(errors[0]['error'])
+            payload = {'tools': tools}
+            if errors:
+                from .providers import _partial_probe_note
+                payload['server_errors'] = errors
+                payload['note'] = _partial_probe_note(errors)
+            return payload
         raise ValueError(f'Unsupported fast MCP query keys: {list(query)}')
 
     return await asyncio.wait_for(_run(), timeout=timeout)

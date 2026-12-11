@@ -405,6 +405,30 @@ def test_search_capabilities_missing_sdk_catalog_is_error_not_empty_success(home
     asyncio.run(check())
 
 
+def test_search_capabilities_keeps_exact_sdk_name_in_default_slice(home,monkeypatch):
+    _write_sdk_catalog(home,'akshare',[
+        {'api_name':'futures_foreign_hist','title':'外盘期货-历史行情数据-日频率','category':'other',
+         'description':'外盘期货-历史行情数据-日频率。按交易日返回，不是分钟行情。'},
+    ])
+    monkeypatch.setattr(g.dictionary,'search_metrics',lambda *a,**kw:{'results':[
+        {'dataset':'daily_prices','field':f'f{i}','label':f'字段{i}','unit':'','description':'x',
+         'aliases':[],'sources':['wind'],'origin':'builtin'} for i in range(8)
+    ]})
+    config.write_json(home/'local/schemas/wind.json',{'tools':[
+        {'name':f'tool_{i}','description':'futures_foreign_hist related','inputSchema':{'properties':{'query':{'type':'string'}},'required':['query']},
+         'annotations':{'readOnlyHint':True}} for i in range(8)
+    ]})
+    async def check():
+        found=await g.search_capabilities('futures_foreign_hist',limit=8)
+        assert any(x.get('function')=='futures_foreign_hist' for x in found['results'])
+        assert found['results'][0]['kind']=='field'
+        assert found['total']>8
+        assert found['results'][-1].get('function')=='futures_foreign_hist' or any(
+            x.get('function')=='futures_foreign_hist' for x in found['results']
+        )
+    asyncio.run(check())
+
+
 def test_search_capabilities_does_not_hide_exact_dictionary_hit(home,monkeypatch):
     _write_sdk_catalog(home,'akshare',[
         {'api_name':'stock_zh_a_hist','title':'收盘价','category':'stock','description':'A股收盘价日线'},

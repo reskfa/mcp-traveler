@@ -2,28 +2,37 @@ import json
 import requests
 from . import config
 
-IFIND_MARKET_SERVER = {'A股': 'stock_data', '股票': 'stock_data', '债券': 'bond_data', '基金': 'fund_data'}
+IFIND_MARKET_SERVER = {
+    'A股': 'stock_data', '股票': 'stock_data', '债券': 'bond_data',
+    '基金': 'fund_data', '指数': 'index_data',
+}
 IFIND_TOOL_SERVER = {
     'search_stocks': 'stock_data', 'get_stock_summary': 'stock_data', 'get_stock_performance': 'stock_data',
     'get_stock_info': 'stock_data', 'get_stock_shareholders': 'stock_data', 'get_stock_financials': 'stock_data',
     'get_risk_indicators': 'stock_data', 'get_stock_events': 'stock_data', 'get_esg_data': 'stock_data',
     'stock_highfreq_quotes': 'stock_data', 'get_stock_sections': 'stock_data',
     'bond_basic_info': 'bond_data', 'bond_market_data': 'bond_data', 'bond_financial_data': 'bond_data',
-    'bond_special_data': 'bond_data', 'bond_highfreq_quotes': 'bond_data',
+    'bond_special_data': 'bond_data', 'bond_highfreq_quotes': 'bond_data', 'market_statistics': 'bond_data',
     'search_funds': 'fund_data', 'get_fund_profile': 'fund_data', 'get_fund_market_performance': 'fund_data',
     'get_fund_ownership': 'fund_data', 'get_fund_portfolio': 'fund_data', 'get_fund_financials': 'fund_data',
     'get_fund_company_info': 'fund_data', 'fund_highfreq_quotes': 'fund_data', 'get_fund_sections': 'fund_data',
+    'index_data': 'index_data', 'sector_data': 'index_data', 'index_highfreq_quotes': 'index_data',
 }
 IFIND_COMPAT_TOOLS = {
     'get_security_indicators': {
         'stock_data': 'get_stock_info',
         'bond_data': 'bond_market_data',
         'fund_data': 'get_fund_market_performance',
+        'index_data': 'index_data',
     },
     'search_securities': {
         'stock_data': 'search_stocks',
         'bond_data': 'bond_basic_info',
         'fund_data': 'search_funds',
+    },
+    # Live bond host has no market_statistics; bond_basic_info returned the convertible-bond list + CSV.
+    'market_statistics': {
+        'bond_data': 'bond_basic_info',
     },
 }
 
@@ -31,10 +40,10 @@ IFIND_COMPAT_TOOLS = {
 def resolve_mcp_call(name, servers, tool, args):
     """Pick the MCP server and compatibility tool for this provider call.
 
-    iFinD is split across stock/bond/fund hosts. Gateway recipes still call
-    get_security_indicators / search_securities with a market argument; those
-    names are rewritten to the live tool on the matching host. Non-empty custom
-    single-server configs keep the first entry.
+    iFinD is split across stock/bond/fund/index hosts. Gateway recipes still
+    call get_security_indicators / search_securities / market_statistics with a
+    market argument; those names are rewritten to the live tool on the matching
+    host. Non-empty custom single-server configs keep the first entry.
     """
     servers = servers or {}
     args = dict(args or {})
@@ -113,22 +122,27 @@ class Remote:
 
     def list_tools(self):
         tools=[];seen=set();errors=[]
-        for server in self.servers.values():
+        for key, server in self.servers.items():
             if not str(server.get('url') or '').strip():
                 continue
             try:
                 self._bind(server)
                 result=self.rpc('tools/list',{})
             except Exception as exc:
-                errors.append(str(exc))
+                errors.append({'server': key, 'error': config.redact(str(exc))})
                 continue
             for tool in result.get('tools') or []:
                 name=tool.get('name')
                 if name and name not in seen:
                     seen.add(name);tools.append(tool)
         if not tools and errors:
-            raise RuntimeError(errors[0])
-        return tools
+            raise RuntimeError(errors[0]['error'])
+        return tools, errors
+
+
+def _partial_probe_note(errors):
+    parts=[f"{item['server']}：{item['error']}" for item in errors if isinstance(item, dict)]
+    return '连接成功（部分失败：'+'；'.join(parts)+'）' if parts else '连接成功'
 
 
 def records(df):return json.loads(df.to_json(orient='records',date_format='iso',force_ascii=False))
@@ -145,8 +159,12 @@ def fetch(name,q,p,key):
         return _sdk_probe(name,q['sdk_probe'],key)
     if q.get('probe'):
         if name in config.MCP_PROVIDERS:
-            tools=Remote(name,p,key).list_tools()
-            return {'tools':[{'name':t['name'],'description':t.get('description',''),'inputSchema':t.get('inputSchema',{}),'annotations':t.get('annotations',{})} for t in tools]}
+            tools, errors = Remote(name,p,key).list_tools()
+            payload={'tools':[{'name':t['name'],'description':t.get('description',''),'inputSchema':t.get('inputSchema',{}),'annotations':t.get('annotations',{})} for t in tools]}
+            if errors:
+                payload['server_errors']=errors
+                payload['note']=_partial_probe_note(errors)
+            return payload
         if name=='tushare':
             from .tushare_client import pro_api
             df=pro_api(key).trade_cal(exchange='SSE',start_date='20251105',end_date='20251105')

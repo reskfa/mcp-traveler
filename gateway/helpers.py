@@ -61,7 +61,7 @@ HELPER_CAPABILITIES = {
             'ifind': {
                 'support': 'index_derived',
                 'tier': 1,
-                'tool': 'get_security_indicators (000001.SH 成交量)',
+                'tool': 'index_data (000001.SH 成交量)',
                 'summary': '通过上证指数非空成交量日期推导历史交易日（过滤周末填充行）',
             },
         },
@@ -124,8 +124,8 @@ HELPER_CAPABILITIES = {
                 'ifind': {
                     'support': 'full_current',
                     'tier': 0,
-                    'tool': 'market_statistics (CSV 导出)',
-                    'summary': '单次调用并下载官方 CSV 导出全部可转债（约 1136 条，含上市日期）',
+                    'tool': 'bond_basic_info (CSV 导出)',
+                    'summary': '单次调用并下载官方 CSV 导出全部可转债（含上市日期）',
                 },
                 'choice': {
                     'support': 'screener',
