@@ -346,3 +346,79 @@ def test_market_choice_tool_priority_and_same_provider_retry(home,monkeypatch):
     assert result['status']=='success' and result['tool']=='mx_bond_finance_data'
     assert result['network_calls']==2 and len(calls)==2
     assert [attempt['status'] for attempt in result['attempts']]==['needs_confirmation','success']
+
+
+def _write_sdk_catalog(home, provider, apis):
+    config.write_json(home/f'local/schemas/{provider}_sdk.json', {'count':len(apis),'apis':apis})
+
+
+def test_search_capabilities_includes_local_sdk_catalogs(home):
+    _write_sdk_catalog(home,'akshare',[
+        {'api_name':'futures_foreign_hist','title':'外盘期货-历史行情数据-日频率','category':'other',
+         'params':['symbol'],'required_params':[],
+         'description':'外盘期货-历史行情数据-日频率。按交易日返回，不是分钟行情。'},
+        {'api_name':'stock_zh_a_hist','title':'A股历史行情','category':'stock','params':['symbol'],
+         'description':'A股日线行情'},
+    ])
+    _write_sdk_catalog(home,'tushare',[
+        {'api_name':'daily','title':'A股日线行情','category':'stock','params':['ts_code'],
+         'fields':['close'],'description':'A股未复权日线开高低收'},
+    ])
+
+    async def check():
+        found=await g.search_capabilities('futures_foreign_hist')
+        sdk=[x for x in found['results'] if x.get('kind')=='sdk_function']
+        hit=next(x for x in sdk if x['function']=='futures_foreign_hist')
+        assert hit['provider']=='akshare' and hit['tool']=='futures_foreign_hist'
+        assert '日' in hit['description'] and 'text_preview' not in hit
+        assert not any(e['provider'] in ('akshare','tushare') for e in found['errors'])
+
+        wind_only=await g.search_capabilities('futures_foreign_hist',provider='wind')
+        assert not any(x.get('kind')=='sdk_function' for x in wind_only['results'])
+        assert not any(e.get('provider') in ('akshare','tushare') for e in wind_only['errors'])
+
+        ak_only=await g.search_capabilities('futures_foreign_hist',provider='akshare')
+        assert any(x.get('function')=='futures_foreign_hist' for x in ak_only['results'])
+        assert not any(x.get('kind')=='upstream_tool' for x in ak_only['results'])
+        assert not any(x.get('provider')=='tushare' for x in ak_only['results'])
+
+        ts_only=await g.search_capabilities('futures_foreign_hist',provider='tushare')
+        assert not any(x.get('function')=='futures_foreign_hist' for x in ts_only['results'])
+    asyncio.run(check())
+
+
+def test_search_capabilities_missing_sdk_catalog_is_error_not_empty_success(home):
+    _write_sdk_catalog(home,'akshare',[
+        {'api_name':'futures_foreign_hist','title':'外盘期货-历史行情数据-日频率','category':'other',
+         'description':'外盘期货-历史行情数据-日频率'},
+    ])
+    async def check():
+        found=await g.search_capabilities('futures_foreign_hist')
+        assert any(x.get('function')=='futures_foreign_hist' for x in found['results'])
+        assert any(e['provider']=='tushare' and 'SDK 目录' in e['error'] for e in found['errors'])
+        missing=await g.search_capabilities('futures_foreign_hist',provider='akshare')
+        (home/'local/schemas/akshare_sdk.json').unlink()
+        gone=await g.search_capabilities('futures_foreign_hist',provider='akshare')
+        assert not any(x.get('kind')=='sdk_function' for x in gone['results'])
+        assert any(e['provider']=='akshare' and 'SDK 目录' in e['error'] for e in gone['errors'])
+        assert missing['results']
+    asyncio.run(check())
+
+
+def test_search_capabilities_does_not_hide_exact_dictionary_hit(home,monkeypatch):
+    _write_sdk_catalog(home,'akshare',[
+        {'api_name':'stock_zh_a_hist','title':'收盘价','category':'stock','description':'A股收盘价日线'},
+    ])
+    monkeypatch.setattr(g.dictionary,'search_metrics',lambda *a,**kw:{'results':[{
+        'dataset':'daily_prices','field':'close','label':'收盘价','unit':'元','description':'收盘价',
+        'aliases':[],'sources':['tushare','akshare','wind'],'origin':'builtin',
+    }]})
+    async def check():
+        found=await g.search_capabilities('收盘价')
+        assert found['results'][0]['kind']=='field' and found['results'][0]['field']=='close'
+        assert found['results'][0]['exact_match'] is True
+        assert any(x.get('kind')=='sdk_function' and x.get('function')=='stock_zh_a_hist' for x in found['results'])
+        wind=await g.search_capabilities('收盘价',provider='wind')
+        assert wind['results'][0]['kind']=='field' and wind['results'][0]['exact_match']
+        assert not any(x.get('kind')=='sdk_function' for x in wind['results'])
+    asyncio.run(check())
