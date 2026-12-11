@@ -122,10 +122,10 @@ HELPER_CAPABILITIES = {
                     'summary': '覆盖千余只发行与在市可转债（含上市日期，无摘牌日期）',
                 },
                 'ifind': {
-                    'support': 'full_current',
-                    'tier': 0,
-                    'tool': 'bond_basic_info (CSV 导出)',
-                    'summary': '单次调用并下载官方 CSV 导出全部可转债（含上市日期）',
+                    'support': 'unsupported',
+                    'tier': 9,
+                    'tool': 'bond_basic_info',
+                    'summary': '债券 MCP 结果截断且 CSV 导出不稳定或无权限，不具备全市场可转债名单能力（自动路由跳过）',
                 },
                 'choice': {
                     'support': 'screener',

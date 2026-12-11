@@ -1164,22 +1164,13 @@ def _ifind_universe(remote, scope, call):
                        conflicts=[], notes=notes, upstream='iFinD MCP search_securities (基金 CSV 导出)')
 
     if scope == 'convertible_bond':
-        raw = remote.call('market_statistics', {'market': '债券', 'query': '全部上市可转债代码、简称、上市日期、摘牌日期'})
-        reported, csv_url, _ = _extract_ifind_payload(raw)
-        csv_rows = None
-        if csv_url:
-            csv_rows = _fetch_ifind_csv(csv_url)
-            _add_ifind_rows(merged, csv_rows, scope)
-            notes.append(f'已通过 iFinD 官方导出 CSV 获取全量可转债记录（原始 {len(csv_rows)} 行，标准代码 {len(merged)} 只）。')
-        else:
-            _add_ifind_rows(merged, [row for row, _ in tables(raw)], scope)
-        data = sorted(merged.values(), key=lambda row: row['symbol'])
-        full_fetched = bool(csv_rows is not None and data and (reported is None or len(csv_rows) >= reported))
-        return _result(data, {'csv_url': csv_url, 'csv_row_count': len(csv_rows) if csv_rows is not None else 0, 'raw': raw},
-                       'csv_export' if csv_rows is not None else 'partial_mcp', full_fetched,
-                       truncated=not full_fetched, source_reported_rows=reported or len(data),
-                       universe_complete=False, current_complete=full_fetched,
-                       conflicts=[], notes=notes, upstream='iFinD MCP market_statistics (CSV 导出)')
+        # Live bond_basic_info / former market_statistics cannot be trusted as a
+        # full-market list: the host may omit CSV ('数据被截断，目前无生成csv权限'),
+        # return a 100-row export against 「为您找到 330 条」, or later emit 330 rows.
+        # Returning any of those as universe data would hand agents a silent short list.
+        raise MarketUnsupported(
+            'iFinD 债券 MCP 不能提供全市场可转债名单（上游截断且 CSV 导出不稳定或无权限，不能把部分名单当作可用目录）'
+        )
 
     # A-shares: slice across 8 board+listing-date buckets (each < 1000 rows) and download each CSV.
     raw_slices = []
