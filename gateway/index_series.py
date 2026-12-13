@@ -238,8 +238,20 @@ def infer_series_frequency(rows):
     return 'daily'
 
 
+def index_ts_code_candidates(symbol):
+    """Try the requested code first, then exchange/CSI aliases used by Tushare index_daily."""
+    req = normalize_symbol(symbol) or str(symbol or '').strip().upper()
+    if not req:
+        return []
+    aliases = [req]
+    for alias in sorted(index_vendor_aliases(req)):
+        if alias not in aliases:
+            aliases.append(alias)
+    return aliases
+
+
 def adapt_index_recipe(recipe, query):
-    """Swap stock daily transports for CSI symbols. Do not invent index data."""
+    """Swap stock daily transports for index symbols. Do not invent index data."""
     if not is_index_symbol((query or {}).get('symbol')) or (query or {}).get('dataset') != 'daily_prices':
         return recipe
     method = recipe.get('method')
@@ -252,7 +264,7 @@ def adapt_index_recipe(recipe, query):
                 'params': {'symbol': '$code', 'start_date': '$start_compact', 'end_date': '$end_compact'},
                 'fallback': None}
     if method in {'stock_zh_a_daily', 'tdx_kline'}:
-        raise RuntimeError(f'{method} 不支持 .CSI 指数代码')
+        raise RuntimeError(f'{method} 不支持指数代码（.CSI / 000xxx.SH / 399xxx.SZ）')
     return recipe
 
 

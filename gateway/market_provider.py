@@ -39,7 +39,9 @@ _EQUITY_MARKETS = {'SH', 'SZ', 'BJ'}
 _INDEX_MARKETS = {'CSI'}
 _KNOWN_MARKETS = _EQUITY_MARKETS | _INDEX_MARKETS | set(_EXCHANGE_ALIASES)
 STOCK_SYMBOL_RE = r'\d{6}\.(?:SH|SZ|BJ)'
-INDEX_SYMBOL_RE = r'\d{6}\.CSI'
+# CSI suffix, SSE 000xxx.SH indexes (not 000xxx.SZ stocks), SZSE 399xxx.SZ indexes.
+# 688xxx.SH are STAR stocks; 000xxx.SZ are Shenzhen main-board stocks.
+INDEX_SYMBOL_RE = r'(?:\d{6}\.CSI|000\d{3}\.SH|399\d{3}\.SZ)'
 SECURITY_SYMBOL_RE = r'\d{6}\.(?:SH|SZ|BJ|CSI)'
 
 

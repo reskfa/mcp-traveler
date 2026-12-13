@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from .parsing import norm_date, number
+from .parsing import choice_identity, norm_date, number
 
 PREVIEW_ROW_LIMIT = 50
 PREVIEW_COL_LIMIT = 12
@@ -93,6 +93,9 @@ def describe_rows(rows: list[dict], columns: list[str] | None = None, max_numeri
 
     for row in rows:
         for c in cols:
+            ident_col = choice_identity(c)
+            if ident_col:
+                symbols.add(ident_col)
             val = row.get(c)
             if val is not None and val != '':
                 non_null[c] += 1
@@ -101,7 +104,9 @@ def describe_rows(rows: list[dict], columns: list[str] | None = None, max_numeri
                     if d:
                         dates.add(d)
                 elif c in sym_keys:
-                    symbols.add(str(val).strip())
+                    ident = choice_identity(val) or str(val).strip()
+                    if ident:
+                        symbols.add(ident)
                 elif c in numeric_vals and not isinstance(val, (bool, list, dict)):
                     num = number(val)
                     if num is not None:

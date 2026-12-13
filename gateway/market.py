@@ -65,7 +65,10 @@ def _scope_symbols(scope, symbols):
         normalized = normalize_symbol(symbol)
         if scope == 'index':
             if not re.fullmatch(INDEX_SYMBOL_RE, symbol) or normalized != symbol:
-                raise ValueError(f'指数代码格式不正确：{value}；请使用 000922.CSI 这类 .CSI 代码')
+                raise ValueError(
+                    f'指数代码格式不正确：{value}；请使用 000922.CSI、000688.SH、399006.SZ 这类指数代码，'
+                    f'不要把普通股票代码当作指数'
+                )
         else:
             if is_index_symbol(symbol):
                 raise ValueError(f'{symbol}是中证指数代码，请使用 scope=index，不能当作股票/转债/ETF')
