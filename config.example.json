@@ -80,6 +80,7 @@
     "per_provider_concurrency": 2,
     "min_request_interval_seconds": 0.25,
     "max_elapsed_seconds": 900,
+    "explicit_symbols_max_elapsed_seconds": 90,
     "max_symbols": 10000,
     "max_symbol_days": 250000
   },

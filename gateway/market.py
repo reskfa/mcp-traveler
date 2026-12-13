@@ -16,6 +16,7 @@ from . import config, core
 from .market_provider import (
     CAPABILITIES, INDEX_SYMBOL_RE, MARKET_FIELDS, STOCK_SYMBOL_RE,
     is_cb_symbol, is_etf_symbol, is_index_symbol, normalize_symbol,
+    tushare_prefers_symbol_range,
 )
 
 
@@ -36,6 +37,7 @@ FIELD_META = {
 MARKET_DEFAULTS = {
     'batch_size': 50, 'max_concurrency': 4, 'per_provider_concurrency': 2,
     'min_request_interval_seconds': .25, 'max_elapsed_seconds': 900,
+    'explicit_symbols_max_elapsed_seconds': 90,
     'max_symbols': 10000, 'max_symbol_days': 250000,
 }
 
@@ -176,6 +178,15 @@ def _remaining(deadline):
     if remaining <= 0:
         raise TimeoutError('市场查询达到总时限')
     return remaining
+
+
+def _query_deadline(start, settings, symbols):
+    """Cap explicit multi-security calls under typical MCP client waits; full-market keeps the long budget."""
+    budget = float(settings.get('max_elapsed_seconds', 900))
+    if symbols is not None:
+        cap = float(settings.get('explicit_symbols_max_elapsed_seconds', 90))
+        budget = min(budget, cap)
+    return start + budget
 
 
 async def _invoke_limited(name, query, timeout, deadline, settings):
@@ -435,14 +446,24 @@ def _daily_tasks(name, request, symbols, trade_dates, p, settings, adjustment_an
         and request.scope != 'index'
     )
     if native_full:
-        # Adjusted series must share one anchor across the whole window.
-        calls = [{**base, 'symbols': symbols}] if request.adjust != 'none' else [
-            {**base, 'start_date': day, 'end_date': day, 'trade_dates': [day],
-             'symbols': symbols if name == 'tushare' else None}
-            for day in trade_dates]
-        for call in calls:
-            tasks.append({'provider': name, 'call': call, 'timeout': timeout, 'strategy': 'native_full',
-                          'symbol_count': len(symbols)})
+        use_symbol_range = name == 'tushare' and tushare_prefers_symbol_range(symbols, trade_dates)
+        # Adjusted series must share one anchor; few-symbol long windows must not
+        # spawn one full-market worker per trade date (that hangs past MCP clients).
+        if use_symbol_range or request.adjust != 'none':
+            strategy = 'native_range' if use_symbol_range else 'native_full'
+            range_timeout = timeout
+            if use_symbol_range:
+                range_timeout = max(timeout, min(90, int(settings.get('explicit_symbols_max_elapsed_seconds', 90))))
+            tasks.append({'provider': name, 'call': {**base, 'symbols': symbols}, 'timeout': range_timeout,
+                          'strategy': strategy, 'symbol_count': len(symbols)})
+        else:
+            calls = [
+                {**base, 'start_date': day, 'end_date': day, 'trade_dates': [day],
+                 'symbols': symbols if name == 'tushare' else None}
+                for day in trade_dates]
+            for call in calls:
+                tasks.append({'provider': name, 'call': call, 'timeout': timeout, 'strategy': 'native_full',
+                              'symbol_count': len(symbols)})
     elif capability.get('native_batch') and symbols:
         size = min(settings['batch_size'], capability.get('batch_limit', settings['batch_size']))
         for offset in range(0, len(symbols), size):
@@ -579,7 +600,9 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
         missing_cells = any(row.get(field) is None for row in rows.values() for field in request.fields)
         failed = any(outcome['status'] in {'error', 'timeout', 'not_attempted'} or
                      (outcome['status'] == 'success' and not outcome['result'].get('complete', True)) for outcome in outcomes)
-        native_success = any(outcome['status'] == 'success' and outcome['task']['strategy'] == 'native_full' for outcome in outcomes)
+        native_success = any(
+            outcome['status'] == 'success' and outcome['task']['strategy'] in {'native_full', 'native_range'}
+            for outcome in outcomes)
         symbols_seen = {symbol for symbol, day in rows}
         if request.provider != 'auto' or (not missing_cells and not failed and (native_success or set(symbols) <= symbols_seen)):
             break
@@ -618,8 +641,11 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
     failed_tasks = any(outcome['status'] != 'success' or not outcome['result'].get('complete', True) for outcome in task_outcomes)
     truncated = any(outcome['status'] == 'success' and outcome['result'].get('truncated') for outcome in task_outcomes)
     missing_cells = any(row.get(field) is None for row in rows.values() for field in request.fields)
+    timed_out = any(outcome['status'] in {'timeout', 'not_attempted'} for outcome in task_outcomes)
+    if timed_out:
+        notes.append('部分请求因时限中止，已保留已成功的数据；complete=false，不能当作完整结果')
     complete = bool(universe_info['complete']) and not failed_tasks and not truncated and not missing_cells and all(
-        item['status'] == 'success' for item in per_symbol.values()) and bool(data)
+        item['status'] == 'success' for item in per_symbol.values()) and bool(data) and not timed_out
     actual_dates = sorted({row['date'] for row in data})
     coverage = {'status': 'complete' if complete else 'partial' if data else 'empty',
                 'expected_rows': len(symbols) * len(calendar), 'returned_rows': len(data), 'returned_symbols': len({row['symbol'] for row in data}),
@@ -636,7 +662,7 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
 async def query_market_daily(request):
     request = MarketDailyRequest.model_validate(request.model_dump())
     c = config.load(); settings = _settings(c); start = time.monotonic()
-    deadline = start + settings['max_elapsed_seconds']
+    deadline = _query_deadline(start, settings, request.symbols)
     payload = await _daily_data(request, c, deadline, settings)
     payload['elapsed_seconds'] = round(time.monotonic() - start, 2)
     return _store('daily', request, payload, request.top_n)
@@ -673,7 +699,7 @@ async def _returns_window(request, c, deadline, settings):
 async def query_market_returns(request):
     request = MarketReturnsRequest.model_validate(request.model_dump())
     c = config.load(); settings = _settings(c); start = time.monotonic()
-    deadline = start + settings['max_elapsed_seconds']
+    deadline = _query_deadline(start, settings, request.symbols)
     baseline, window, calendar_attempts, calendar_raws, calendar_provider = await _returns_window(request, c, deadline, settings)
     actual_end = window[-1]
     daily_request = MarketDailyRequest(scope=request.scope, symbols=request.symbols, provider=request.provider,

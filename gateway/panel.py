@@ -28,11 +28,12 @@ from .market import (
     _align_daily_dates,
     _calendar,
     _merge_result,
+    _query_deadline,
     _run_tasks,
     _scope_symbols,
     _settings,
 )
-from .market_provider import MARKET_FIELDS, normalize_symbol
+from .market_provider import MARKET_FIELDS, normalize_symbol, tushare_prefers_symbol_range
 from .tabular import (
     MAX_MCP_PREVIEW_BYTES,
     PREVIEW_COL_LIMIT,
@@ -301,15 +302,20 @@ def _build_panel_tasks(name, scope, kind, symbols, start_date, end_date, trade_d
     }
     tasks = []
     if mode == 'native_full':
-        if adjust != 'none':
+        use_symbol_range = name == 'tushare' and tushare_prefers_symbol_range(symbols, trade_dates)
+        if adjust != 'none' or use_symbol_range:
+            strategy = 'native_range' if use_symbol_range else 'native_full'
+            range_timeout = timeout
+            if use_symbol_range:
+                range_timeout = max(timeout, min(90, int(settings.get('explicit_symbols_max_elapsed_seconds', 90))))
             tasks.append({'provider': name, 'call': {**base, 'operation': 'daily', 'symbols': symbols},
+                          'timeout': range_timeout, 'strategy': strategy, 'symbol_count': len(symbols)})
+            return tasks, strategy
+        for day in trade_dates:
+            tasks.append({'provider': name,
+                          'call': {**base, 'operation': 'daily', 'start_date': day, 'end_date': day,
+                                   'trade_dates': [day], 'symbols': symbols},
                           'timeout': timeout, 'strategy': 'native_full', 'symbol_count': len(symbols)})
-        else:
-            for day in trade_dates:
-                tasks.append({'provider': name,
-                              'call': {**base, 'operation': 'daily', 'start_date': day, 'end_date': day,
-                                       'trade_dates': [day], 'symbols': symbols},
-                              'timeout': timeout, 'strategy': 'native_full', 'symbol_count': len(symbols)})
         return tasks, 'native_full'
 
     if mode == 'native_batch':
@@ -567,7 +573,7 @@ async def _fetch_panel_grid(scope, kind, symbols, start_date, end_date, trade_da
         symbols_seen = {sym for sym, _ in rows}
         # For a native_full exchange table (e.g. Tushare daily/fund_daily), symbols absent on a given date
         # are simply suspended or not listed yet; do not trigger slow fallback across all remaining providers.
-        native_full_satisfied = mode == 'native_full' and ok_any and bool(symbols_seen) and not missing_cells
+        native_full_satisfied = mode in {'native_full', 'native_range'} and ok_any and bool(symbols_seen) and not missing_cells
         if provider != 'auto' or native_full_satisfied or (ok_any and not missing_cells and set(symbols) <= symbols_seen):
             break
 
@@ -581,7 +587,7 @@ async def query_market_cross_section(request: CrossSectionRequest):
     c = config.load()
     settings = _settings(c)
     start = time.monotonic()
-    deadline = start + settings['max_elapsed_seconds']
+    deadline = _query_deadline(start, settings, request.symbols)
     cal_start = (date.fromisoformat(request.date) - timedelta(days=31)).isoformat()
     cal_end = (date.fromisoformat(request.date) + timedelta(days=31)).isoformat()
     all_dates, cal_att, cal_raw, cal_prov = await _calendar(cal_start, cal_end, request.provider, c, deadline, settings)
@@ -640,7 +646,10 @@ async def query_market_cross_section(request: CrossSectionRequest):
     providers = list(dict.fromkeys(src for row_src in sources_list for src in row_src.values()))
     non_empty_rows = sum(1 for r in records_list if any(r.get(f) is not None for f in columns))
     missing_cells = sum(1 for r in records_list for f in columns if r.get(f) is None)
-    complete = bool(records_list) and missing_cells == 0 and universe_info['complete']
+    timed_out = any(a.get('status') in {'timeout', 'not_attempted'} for a in attempts)
+    if timed_out:
+        notes.append('部分请求因时限中止，已保留已成功的数据；complete=false，不能当作完整结果')
+    complete = bool(records_list) and missing_cells == 0 and universe_info['complete'] and not timed_out
 
     payload = {
         'status': 'success' if complete else ('empty' if non_empty_rows == 0 else 'partial'),
@@ -681,7 +690,7 @@ async def query_market_time_series(request: TimeSeriesRequest):
     c = config.load()
     settings = _settings(c)
     start = time.monotonic()
-    deadline = start + settings['max_elapsed_seconds']
+    deadline = _query_deadline(start, settings, request.symbols)
     cal_start = (date.fromisoformat(request.start_date) - timedelta(days=31)).isoformat()
     cal_end = (date.fromisoformat(request.end_date) + timedelta(days=31)).isoformat()
     all_dates, cal_att, cal_raw, cal_prov = await _calendar(cal_start, cal_end, request.provider, c, deadline, settings)
@@ -726,7 +735,10 @@ async def query_market_time_series(request: TimeSeriesRequest):
     providers = list(dict.fromkeys(src for row_src in prov_map.values() for src in row_src.values()))
     total_cells = len(index_dates) * len(columns)
     missing_cells = sum(1 for row_vals in matrix_rows for v in row_vals if v is None)
-    complete = bool(index_dates) and missing_cells == 0 and universe_info['complete']
+    timed_out = any(a.get('status') in {'timeout', 'not_attempted'} for a in attempts)
+    if timed_out:
+        notes.append('部分请求因时限中止，已保留已成功的数据；complete=false，不能当作完整结果')
+    complete = bool(index_dates) and missing_cells == 0 and universe_info['complete'] and not timed_out
 
     payload = {
         'status': 'success' if complete else ('empty' if total_cells == 0 or missing_cells == total_cells else 'partial'),
