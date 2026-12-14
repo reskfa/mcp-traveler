@@ -4,6 +4,8 @@ import re
 from datetime import date
 
 from .index_series import infer_series_frequency, row_date
+from .market_provider import is_index_symbol
+from .parsing import choice_identity
 
 
 def _walk_hints(raw, hints):
@@ -66,6 +68,9 @@ def coverage(raw, data, query=None):
         result['range_mismatch']=mismatch
         if mismatch:
             result['note']=(result['note']+' 请求区间与实际返回区间不一致。').strip()
+        if not data and is_index_symbol((query or {}).get('symbol')):
+            result['status']='partial'
+            result['note']=(result['note']+' 上游未返回该指数日线，不能视为取数成功或完整。').strip()
     if hints.get('auxiliary_blocks'):
         result['auxiliary_blocks']=hints['auxiliary_blocks']
         result['note']=(result['note']+' 月度或盘中块已隔离，未并入日度收盘价。').strip()
@@ -146,6 +151,8 @@ def _row_has_field(row, field):
         if val in (None, ''):
             continue
         compact=re.sub(r'\s+', '', str(key))
-        if compact in {'收盘', 'close', 'CLOSE', 'Close'} or '收盘价' in compact:
+        if compact in {'收盘', 'close', 'CLOSE', 'Close', 'value', '值'} or '收盘价' in compact:
+            return True
+        if choice_identity(key):
             return True
     return False

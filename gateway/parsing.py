@@ -118,6 +118,11 @@ def choice_timestamp(header):
     return None
 
 CHOICE_ROW_TABLE_COLUMNS = {'序号', '代码', '证券代码', '股票代码', '债券代码', '基金代码', '指数代码', '产品代码', '名称', '股票简称', '证券简称', '债券简称', '基金简称', '基金名称', '指数名称', '指数简称', '产品简称'}
+_WIDE_META_KEYS = CHOICE_ROW_TABLE_COLUMNS | {
+    'symbol', 'ts_code', 'code', 'security_code', 'date', 'trade_date', 'end_date', '日期', '交易日期',
+    '数据日期', '时间', '时间戳', 'row_kind', 'snapshot_time', 'frequency', 'is_intraday',
+    'market_cap_status', 'flow_status', 'availability_note', 'Wind代码',
+}
 
 def is_choice_row_table(block):
     columns=block.get('columns') if isinstance(block,dict) else None
@@ -174,7 +179,7 @@ def unpivot_choice_sheet(sheet):
     """
     if is_choice_row_table(sheet):
         columns=list(sheet.get('columns') or [])
-        return [dict(zip(columns, item)) for item in (sheet.get('items') or [])]
+        return explode_wide_symbol_columns([dict(zip(columns, item)) for item in (sheet.get('items') or [])])
     columns=list(sheet.get('columns') or [])
     items=list(sheet.get('items') or [])
     if not columns:
@@ -200,7 +205,7 @@ def unpivot_choice_sheet(sheet):
                 if col_index<len(item):row[str(item[0])]=item[col_index]
             if any(k not in ('证券代码','date','row_kind','snapshot_time','frequency','is_intraday') for k in row):
                 rows.append(row)
-        return rows
+        return explode_wide_symbol_columns(rows)
     # Symbol columns: each header is a security. Values in that column belong to that code.
     if n_symbol_headers:
         rows=[]
@@ -215,9 +220,10 @@ def unpivot_choice_sheet(sheet):
                     row=_choice_label_row(code, day, 'history', None, 'daily', False)
                     row['value']=item[i+1]
                     metric=str(columns[0]).strip() if columns[0] and not choice_identity(columns[0]) and not snapshot_time else None
-                    if metric and metric not in ('日期','时间','时间戳'):row[metric]=row.pop('value')
+                    if metric and metric not in ('日期','时间','时间戳'):
+                        row[metric]=row.pop('value')
                     rows.append(row)
-            return rows
+            return explode_wide_symbol_columns(rows)
         is_snapshot=bool(snapshot_time) or n_date_items==0
         row_kind='snapshot' if is_snapshot else 'history'
         snap_intraday=bool(snapshot_time and _header_is_intraday(snapshot_time))
@@ -235,7 +241,7 @@ def unpivot_choice_sheet(sheet):
                 if i+1<len(item):row[str(item[0])]=item[i+1]
             if any(k not in ('证券代码','date','row_kind','snapshot_time','frequency','is_intraday') for k in row):
                 rows.append(row)
-        return rows
+        return explode_wide_symbol_columns(rows)
     # Fallback: original single-identity × header columns behaviour.
     identity=sheet_identity
     rows=[]
@@ -253,7 +259,76 @@ def unpivot_choice_sheet(sheet):
             if col_index<len(item):row[str(item[0])]=item[col_index]
         if any(k not in ('证券代码','date','row_kind','snapshot_time','frequency','is_intraday') for k in row):
             rows.append(row)
-    return rows
+    return explode_wide_symbol_columns(rows)
+
+
+def _row_symbol_columns(row):
+    cols = []
+    if not isinstance(row, dict):
+        return cols
+    for key in row:
+        if key in _WIDE_META_KEYS:
+            continue
+        ident = choice_identity(key)
+        if ident:
+            cols.append((str(key), ident))
+    return cols
+
+
+def explode_wide_symbol_columns(rows):
+    """Split leftover Choice wide rows so each security is its own record.
+
+    A batch sheet may keep 证券代码 as the first name and put the rest in
+    「名称(代码)」 columns. Coverage, cache and missing_symbols must see every code.
+    """
+    if not rows:
+        return list(rows or [])
+    if not any(_row_symbol_columns(row) for row in rows if isinstance(row, dict)):
+        return list(rows)
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            out.append(row)
+            continue
+        symbol_cols = _row_symbol_columns(row)
+        if not symbol_cols:
+            out.append(row)
+            continue
+        symbol_keys = {key for key, _ in symbol_cols}
+        day = row.get('date') or choice_date(row.get('时间') or row.get('日期') or row.get('trade_date') or row.get('交易日期'))
+        metric_keys = [key for key in row if key not in _WIDE_META_KEYS and key not in symbol_keys]
+        close_like = next(
+            (key for key in metric_keys
+             if compact(key) in {'收盘', 'close', '收盘价'} or '收盘价' in compact(key)),
+            None,
+        )
+        metric = close_like or (metric_keys[0] if len(metric_keys) == 1 else None)
+        base_ident = choice_identity(row.get('证券代码') or row.get('symbol'))
+        slim = {key: val for key, val in row.items() if key not in symbol_keys}
+        if day and not slim.get('date'):
+            slim['date'] = day
+        if base_ident:
+            slim.setdefault('证券代码', base_ident)
+        if any(key not in _WIDE_META_KEYS for key in slim):
+            out.append(slim)
+        emitted = {choice_identity(slim.get('证券代码'))} if any(key not in _WIDE_META_KEYS for key in slim) else set()
+        emitted.discard(None)
+        for col, code in symbol_cols:
+            val = row.get(col)
+            if val in (None, ''):
+                continue
+            if code in emitted and metric_keys:
+                continue
+            new = {key: val for key, val in row.items() if key in _WIDE_META_KEYS and key not in symbol_keys}
+            new['证券代码'] = code
+            if day:
+                new['date'] = day
+            new[metric or 'value'] = val
+            new.setdefault('row_kind', row.get('row_kind') or 'history')
+            out.append(new)
+            emitted.add(code)
+    return out
+
 
 def tables(obj):
     """Read actual data blocks, excluding vendor UI/presentation metadata."""
@@ -274,17 +349,18 @@ def tables(obj):
                 if len(codes)==1:
                     code=next(iter(codes))
                     for row in rows:row.setdefault('证券代码',code)
-                result.extend((row,{}) for row in rows);return
+                result.extend((row,{}) for row in explode_wide_symbol_columns(rows));return
             if is_choice_sheet(x):
                 result.extend((row,{}) for row in unpivot_choice_sheet(x));return
             if isinstance(x.get('columns'),list) and isinstance(x.get('rows'),list):
                 cols=x['columns']; units={c['name']:c.get('unit','') for c in cols}
                 for k,v in x.get('indicator_units',{}).items(): units[k.split(' ')[0]]=v
-                result.extend([(dict(zip([c['name'] for c in cols],r)),units) for r in x['rows']]);return
+                mapped=[dict(zip([c['name'] for c in cols],r)) for r in x['rows']]
+                result.extend((row,units) for row in explode_wide_symbol_columns(mapped));return
             if 'Rows' in x and isinstance(x['Rows'],list):
-                result.extend((r,{}) for r in x['Rows'] if isinstance(r,dict));return
+                result.extend((r,{}) for r in explode_wide_symbol_columns([r for r in x['Rows'] if isinstance(r,dict)]));return
             if 'rows' in x and isinstance(x['rows'],list) and all(isinstance(r,dict) for r in x['rows']):
-                result.extend((r,{}) for r in x['rows']);return
+                result.extend((r,{}) for r in explode_wide_symbol_columns(x['rows']));return
             if isinstance(x.get('answer'),str): result.extend((r,{'__indicator_params__':x.get('indicators_params',{})}) for r in markdown_rows(x['answer']));return
             if isinstance(x.get('answer'),dict):
                 for key,val in x['answer'].items():
@@ -299,7 +375,7 @@ def tables(obj):
                 if k not in ['structuredContent','_meta','dataCard','dataFunction','request','candidateEntities','outputSchema']:visit(v)
         elif isinstance(x,list):
             if x and all(isinstance(v,dict) and ('code' in v or '证券代码' in v) for v in x):
-                result.extend((v,{}) for v in x)
+                result.extend((v,{}) for v in explode_wide_symbol_columns(x))
             else:
                 for v in x:visit(v)
     visit(obj)

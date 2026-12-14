@@ -44,13 +44,14 @@ from .market_provider import (
     normalize_symbol,
 )
 from .panel import PANEL_DEFAULT_ROUTE
-from .parsing import normalize_exploration_rows, tables
+from .parsing import choice_identity, explode_wide_symbol_columns, normalize_exploration_rows, tables
 from .sdk_catalog import (
     build_akshare_params,
     build_tushare_params,
     load_akshare_catalog,
     load_tushare_catalog,
     search_sdk_candidates,
+    tushare_override_entry,
 )
 from .tabular import describe_rows, preview_notice, write_csv_and_describe
 
@@ -112,8 +113,10 @@ def _infer_scope(symbol: str | None, symbols: list[str] | None, scope: Scope | N
 
 CHOICE_OUTPUT_ROW_BUDGET = 240
 CHOICE_MAX_CHUNK_SYMBOLS = 40
+CHOICE_MAX_WIDE_SYMBOL_COLUMNS = 11
 CHOICE_MAX_CONCURRENCY = 5
 CHOICE_MAX_ISOLATION_CALLS = 40
+TUSHARE_PROBE_ROW_CAP = 6000
 _CN_TZ = timezone(timedelta(hours=8))
 
 
@@ -250,7 +253,8 @@ def _build_mcp_prompt(req: ExploreFieldRequest, provider: str = '') -> str:
     else:
         when = '最新可用日期或最新报告期'
     suffix_note = (
-        '证券代码必须保留原始后缀（如 000922.CSI），不要改写成 .SH/.SZ/.BJ，也不要把指数和同码股票混在一张表。'
+        '证券代码必须保留原始后缀（如 000922.CSI、000688.SH、399006.SZ），'
+        '不要把交易所指数改写成股票、也不要把 000xxx.SZ 普通股票当成指数。'
         if req.scope == 'index' else ''
     )
     return (
@@ -423,8 +427,9 @@ def _choice_chunk_size(req: ExploreFieldRequest) -> int:
         # Estimate trading days conservatively (~5/7 of calendar span for multi-week spans)
         trading_est = span if span <= 7 else max(5, int(span * 5 / 7) + 1)
         trading_est = max(1, min(trading_est, 20))
-        return max(1, min(CHOICE_MAX_CHUNK_SYMBOLS, CHOICE_OUTPUT_ROW_BUDGET // (trading_est + 1)))
-    return CHOICE_MAX_CHUNK_SYMBOLS
+        return max(1, min(CHOICE_MAX_CHUNK_SYMBOLS, CHOICE_MAX_WIDE_SYMBOL_COLUMNS,
+                          CHOICE_OUTPUT_ROW_BUDGET // (trading_est + 1)))
+    return min(CHOICE_MAX_CHUNK_SYMBOLS, CHOICE_MAX_WIDE_SYMBOL_COLUMNS)
 
 
 def _cn_today_iso() -> str:
@@ -478,12 +483,12 @@ def _save_choice_cache(tool_name: str, req: ExploreFieldRequest, new_rows: list[
     if not new_rows or not _choice_cache_eligible(req):
         return
     grouped: dict[str, list[dict]] = {}
-    for row in new_rows:
-        sym = _symbol_of_row(row)
-        if not sym:
-            continue
-        code = normalize_symbol(sym) or str(sym).upper()
-        grouped.setdefault(code, []).append(row)
+    for row in explode_wide_symbol_columns(new_rows):
+        for code in _symbols_in_row(row):
+            projected = _project_row_to_symbol(row, code)
+            if not projected:
+                continue
+            grouped.setdefault(code, []).append(projected)
     if not grouped:
         return
     path = _choice_cache_path(tool_name, req)
@@ -505,8 +510,48 @@ def _symbol_of_row(row: dict) -> str | None:
     for key in IDENTITY_COLUMNS:
         val = row.get(key)
         if val:
-            return str(val).upper()
+            ident = choice_identity(val) or str(val).upper()
+            return normalize_symbol(ident) or ident
     return None
+
+
+def _symbols_in_row(row: dict) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw) -> None:
+        ident = choice_identity(raw) or (normalize_symbol(raw) if raw not in (None, '') else None)
+        if not ident:
+            return
+        code = normalize_symbol(ident) or str(ident).upper()
+        if code in seen:
+            return
+        seen.add(code)
+        found.append(code)
+
+    add(_symbol_of_row(row))
+    for key in row:
+        add(key)
+        add(choice_identity(key))
+    return found
+
+
+def _project_row_to_symbol(row: dict, symbol: str) -> dict | None:
+    want = normalize_symbol(symbol) or str(symbol).upper()
+    keep = {}
+    for key, val in row.items():
+        ident = choice_identity(key)
+        if ident:
+            code = normalize_symbol(ident) or ident
+            if code != want and _code6(code) != _code6(want):
+                continue
+        keep[key] = val
+    codes = _symbols_in_row(keep) or _symbols_in_row(row)
+    if want not in codes and _code6(want) not in {_code6(c) for c in codes}:
+        return None
+    if '证券代码' in keep or _symbol_of_row(keep):
+        keep['证券代码'] = want
+    return keep
 
 
 def _chunked(items: list[str], size: int) -> list[list[str]]:
@@ -531,13 +576,17 @@ def _mcp_text_preview(raw) -> str:
 
 def _rows_from_raw(raw) -> tuple[list[dict], dict]:
     extracted = tables(raw)
-    rows = [r for r, _ in extracted]
+    rows = explode_wide_symbol_columns([r for r, _ in extracted])
     units = extracted[0][1] if extracted else {}
     return rows, units
 
 
 def _missing_symbols(requested: list[str], rows: list[dict]) -> list[str]:
-    got = {normalize_symbol(_symbol_of_row(r)) or _code6(_symbol_of_row(r)) for r in rows}
+    got = set()
+    for row in rows:
+        for code in _symbols_in_row(row):
+            got.add(code)
+            got.add(_code6(code))
     got.discard(None)
     missing = []
     for s in requested:
@@ -545,15 +594,14 @@ def _missing_symbols(requested: list[str], rows: list[dict]) -> list[str]:
         if ns in got:
             continue
         code = _code6(s)
-        same_code = [g for g in got if g and _code6(g) == code]
-        if same_code:
+        if code and code in got:
             continue
         missing.append(s)
     return missing
 
 
 def _finalize_explore_rows(rows: list[dict], units: dict | None = None) -> tuple[list[dict], dict, list[str]]:
-    normalized, amount_units, missing_mv = normalize_exploration_rows(rows)
+    normalized, amount_units, missing_mv = normalize_exploration_rows(explode_wide_symbol_columns(rows))
     merged = dict(units or {})
     merged.update(amount_units)
     return normalized, merged, missing_mv
@@ -590,7 +638,10 @@ async def _choice_collect(provider: str, tool: dict, req: ExploreFieldRequest, t
         c6 = normalize_symbol(sym) or str(sym).upper()
         hit = cached_by_sym.get(c6)
         if hit:
-            rows.extend(dict(r) for r in hit)
+            for raw_row in hit:
+                projected = _project_row_to_symbol(dict(raw_row), c6)
+                if projected:
+                    rows.append(projected)
             cache_hits += 1
         else:
             uncached_symbols.append(sym)
@@ -660,6 +711,11 @@ async def _choice_collect(provider: str, tool: dict, req: ExploreFieldRequest, t
             return
         if chunk_rows:
             fresh_rows.extend(chunk_rows)
+            leftover = _missing_symbols(chunk, chunk_rows)
+            if leftover:
+                err = await isolate(leftover)
+                if err:
+                    return
             return
         if len(chunk) == 1:
             if chunk[0] not in missing:
@@ -736,7 +792,12 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                     units = dict(cached.get('units') or {})
                     cache_hits = 1
             if hit_rows is not None:
-                args, raw, rows, text_preview = None, {'cache_hit': True}, hit_rows, ''
+                projected = []
+                for raw_row in hit_rows:
+                    keep = _project_row_to_symbol(dict(raw_row), c6) if single_sym else dict(raw_row)
+                    if keep:
+                        projected.append(keep)
+                args, raw, rows, text_preview = None, {'cache_hit': True}, projected, ''
             else:
                 args, raw, rows, units, text_preview = await _invoke_mcp_tool(provider, tool, req, timeout)
                 if not rows and _quota_error_text(text_preview):
@@ -832,17 +893,134 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         }, {'provider': provider, 'tool': tool['name'], 'error': msg})
 
 
+def _sdk_row_code(row: dict) -> str | None:
+    for key in ('ts_code', 'symbol', 'index_code', '证券代码'):
+        val = row.get(key)
+        if val:
+            return normalize_symbol(val) or str(val).upper()
+    return None
+
+
+def _sdk_looks_unfiltered(req: ExploreFieldRequest, rows: list[dict], kwargs: dict) -> bool:
+    wanted = [normalize_symbol(s) or s for s in (req.symbols or ([req.symbol] if req.symbol else []))]
+    if not wanted or not rows:
+        return False
+    got = {code for row in rows if (code := _sdk_row_code(row))}
+    if len(rows) >= TUSHARE_PROBE_ROW_CAP:
+        return True
+    if not kwargs.get('ts_code') and not kwargs.get('index_code') and len(got) > max(len(wanted) * 5, 30):
+        return True
+    if len(got) > max(len(wanted) * 5, 30) and not set(wanted) <= got:
+        return True
+    return False
+
+
+def _sdk_date_incomplete(req: ExploreFieldRequest, rows: list[dict]) -> bool:
+    if not req.start_date or not req.end_date or not rows:
+        return False
+    from .parsing import norm_date
+    days = sorted({d for row in rows if (d := norm_date(row.get('trade_date') or row.get('date') or row.get('日期')))})
+    if not days:
+        return False
+    start_gap = (date.fromisoformat(days[0]) - date.fromisoformat(req.start_date)).days
+    end_gap = (date.fromisoformat(req.end_date) - date.fromisoformat(days[-1])).days
+    return start_gap > 5 or end_gap > 5
+
+
+def _filter_sdk_rows_to_symbols(req: ExploreFieldRequest, rows: list[dict]) -> list[dict]:
+    wanted = {normalize_symbol(s) or s for s in (req.symbols or ([req.symbol] if req.symbol else []))}
+    if not wanted:
+        return rows
+    kept = [row for row in rows if (code := _sdk_row_code(row)) in wanted]
+    return kept or rows
+
+
+async def _sdk_fetch_rows(provider: str, top: dict, req: ExploreFieldRequest, kwargs: dict, timeout: int):
+    """Call an SDK probe, fetching per-symbol when a symbols filter was requested."""
+    meta = {}
+
+    async def call(kw):
+        res = await core.invoke(provider, {'sdk_probe': {'api_name': top['api_name'], 'kwargs': kw}}, timeout)
+        return res.get('rows') or []
+
+    rows = await call(kwargs)
+    wanted = list(req.symbols or [])
+    needs_identity = 'ts_code' in set(top.get('params') or []) or 'index_code' in set(top.get('params') or [])
+    unfiltered = provider == 'tushare' and bool(wanted) and _sdk_looks_unfiltered(req, rows, kwargs)
+    incomplete = provider == 'tushare' and bool(wanted) and needs_identity and (
+        unfiltered or _sdk_date_incomplete(req, rows) or _missing_symbols(wanted, rows)
+    )
+    if incomplete and wanted and needs_identity:
+        identity_key = 'index_code' if 'index_code' in kwargs or (
+            'index_code' in set(top.get('params') or []) and 'ts_code' not in set(top.get('params') or [])
+        ) else 'ts_code'
+        base = {k: v for k, v in kwargs.items() if k not in {'ts_code', 'index_code'}}
+        merged = []
+        for symbol in wanted:
+            part = await call({**base, identity_key: symbol})
+            merged.extend(part)
+        if merged:
+            rows = merged
+            kwargs = {**base, identity_key: ','.join(wanted)}
+            meta['per_symbol_fetch'] = True
+        unfiltered = _sdk_looks_unfiltered(req, rows, kwargs)
+        if unfiltered:
+            rows = _filter_sdk_rows_to_symbols(req, rows)
+            still = _sdk_looks_unfiltered(req, rows, kwargs) or _sdk_date_incomplete(req, rows)
+            if still:
+                meta.update({
+                    'truncated': True,
+                    'unfiltered_market_dump': True,
+                    'upstream_row_limit': TUSHARE_PROBE_ROW_CAP,
+                    'note': (
+                        f'上游 {top["api_name"]} 单次约 {TUSHARE_PROBE_ROW_CAP} 行上限，'
+                        '未按请求的 symbols/日期返回完整结果；不能把截断后的全市场近几日当作本次成功结果。'
+                    ),
+                })
+        elif _sdk_date_incomplete(req, rows) or _missing_symbols(wanted, rows):
+            meta.update({
+                'truncated': True,
+                'note': '按代码取数后仍未覆盖请求的证券或日期区间，结果不完整。',
+            })
+    elif unfiltered:
+        meta.update({
+            'truncated': True,
+            'unfiltered_market_dump': True,
+            'upstream_row_limit': TUSHARE_PROBE_ROW_CAP if len(rows) >= TUSHARE_PROBE_ROW_CAP else None,
+            'note': (
+                f'上游 {top["api_name"]} 未按 symbols 过滤，返回疑似全市场截断结果，不能当作本次请求的成功结果。'
+            ),
+        })
+    elif _sdk_date_incomplete(req, rows) and wanted:
+        meta.update({'truncated': True, 'note': '返回日期未覆盖请求区间，结果不完整。'})
+    if wanted and rows and not meta.get('unfiltered_market_dump'):
+        filtered = _filter_sdk_rows_to_symbols(req, rows)
+        if filtered:
+            rows = filtered
+    return rows, kwargs, meta
+
+
 async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, timeout: int, exp_id: str) -> tuple[dict, dict]:
     tick = time.monotonic()
     override = (req.tool_overrides or {}).get(provider)
     candidates = search_sdk_candidates(provider, req.request, scope=req.scope or 'stock', limit=5)
     if override:
-        catalog_all = load_tushare_catalog() if provider == 'tushare' else load_akshare_catalog()
-        forced = next((c for c in catalog_all if c['api_name'] == override), None)
-        if forced:
-            candidates = [{**forced, 'score': 999.0}, *[c for c in candidates if c['api_name'] != override]]
+        if provider == 'tushare':
+            forced = tushare_override_entry(override)
+            catalog_hit = next((c for c in load_tushare_catalog() if c['api_name'] == override), None)
+            if catalog_hit:
+                if catalog_hit.get('fields') and not forced.get('fields'):
+                    forced = {**forced, 'fields': catalog_hit['fields']}
+                if catalog_hit.get('title'):
+                    forced['title'] = catalog_hit['title']
+            candidates = [forced, *[c for c in candidates if c['api_name'] != override]]
         else:
-            candidates = [{'api_name': override, 'title': override, 'params': ['ts_code', 'trade_date', 'start_date', 'end_date', 'period'], 'fields': [], 'score': 999.0}, *candidates]
+            catalog_all = load_akshare_catalog()
+            forced = next((c for c in catalog_all if c['api_name'] == override), None)
+            if forced:
+                candidates = [{**forced, 'score': 999.0}, *[c for c in candidates if c['api_name'] != override]]
+            else:
+                candidates = [{'api_name': override, 'title': override, 'params': ['symbol', 'start_date', 'end_date'], 'fields': [], 'score': 999.0}, *candidates]
     compact_candidates = [
         {
             'api_name': c['api_name'],
@@ -882,21 +1060,27 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         }, {'provider': provider, 'candidates': compact_candidates})
 
     try:
-        res = await core.invoke(provider, {'sdk_probe': {'api_name': top['api_name'], 'kwargs': kwargs}}, timeout)
-        rows = res.get('rows') or []
-        raw = {'rows': rows, 'api_name': top['api_name'], 'kwargs': kwargs}
+        rows, kwargs, fetch_meta = await _sdk_fetch_rows(provider, top, req, kwargs, timeout)
+        raw = {'rows': rows, 'api_name': top['api_name'], 'kwargs': kwargs, **fetch_meta}
         rows, raw, index_hints, identity = _apply_index_row_guards(req, rows, raw)
         from .coverage import coverage
         cov = coverage(raw, rows, query=_coverage_query(req, provider))
         if index_hints.get('identity_conflict'):
             cov['identity_conflict'] = index_hints['identity_conflict']
+        if fetch_meta.get('truncated'):
+            cov['truncated'] = True
+            cov['status'] = 'partial'
+            cov['note'] = fetch_meta.get('note') or cov.get('note')
+            if fetch_meta.get('upstream_row_limit'):
+                cov['upstream_row_limit'] = fetch_meta['upstream_row_limit']
         core.record(provider, True)
         summary = _summarize_rows(rows, preview_limit=10)
         csv_path = None
         desc = describe_rows(rows, summary['columns'])
         if rows:
             csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/explorations' / f'{exp_id}_{provider}.csv', summary['columns'])
-        status = 'ok' if rows else 'empty'
+        unfiltered = bool(fetch_meta.get('unfiltered_market_dump'))
+        status = 'ok' if rows and not unfiltered else ('truncated' if unfiltered else ('empty' if not rows else 'ok'))
         if index_hints.get('identity_unresolved'):
             status = 'identity_conflict'
         entry = {
@@ -910,15 +1094,15 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             **summary,
             'describe': desc,
             'csv_path': csv_path,
-            'truncated': bool(cov.get('truncated')),
+            'truncated': bool(cov.get('truncated') or unfiltered),
             'coverage': cov,
         }
         if identity:
             entry.update({k: v for k, v in identity.items() if v})
         if index_hints.get('identity_conflict'):
             entry['identity_conflict'] = index_hints['identity_conflict']
-        if cov.get('truncated') and cov.get('note'):
-            entry['truncation_warning'] = cov['note']
+        if (cov.get('truncated') or unfiltered) and (cov.get('note') or fetch_meta.get('note')):
+            entry['truncation_warning'] = fetch_meta.get('note') or cov.get('note')
         if len(rows) > len(summary['preview']):
             entry['preview_notice'] = preview_notice(len(summary['preview']), len(rows), csv_path)
         if not rows:
@@ -926,6 +1110,10 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             # unless the upstream actually said so (those land in except).
             entry['note'] = (
                 f'{provider} {top["api_name"]} 返回 0 行（status=empty），不视为成功取数。'
+            )
+        elif unfiltered:
+            entry['note'] = fetch_meta.get('note') or (
+                f'{provider} {top["api_name"]} 未按请求的 symbols 过滤且疑似触达单次行数上限，不能当作本次请求的成功结果。'
             )
         return entry, {'provider': provider, 'api_name': top['api_name'], 'kwargs': kwargs, 'row_count': len(rows), 'csv_path': csv_path, 'raw': raw}
     except Exception as exc:

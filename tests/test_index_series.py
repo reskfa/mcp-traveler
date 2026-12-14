@@ -51,7 +51,13 @@ def test_normalize_symbol_keeps_csi_and_does_not_rewrite_to_exchange():
     assert mp.normalize_symbol('932000.CSI') != '932000.SH'
     assert mp.normalize_symbol('000922.FOO') is None
     assert mp.is_index_symbol('000922.CSI')
+    assert mp.is_index_symbol('000688.SH')
+    assert mp.is_index_symbol('399006.SZ')
     assert not mp.is_index_symbol('000922.SZ')
+    assert not mp.is_index_symbol('000001.SZ')
+    assert not mp.is_index_symbol('000688.SZ')
+    assert not mp.is_index_symbol('688256.SH')
+    assert not mp.is_index_symbol('399006.SH')
     assert mp.coerce_symbol_to_requested('000922', ['000922.CSI']) == '000922.CSI'
     assert mp.coerce_symbol_to_requested('000922.CSI', ['000922.SZ']) == '000922.CSI'
     assert mp.coerce_symbol_to_requested('000922.SH', ['000922.CSI']) == '000922.CSI'
@@ -84,6 +90,10 @@ def test_query_daily_prices_accepts_csi_and_stock_only_validators_stay_tight():
     with pytest.raises(ValueError, match='不接受复权'):
         core.Query(dataset='daily_prices', symbol='000922.CSI', start_date='2005-01-01', end_date='2026-12-07', adjust='qfq')
     core.Query(dataset='daily_prices', symbol='600519.SH', start_date='2025-11-03', end_date='2025-11-05')
+    core.Query(dataset='daily_prices', symbol='000688.SH', start_date='2026-12-01', end_date='2026-12-11')
+    core.Query(dataset='daily_prices', symbol='399006.SZ', start_date='2026-12-01', end_date='2026-12-11')
+    with pytest.raises(ValueError, match='不接受复权'):
+        core.Query(dataset='daily_prices', symbol='000688.SH', start_date='2026-12-01', end_date='2026-12-11', adjust='qfq')
 
 
 def test_market_and_panel_index_scope_accepts_csi_stock_scope_rejects():
@@ -103,6 +113,16 @@ def test_market_and_panel_index_scope_accepts_csi_stock_scope_rejects():
         m.MarketUniverseRequest(scope='index')
     with pytest.raises(ValueError, match='格式不正确'):
         m.MarketDailyRequest(scope='index', start_date='2026-01-01', end_date='2026-01-05', symbols=['000922.SZ'])
+    with pytest.raises(ValueError, match='格式不正确'):
+        m.MarketDailyRequest(scope='index', start_date='2026-01-01', end_date='2026-01-05', symbols=['000001.SZ'])
+    with pytest.raises(ValueError, match='格式不正确'):
+        m.MarketDailyRequest(scope='index', start_date='2026-01-01', end_date='2026-01-05', symbols=['688256.SH'])
+    exch = m.MarketDailyRequest(scope='index', start_date='2026-01-01', end_date='2026-01-05',
+                                symbols=['000688.SH', '399006.SZ'])
+    assert exch.symbols == ['000688.SH', '399006.SZ']
+    ts_ex = panel.TimeSeriesRequest(scope='index', start_date='2026-01-01', end_date='2026-01-05',
+                                    symbols=['000688.SH'])
+    assert ts_ex.symbols == ['000688.SH']
 
 
 def test_explore_field_keeps_csi_and_infers_index_scope():
@@ -116,6 +136,15 @@ def test_explore_field_keeps_csi_and_infers_index_scope():
     stock = explorer.ExploreFieldRequest(request='收盘价', symbol='000922.SZ',
                                          start_date='2026-01-01', end_date='2026-01-05')
     assert stock.symbol == '000922.SZ' and stock.scope == 'stock'
+    sh_idx = explorer.ExploreFieldRequest(request='科创50日线', symbol='000688.SH',
+                                          start_date='2026-12-01', end_date='2026-12-11')
+    assert sh_idx.symbol == '000688.SH' and sh_idx.scope == 'index'
+    sz_idx = explorer.ExploreFieldRequest(request='创业板指日线', symbol='399006.SZ',
+                                          start_date='2026-12-01', end_date='2026-12-11')
+    assert sz_idx.symbol == '399006.SZ' and sz_idx.scope == 'index'
+    bank = explorer.ExploreFieldRequest(request='收盘价', symbol='000001.SZ',
+                                        start_date='2026-12-01', end_date='2026-12-11')
+    assert bank.symbol == '000001.SZ' and bank.scope == 'stock'
     with pytest.raises(ValueError, match='不能混用'):
         explorer.ExploreFieldRequest(request='日线', symbols=['000922.CSI', '000922.SZ'],
                                      start_date='2026-01-01', end_date='2026-01-05')
@@ -221,6 +250,12 @@ def test_adapt_index_recipe_swaps_stock_transports():
     assert ak['method'] == 'index_hist_csindex' and ak.get('fallback') is None
     stock_q = {'symbol': '000922.SZ', 'dataset': 'daily_prices'}
     assert adapt_index_recipe({'method': 'daily'}, stock_q)['method'] == 'daily'
+    sh_index = {'symbol': '000688.SH', 'dataset': 'daily_prices'}
+    assert adapt_index_recipe({'method': 'daily', 'adjustment': {'method': 'adj_factor'}}, sh_index)['method'] == 'index_daily'
+    sz_index = {'symbol': '399006.SZ', 'dataset': 'daily_prices'}
+    assert adapt_index_recipe({'method': 'daily'}, sz_index)['method'] == 'index_daily'
+    star_stock = {'symbol': '688256.SH', 'dataset': 'daily_prices'}
+    assert adapt_index_recipe({'method': 'daily'}, star_stock)['method'] == 'daily'
 
 
 def test_context_does_not_require_exchange_market_code_for_csi():
@@ -335,3 +370,37 @@ def test_tushare_index_daily_empty_is_empty_not_invented(home):
               'params': {'ts_code': '$symbol', 'start_date': '$start_compact', 'end_date': '$end_compact'}}
     data, raw = execute_recipe('ts_daily', recipe, {'close': {'columns': ['close']}}, q, SDK(), None)
     assert data == []
+
+
+def test_tushare_index_daily_retries_exchange_alias_for_empty_csi(home):
+    seen = []
+
+    class SDK:
+        def index_daily(self, **kwargs):
+            seen.append(kwargs.get('ts_code'))
+            if kwargs.get('ts_code') == '000688.SH':
+                return pd.DataFrame([
+                    {'ts_code': '000688.SH', 'trade_date': '20261210', 'close': 1300.1},
+                    {'ts_code': '000688.SH', 'trade_date': '20261211', 'close': 1301.2},
+                ])
+            return pd.DataFrame([])
+
+    q = core.Query(dataset='daily_prices', symbol='000688.CSI', start_date='2026-12-10',
+                   end_date='2026-12-11', fields=['close']).model_dump()
+    recipe = {'provider': 'tushare', 'dataset': 'daily_prices', 'kind': 'sdk', 'method': 'daily',
+              'params': {'ts_code': '$symbol', 'start_date': '$start_compact', 'end_date': '$end_compact'}}
+    data, raw = execute_recipe('ts_daily', recipe, {'close': {'columns': ['close']}}, q, SDK(), None)
+    assert '000688.CSI' in seen and '000688.SH' in seen
+    assert [r['date'] for r in data] == ['2026-12-10', '2026-12-11']
+    assert all(r['symbol'] == '000688.CSI' for r in data)
+    assert any(item.get('_coverage_hints', {}).get('index_code_mapped', {}).get('used') == '000688.SH'
+               for item in raw if isinstance(item, dict))
+
+
+def test_empty_index_coverage_is_partial_not_complete_success():
+    q = {'dataset': 'daily_prices', 'provider': 'tushare', 'symbol': '000688.CSI',
+         'start_date': '2026-12-01', 'end_date': '2026-12-11', 'fields': ['close'], 'frequency': 'daily'}
+    cov = coverage([], [], query=q)
+    assert cov['range_mismatch'] is True
+    assert cov['status'] == 'partial'
+    assert '不能视为取数成功' in cov['note']

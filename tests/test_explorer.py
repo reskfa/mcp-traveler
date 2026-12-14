@@ -151,8 +151,9 @@ def test_explore_field_batch_and_market_use_panel_route_and_stop_on_first(home, 
     )))
     assert res['mode'] == 'batch'
     assert res['route'] == ['tushare', 'choice', 'ifind', 'tdx', 'wind', 'akshare']
-    # Stopped immediately after first ok provider (tushare)
-    assert called == ['tushare']
+    # Stopped immediately after first ok provider (tushare). Explicit symbol
+    # batches may issue more than one SDK call for the same provider.
+    assert called and all(name == 'tushare' for name in called)
     assert len(res['results']) == 1 and res['results'][0]['status'] == 'ok'
 
 

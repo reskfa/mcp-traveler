@@ -139,6 +139,9 @@ TUSHARE_BASELINE_APIS = [
     {'api_name': 'index_daily', 'title': '指数日线行情', 'category': 'index', 'params': ['ts_code', 'trade_date', 'start_date', 'end_date'],
      'fields': ['ts_code', 'trade_date', 'close', 'open', 'high', 'low', 'pre_close', 'change', 'pct_chg', 'vol', 'amount'],
      'description': '指数日线开高低收涨跌幅成交量成交额'},
+    {'api_name': 'index_weight', 'title': '指数成分和权重', 'category': 'index', 'params': ['index_code', 'trade_date', 'start_date', 'end_date'],
+     'fields': ['index_code', 'con_code', 'trade_date', 'weight'],
+     'description': '指数成分股代码与权重，指数代码走 index_code 而非 ts_code'},
     {'api_name': 'index_dailybasic', 'title': '大盘指数每日指标(PE/PB/换手率)', 'category': 'index', 'params': ['ts_code', 'trade_date', 'start_date', 'end_date'],
      'fields': ['ts_code', 'trade_date', 'total_mv', 'float_mv', 'turnover_rate', 'pe', 'pe_ttm', 'pb'],
      'description': '大盘指数市盈率PE、市净率PB、换手率、总市值'},
@@ -458,27 +461,66 @@ def search_sdk_candidates(provider: str, query: str, scope: str = 'stock', limit
     return [{**item, 'score': 0.0, 'fallback_hint': True} for item in scope_fallbacks[:limit]]
 
 
+TUSHARE_INDEX_CODE_APIS = {'index_weight', 'index_member', 'index_classify'}
+TUSHARE_INDEX_TS_CODE_APIS = {
+    'index_daily', 'index_weekly', 'index_monthly', 'index_dailybasic', 'index_basic', 'index_global',
+}
+
+
+def tushare_override_entry(api_name: str) -> dict:
+    """Catalog row for an explicit tool override, including APIs missing from a stale local cache."""
+    name = str(api_name or '').strip()
+    for item in TUSHARE_BASELINE_APIS:
+        if item['api_name'] == name:
+            return {**item, 'score': 999.0}
+    if name in TUSHARE_INDEX_CODE_APIS:
+        return {
+            'api_name': name, 'title': name, 'category': 'index',
+            'params': ['index_code', 'trade_date', 'start_date', 'end_date'],
+            'fields': [], 'score': 999.0,
+        }
+    return {
+        'api_name': name, 'title': name,
+        'params': ['ts_code', 'trade_date', 'start_date', 'end_date', 'period'],
+        'fields': [], 'score': 999.0,
+    }
+
+
+def _tushare_identity_codes(req: dict) -> list[str]:
+    if req.get('symbol'):
+        return [req['symbol']]
+    return list(req.get('symbols') or [])
+
+
+def _bind_tushare_identity(kwargs: dict, api_entry: dict, allowed: set, codes: list[str], req: dict) -> None:
+    if not codes:
+        return
+    api_name = api_entry.get('api_name')
+    is_stock_reverse_portfolio = (
+        api_name == 'fund_portfolio'
+        and 'symbol' in allowed
+        and req.get('scope') == 'stock'
+    )
+    joined = ','.join(codes)
+    if is_stock_reverse_portfolio:
+        kwargs['symbol'] = codes[0] if len(codes) == 1 else joined
+        return
+    prefer_index_code = (
+        api_name in TUSHARE_INDEX_CODE_APIS
+        or ('index_code' in allowed and 'ts_code' not in allowed)
+    )
+    if prefer_index_code:
+        kwargs['index_code'] = codes[0] if len(codes) == 1 else joined
+        return
+    if 'ts_code' in allowed:
+        kwargs['ts_code'] = joined
+
+
 def build_tushare_params(api_entry: dict, req: dict) -> dict | None:
     """Safely map an ExploreFieldRequest dict to read-only Tushare Pro API kwargs."""
     allowed = set(api_entry.get('params') or [])
     kwargs = {}
-    symbol = req.get('symbol')
-    symbols = req.get('symbols') or []
-    is_stock_reverse_portfolio = (
-        api_entry.get('api_name') == 'fund_portfolio'
-        and 'symbol' in allowed
-        and req.get('scope') == 'stock'
-    )
-    if symbol:
-        if is_stock_reverse_portfolio:
-            kwargs['symbol'] = symbol
-        elif 'ts_code' in allowed:
-            kwargs['ts_code'] = symbol
-    elif len(symbols) == 1:
-        if is_stock_reverse_portfolio:
-            kwargs['symbol'] = symbols[0]
-        elif 'ts_code' in allowed:
-            kwargs['ts_code'] = symbols[0]
+    _bind_tushare_identity(kwargs, api_entry, allowed, _tushare_identity_codes(req), req)
 
     def compact_d(d):
         return d.replace('-', '') if d else None

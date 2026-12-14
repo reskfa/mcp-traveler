@@ -126,13 +126,26 @@ def execute_recipe(rid,recipe,bindings,q,sdk,remote):
         return fetch(remote,q,bindings,recipe)
     if recipe.get('provider')=='tushare' and recipe.get('technical',{}).get('fixed'):
         return fixed_technical(recipe,bindings,q,sdk)
-    ctx=context(q,recipe,bindings);kind=recipe['kind'];raw=[];table=[]
+    ctx=context(q,recipe,bindings);kind=recipe['kind'];raw=[];table=[];extra_hints={}
     if kind.startswith('sdk'):
         batches=[{f:b} for f,b in bindings.items()] if kind=='sdk_per_field' else [bindings]
         for selected in batches:
             local_ctx={**ctx}
             if kind=='sdk_per_field':local_ctx['indicator']=next(iter(selected.values()))['indicator']
-            df=getattr(sdk,recipe['method'])(**parameters(recipe,local_ctx,q))
+            params=parameters(recipe,local_ctx,q)
+            df=getattr(sdk,recipe['method'])(**params)
+            if recipe.get('method')=='index_daily' and (df is None or getattr(df,'empty',True)) and is_index_symbol(q.get('symbol')):
+                from .index_series import index_ts_code_candidates
+                tried={str(params.get('ts_code') or '')}
+                for alias in index_ts_code_candidates(q['symbol']):
+                    if alias in tried:
+                        continue
+                    retry={**params,'ts_code':alias}
+                    df=getattr(sdk,recipe['method'])(**retry)
+                    raw.append({'index_ts_code_retry':alias,'empty':df is None or getattr(df,'empty',True)})
+                    if df is not None and not getattr(df,'empty',True):
+                        extra_hints['index_code_mapped']={'requested':q['symbol'],'used':alias}
+                        break
             raw.append(records(df))
             revision=recipe.get('latest_revision')
             if revision and not df.empty:df=df.sort_values(revision['sort'],ascending=False,kind='stable').drop_duplicates(revision['key'])
@@ -161,7 +174,6 @@ def execute_recipe(rid,recipe,bindings,q,sdk,remote):
             dates=[norm_date(row.get(pagination['date_column'])) for row,_ in batch];dates=[d for d in dates if d]
             if not batch or len(batch)<pagination['size'] or (dates and min(dates)<=q['start_date']):break
         else:raise RuntimeError('历史分页达到上限，请缩小日期范围')
-    extra_hints={}
     if is_index_symbol(q.get('symbol')):
         raw_rows=[row for row,_ in table]
         kept, conflict=align_index_identities(raw_rows, q['symbol'])
