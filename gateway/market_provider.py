@@ -27,6 +27,18 @@ CAPABILITIES = {
     'tdx': {'universe': True, 'calendar': True, 'calendar_mode': 'index_derived', 'scalar': True, 'adjusted': True},
 }
 
+# Explicit-symbol history: one ts_code + date-range call per name is cheaper than
+# one full-market trade_date dump per day. Cross-section (few days) stays per-day.
+TUSHARE_SYMBOL_RANGE_LIMIT = 80
+TUSHARE_SYMBOL_RANGE_MIN_DAYS = 8
+
+
+def tushare_prefers_symbol_range(symbols, trade_dates):
+    """True when a bounded symbol list over a long calendar should use ts_code ranges."""
+    n_symbols = len(symbols or [])
+    n_days = len(trade_dates or [])
+    return 0 < n_symbols <= TUSHARE_SYMBOL_RANGE_LIMIT and n_days >= TUSHARE_SYMBOL_RANGE_MIN_DAYS
+
 MARKET_FIELDS = ('open', 'high', 'low', 'close', 'volume', 'amount', 'turnover_rate', 'pre_close', 'pct_change')
 IDENTITY_COLUMNS = ('symbol', 'ts_code', 'code', 'security_code', '证券代码', '股票代码', '债券代码', '基金代码', '指数代码', '代码', 'Wind代码')
 DATE_COLUMNS = ('date', 'trade_date', '日期', '交易日期', '数据日期')
@@ -432,6 +444,125 @@ def _tushare_cached_day(sdk, cache_kind, day, method, args, limit):
     return part, evidence, hit_limit
 
 
+def _tushare_price_row(item, fields, scope):
+    symbol = normalize_symbol(item.get('ts_code'))
+    actual = norm_date(item.get('trade_date'))
+    if not symbol or not actual:
+        return None
+    row = {'symbol': symbol, 'date': actual}
+    for field in fields:
+        column = SOURCE_COLUMNS.get(field, (field,))[0]
+        value = number(item.get(column))
+        if value is not None and field == 'volume' and scope == 'stock':
+            value *= 100
+        if value is not None and field == 'amount':
+            value *= 1000 if scope in {'stock', 'etf'} else 10000
+        row[field] = value
+    return row
+
+
+def _tushare_daily_by_symbol(sdk, scope, call, method, adj_method, fields, req_fields_str, limit):
+    """Fetch a bounded symbol list by ts_code + date range instead of full-market trade_date dumps."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    symbols = list(dict.fromkeys(call.get('symbols') or []))
+    trade_dates = list(call.get('trade_dates') or [call['start_date']])
+    allowed_dates = set(trade_dates)
+    start = min(trade_dates)
+    end = max(trade_dates)
+    adjust = call.get('adjust', 'none')
+    supports_adj = scope in {'stock', 'etf'} and adj_method is not None and adjust != 'none'
+    selected = set(fields)
+    anchor_date = call.get('adjustment_anchor_date')
+    if adjust == 'qfq' and supports_adj and not anchor_date:
+        raise RuntimeError('前复权缺少截至当前的锚点交易日')
+
+    def _fetch_one(symbol):
+        try:
+            args = {
+                'ts_code': symbol,
+                'start_date': start.replace('-', ''),
+                'end_date': end.replace('-', ''),
+                'fields': req_fields_str,
+            }
+            part, evidence, hit = _paged(method, args, limit)
+            factors, factor_ev, factor_hit = [], None, False
+            if supports_adj:
+                factors, factor_ev, factor_hit = _paged(
+                    adj_method, {'ts_code': symbol, 'fields': 'ts_code,trade_date,adj_factor'}, 6000)
+            return symbol, part, evidence, hit, factors, factor_ev, factor_hit, None
+        except Exception as exc:
+            return symbol, [], {'error': str(exc)[:240]}, False, [], None, False, str(exc)[:240]
+
+    rows = []
+    raw = []
+    truncated = False
+    symbol_errors = {}
+    workers = min(6, len(symbols))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            fetched = list(pool.map(_fetch_one, symbols))
+    else:
+        fetched = [_fetch_one(symbol) for symbol in symbols]
+
+    for symbol, part, evidence, hit, factor_rows, factor_ev, factor_hit, fetch_error in fetched:
+        truncated |= hit or factor_hit
+        raw.append({'symbol': symbol, 'start_date': start, 'end_date': end, 'rows': evidence, 'mode': 'symbol_range'})
+        if fetch_error:
+            symbol_errors[symbol] = fetch_error
+            continue
+        try:
+            factor_by_date = {}
+            if supports_adj:
+                raw[-1]['factors'] = factor_ev
+                for item in factor_rows:
+                    day = norm_date(item.get('trade_date'))
+                    factor = number(item.get('adj_factor'))
+                    if day and factor is not None:
+                        factor_by_date[day] = factor
+                if adjust == 'qfq':
+                    eligible = [(day, factor) for day, factor in factor_by_date.items() if day <= anchor_date]
+                    anchor = sorted(eligible)[-1][1] if eligible else None
+                else:
+                    ordered = sorted(factor_by_date.items())
+                    anchor = ordered[0][1] if ordered else None
+                if not anchor:
+                    raise RuntimeError(f'{symbol}复权因子无效或完整历史为空')
+            for item in part:
+                row = _tushare_price_row(item, fields, scope)
+                if not row or row['symbol'] != symbol or row['date'] not in allowed_dates:
+                    continue
+                if not symbol_matches_scope(row['symbol'], scope):
+                    continue
+                if supports_adj:
+                    factor = factor_by_date.get(row['date'])
+                    if factor is None:
+                        raise RuntimeError(f'{symbol}在{row["date"]}缺少复权因子')
+                    ratio = factor / anchor
+                    for field in ('open', 'high', 'low', 'close', 'pre_close'):
+                        if field in selected and row.get(field) is not None:
+                            row[field] *= ratio
+                rows.append(row)
+        except Exception as exc:
+            symbol_errors[symbol] = str(exc)[:240]
+            rows[:] = [row for row in rows if row['symbol'] != symbol]
+
+    for row in rows:
+        if row.get('pct_change') is None and 'pct_change' in selected and row.get('close') and row.get('pre_close'):
+            row['pct_change'] = 100 * (row['close'] / row['pre_close'] - 1)
+    rows.sort(key=lambda row: (row['date'], row['symbol']))
+    seen = {row['symbol'] for row in rows}
+    missing_symbols = [symbol for symbol in symbols if symbol not in seen]
+    complete = not truncated and not missing_symbols and not symbol_errors
+    return _result(
+        rows, raw, 'native_range', complete, truncated=truncated,
+        missing_symbols=missing_symbols, symbol_errors=symbol_errors or None,
+        upstream='Tushare Pro symbol-range daily',
+        actual_trade_dates=sorted({row['date'] for row in rows}),
+        notes=[] if complete else ['按证券区间取数未取全，不能当作完整成功'],
+    )
+
+
 def _tushare_daily(sdk, scope, call):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -454,6 +585,9 @@ def _tushare_daily(sdk, scope, call):
     supports_adj = scope in {'stock', 'etf'}
     factor_rows_by_date = {}
     trade_dates = list(call.get('trade_dates') or [call['start_date']])
+    if tushare_prefers_symbol_range(symbols, trade_dates):
+        return _tushare_daily_by_symbol(
+            sdk, scope, call, method, adj_method, fields, req_fields_str, limit)
 
     def _fetch_one_day(day):
         args = {'trade_date': day.replace('-', ''), 'fields': req_fields_str}
@@ -485,24 +619,14 @@ def _tushare_daily(sdk, scope, call):
             factor_rows_by_date[day] = factor_rows
             factors = {normalize_symbol(row.get('ts_code')): (number(row.get('adj_factor')), norm_date(row.get('trade_date'))) for row in factor_rows}
         for item in part:
-            symbol = normalize_symbol(item.get('ts_code'))
-            actual = norm_date(item.get('trade_date'))
-            if not symbol or not symbol_matches_scope(symbol, scope) or not actual or (symbols and symbol not in symbols):
+            row = _tushare_price_row(item, fields, scope)
+            if not row or not symbol_matches_scope(row['symbol'], scope) or (symbols and row['symbol'] not in symbols):
                 continue
-            row = {'symbol': symbol, 'date': actual}
-            for field in fields:
-                column = SOURCE_COLUMNS.get(field, (field,))[0]
-                value = number(item.get(column))
-                if value is not None and field == 'volume' and scope == 'stock':
-                    value *= 100
-                if value is not None and field == 'amount':
-                    value *= 1000 if scope in {'stock', 'etf'} else 10000
-                row[field] = value
             if adjust != 'none' and supports_adj:
-                factor, _ = factors.get(symbol, (None, None))
+                factor, _ = factors.get(row['symbol'], (None, None))
                 if factor is None:
                     if 0 < len(symbols) <= 20:
-                        raise RuntimeError(f'{symbol}在{actual}缺少复权因子')
+                        raise RuntimeError(f'{row["symbol"]}在{row["date"]}缺少复权因子')
                     continue
                 row['_adj_factor'] = factor
             rows.append(row)

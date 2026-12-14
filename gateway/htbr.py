@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import time
 import uuid
@@ -37,6 +38,13 @@ TOKEN_REFRESH_MARGIN_SECONDS = 120
 MIN_INTERVAL_SECONDS = 1.2
 BACKOFF_INTERVAL_SECONDS = 3.2
 DEFAULT_TIMEOUT = 30.0
+CONNECT_TIMEOUT = 10.0
+_HTTP_TIMEOUT = httpx.Timeout(DEFAULT_TIMEOUT, connect=CONNECT_TIMEOUT)
+_TLS_UPSTREAM_HINT = (
+    'TCP 可连上官方主机，但 TLS 握手失败或被对端掐断。这是华泰柏瑞 Skill 站点/链路问题，不是请求参数错误；'
+    '公开仓库没有可用的替代 API 入口，不能把其他来源的持仓或指数权重冒充 PCF。'
+    '若官方更换基址，可设环境变量 HTBR_BASE_URL（不要把密钥写入仓库）。'
+)
 _CN_TZ = timezone(timedelta(hours=8))
 _ORIG_ASYNC_CLIENT = httpx.AsyncClient
 _FORCE_DISK_CACHE = False
@@ -212,15 +220,23 @@ def _history_cache_path(api_id: str, params: dict[str, Any]):
     return config.ROOT / 'local/cache/htbr_history' / f'{api_id}_{digest}.json'
 
 
+def _configured_base_url() -> str:
+    for src in (os.environ.get('HTBR_BASE_URL'), config.secrets().get('HTBR_BASE_URL')):
+        raw = str(src or '').strip().rstrip('/')
+        if raw:
+            return raw
+    return BASE_URL
+
+
 async def _post_json(url: str, *, headers: dict[str, str] | None = None, json_body: dict[str, Any]) -> httpx.Response:
     if httpx.AsyncClient is not _ORIG_ASYNC_CLIENT:
-        async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
             return await client.post(url, headers=headers, json=json_body)
     loop_id = id(asyncio.get_running_loop())
     client = _http_clients.get(loop_id)
     if client is None or client.is_closed:
         client = httpx.AsyncClient(
-            timeout=DEFAULT_TIMEOUT,
+            timeout=_HTTP_TIMEOUT,
             limits=httpx.Limits(max_connections=10, max_keepalive_connections=6, keepalive_expiry=120.0),
         )
         _http_clients[loop_id] = client
@@ -245,8 +261,26 @@ def _api_key() -> str:
 
 
 def _exc_text(exc: BaseException) -> str:
-    msg = str(exc).strip()
-    return msg if msg else type(exc).__name__
+    parts = []
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).strip()
+        parts.append(f'{type(cur).__name__}: {msg}' if msg else type(cur).__name__)
+        cur = cur.__cause__ or cur.__context__
+    return ' <- '.join(parts) if parts else type(exc).__name__
+
+
+def _is_tls_or_connect_failure(exc: BaseException) -> bool:
+    blob = _exc_text(exc).lower()
+    keys = (
+        'connecterror', 'connecttimeout', 'connecttimeout', 'connect error',
+        'ssl', 'tls', 'eof', 'handshake', 'unexpected_eof', 'connection reset',
+        'timed out', 'timeout', 'name or service not known', 'getaddrinfo',
+    )
+    return any(key in blob for key in keys) or isinstance(
+        exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.TimeoutException))
 
 
 def _safe_params(params: dict[str, Any] | None) -> dict[str, Any]:
@@ -271,11 +305,14 @@ def _error_payload(api_id: str, params: dict[str, Any] | None, detail: str, **ex
         'provider': 'htbr',
         'api_id': api_id,
         'status': 'error',
+        'complete': False,
         'error': _htbr_diag(api_id, params, detail, http_status=extra.get('http_status'), body=extra.get('body')),
         'params': _safe_params(params),
     }
     if extra.get('http_status') is not None:
         out['http_status'] = extra['http_status']
+    if extra.get('fixable') is not None:
+        out['code_fixable'] = bool(extra['fixable'])
     return config.redact(out)
 
 
@@ -349,7 +386,7 @@ async def _get_access_token(force_refresh: bool = False) -> str:
             'nonce': uuid.uuid4().hex,
             'timestamp': int(now),
         }
-        resp = await _post_json(f'{BASE_URL}/auth/token', json_body=payload)
+        resp = await _post_json(f'{_configured_base_url()}/auth/token', json_body=payload)
         if resp.status_code != 200:
             raise RuntimeError(config.redact(
                 f'华泰柏瑞鉴权失败 HTTP {resp.status_code}: {resp.text[:240] or "(empty body)"}'
@@ -529,7 +566,7 @@ async def invoke(api_id: str, params: dict[str, Any] | None = None, *, unit_note
             'Authorization': f'Bearer {token}',
             'Content-Type': 'application/json',
         }
-        return await _post_json(f'{BASE_URL}/business/{api_id}:invoke', headers=headers, json_body=body_params)
+        return await _post_json(f'{_configured_base_url()}/business/{api_id}:invoke', headers=headers, json_body=body_params)
 
     try:
         resp = await _do_call(force_refresh=False)
@@ -539,7 +576,10 @@ async def invoke(api_id: str, params: dict[str, Any] | None = None, *, unit_note
             _note_rate_limited()
             resp = await _do_call(force_refresh=False)
     except Exception as exc:
-        return _error_payload(api_id, body_params, f'{type(exc).__name__}: {_exc_text(exc)}')
+        detail = f'{type(exc).__name__}: {_exc_text(exc)}'
+        if _is_tls_or_connect_failure(exc):
+            detail = f'{detail}。{_TLS_UPSTREAM_HINT}'
+        return _error_payload(api_id, body_params, detail, fixable=False)
 
     if resp.status_code == 429:
         _note_rate_limited()
@@ -631,40 +671,66 @@ async def query_etf_pcf(
     secu_code: str | list[str] | None = None,
     cash_substitute_sign: int | list[int] | None = None,
 ) -> dict[str, Any]:
-    code6 = _norm_code6(symbol)
-    use_history = mode == 'history' or any(x is not None for x in (start_date, end_date, secu_code, cash_substitute_sign))
-    if not use_history:
-        inner = await resolve_inner_code(code6)
+    try:
+        code6 = _norm_code6(symbol)
+        use_history = mode == 'history' or any(x is not None for x in (start_date, end_date, secu_code, cash_substitute_sign))
+        if not use_history:
+            inner = await resolve_inner_code(code6)
+            res = await invoke(
+                'etf-pr-components',
+                {'fundObject': [inner]},
+                unit_note='最新一期申赎清单（含收盘价、涨跌幅、市值占比、序号；已统一补充 ts_code/stock_code/stock_name。注意：本模式 applyCashPremiumRate 为百分数如 73.0 表示 73%；stockAmount=0 且必须现金替代通常为抽样零配）',
+            )
+            res['symbol'] = code6
+            res['inner_code'] = inner
+            res['mode'] = 'latest'
+            if res.get('status') == 'error':
+                res['complete'] = False
+            return res
+
+        params: dict[str, Any] = {'fundCode': code6}
+        if start_date:
+            params['beginDate'] = _norm_date_dash(start_date)
+        if end_date:
+            params['endDate'] = _norm_date_dash(end_date)
+        if secu_code is not None:
+            if isinstance(secu_code, list):
+                params['secuCode'] = [_stock_ts_code(c)[0] for c in secu_code]
+            else:
+                params['secuCode'] = _stock_ts_code(secu_code)[0]
+        if cash_substitute_sign is not None:
+            params['cashSubstituteSign'] = cash_substitute_sign
         res = await invoke(
-            'etf-pr-components',
-            {'fundObject': [inner]},
-            unit_note='最新一期申赎清单（含收盘价、涨跌幅、市值占比、序号；已统一补充 ts_code/stock_code/stock_name。注意：本模式 applyCashPremiumRate 为百分数如 73.0 表示 73%；stockAmount=0 且必须现金替代通常为抽样零配）',
+            'etf-pcf-data',
+            params,
+            unit_note='历史多日原始 PCF 清单（已统一补充 ts_code/stock_code/stock_name；cashSubstituteSign: 1=允许,2=必须,3=禁止,4=退补；注意：本模式 applyCashPremiumRate 为小数如 0.73 表示 73%，与 latest 模式的百分数不同；stockAmount=0 且必须现金替代通常为抽样零配）',
         )
         res['symbol'] = code6
-        res['inner_code'] = inner
-        res['mode'] = 'latest'
+        res['mode'] = 'history'
+        if res.get('status') == 'error':
+            res['complete'] = False
         return res
-
-    params: dict[str, Any] = {'fundCode': code6}
-    if start_date:
-        params['beginDate'] = _norm_date_dash(start_date)
-    if end_date:
-        params['endDate'] = _norm_date_dash(end_date)
-    if secu_code is not None:
-        if isinstance(secu_code, list):
-            params['secuCode'] = [_stock_ts_code(c)[0] for c in secu_code]
-        else:
-            params['secuCode'] = _stock_ts_code(secu_code)[0]
-    if cash_substitute_sign is not None:
-        params['cashSubstituteSign'] = cash_substitute_sign
-    res = await invoke(
-        'etf-pcf-data',
-        params,
-        unit_note='历史多日原始 PCF 清单（已统一补充 ts_code/stock_code/stock_name；cashSubstituteSign: 1=允许,2=必须,3=禁止,4=退补；注意：本模式 applyCashPremiumRate 为小数如 0.73 表示 73%，与 latest 模式的百分数不同；stockAmount=0 且必须现金替代通常为抽样零配）',
-    )
-    res['symbol'] = code6
-    res['mode'] = 'history'
-    return res
+    except Exception as exc:
+        api = 'etf-pcf-data' if mode == 'history' or any(x is not None for x in (start_date, end_date, secu_code, cash_substitute_sign)) else 'fund-resolve'
+        msg = str(exc).strip()
+        if msg.startswith('来源=htbr'):
+            return {
+                'provider': 'htbr',
+                'api_id': api,
+                'status': 'error',
+                'complete': False,
+                'error': config.redact(msg),
+                'symbol': str(symbol or ''),
+                'mode': mode,
+                'code_fixable': False,
+            }
+        detail = f'{type(exc).__name__}: {_exc_text(exc)}'
+        if _is_tls_or_connect_failure(exc):
+            detail = f'{detail}。{_TLS_UPSTREAM_HINT}'
+        out = _error_payload(api, {'symbol': symbol, 'mode': mode}, detail, fixable=False)
+        out['symbol'] = str(symbol or '')
+        out['mode'] = mode
+        return out
 
 
 async def query_etf_capital_flow(
@@ -827,7 +893,7 @@ def catalog() -> dict[str, Any]:
     return {
         'provider': 'htbr',
         'label': '华泰柏瑞 ETF Skill',
-        'base_url': BASE_URL,
+        'base_url': _configured_base_url(),
         'count': len(HTBR_API_CATALOG),
         'apis': [
             {'api_id': k, 'domain': domain, 'description': desc}
