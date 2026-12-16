@@ -109,7 +109,7 @@ async def fund_research_content(keyword:str|None=None,kind:str='news',start_date
 
 @mcp.tool()
 async def search_news(symbol:str|None=None,keyword:str|None=None,start_date:str|None=None,end_date:str|None=None,provider:str='auto',limit:int=20)->dict:
-    """检索财经新闻。可按证券代码（如 600519.SH）或关键词。默认短摘要+本地 CSV，不含正文全文；截断会标明。auto 路由 Choice 资讯检索 → 通达信 wenda_news_query → AKShare 个股新闻 → 盈米基金资讯。Tushare 专属新闻接口不调用。源不可用与空结果可区分。"""
+    """检索财经新闻。可按证券代码（如 600519.SH）或关键词。默认短摘要+本地 CSV，不含正文全文。auto 路由 AKShare 个股新闻 → 通达信 wenda_news_query → 盈米基金资讯 → Choice（过滤研报/附件/网页收录后才采用）。预览缩短不等于结果不完整；来源或 limit 截断才会标 truncated。Tushare 专属新闻接口不调用。源不可用与空结果可区分。"""
     return await info.search_news(symbol=symbol,keyword=keyword,start_date=start_date,end_date=end_date,provider=provider,limit=limit)
 
 @mcp.tool()

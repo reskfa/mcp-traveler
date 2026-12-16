@@ -112,11 +112,11 @@ MCP 端点：`http://127.0.0.1:8765/mcp`。端口冲突加 `--port 8766`。
 
 | 工具 | 用途 |
 |------|------|
-| `search_news` | 财经新闻：按证券代码或关键词；auto 路由 Choice 资讯检索 → 通达信 `wenda_news_query` → AKShare 个股新闻 → 盈米基金资讯 |
+| `search_news` | 财经新闻：按证券代码或关键词；auto 路由 AKShare 个股新闻 → 通达信 `wenda_news_query` → 盈米基金资讯 → Choice（过滤研报/附件/网页收录）。预览缩短不等于不完整 |
 | `search_announcements` | 上市公司公告与官方披露；auto 路由 Choice 公告检索 → 通达信 `wenda_notice_query` → AKShare 个股公告 |
 | `search_research_reports` | 券商研究报告目录（标题/评级/PDF 链接）；auto 路由 AKShare 个股研报 → 通达信 `wenda_report_query` → Choice 资讯检索 |
 
-返回约定：`status` 为 `success` / `partial` / `empty` / `unavailable` / `error`，可区分「没有结果」与「源不可用」。预览只含标题、时间（`published_at`）、证券、来源、链接和短摘要；正文只在 CSV。截断时 `truncated`/`incomplete` 为真并带 `preview_notice`。Tushare 专属新闻/公告/研报接口不调用；Wind/iFinD `get_stock_events` 是结构化公司行动，不是公告正文。HTTP：`POST /api/info/news|announcements|research`。
+返回约定：`status` 为 `success` / `partial` / `empty` / `unavailable` / `error`，可区分「没有结果」与「源不可用」。预览只含标题、时间（`published_at`）、证券、来源、链接和短摘要；正文只在 CSV。`truncated`/`incomplete` 只表示来源或 `limit` 截断；预览少展示几行时用 `preview_omitted`/`preview_notice`，CSV 仍含本次全部行，不把预览缩短标成不完整。Tushare 专属新闻/公告/研报接口不调用；Wind/iFinD `get_stock_events` 是结构化公司行动，不是公告正文。HTTP：`POST /api/info/news|announcements|research`。
 
 **基础辅助函数**（独立于单券查询的公共基础能力，多源自动路由，不锁定 Tushare）
 

@@ -67,7 +67,9 @@ AKSHARE_APIS = {
     'research': 'stock_research_report_em',
 }
 AUTO_ROUTES = {
-    'news': ['choice', 'tdx', 'akshare', 'yingmi'],
+    # AKShare stock_news_em is a news feed. Choice mx_finance_search_news mixes
+    # research snippets, attachments and web crawl hits — last resort, then filtered.
+    'news': ['akshare', 'tdx', 'yingmi', 'choice'],
     'announcement': ['choice', 'tdx', 'akshare'],
     'research': ['akshare', 'tdx', 'choice'],
 }
@@ -87,6 +89,21 @@ INSTITUTION_KEYS = ('institution', '机构')
 _TAG_RE = re.compile(r'<[^>]+>')
 _SPACE_RE = re.compile(r'\s+')
 _CODE6_RE = re.compile(r'^\d{6}(?:\.(?:SH|SZ|BJ))?$', re.I)
+_NEWS_REJECT_TITLE = re.compile(
+    r'(更新报告|跟踪报告|公司信息更新报告|投资要点|深度报告|调研报告|点评报告|'
+    r'季报点评|中报点评|年报点评|评级报告|目标价|'
+    r'\.xlsx|\.xls|\.csv|\.docx?|\.zip|处置项目清单|'
+    r'今日资金流向一览|股价实时查询|揭秘.{0,12}投资秘密)',
+    re.I,
+)
+_NEWS_JUNK_SOURCE = re.compile(r'智慧股[仓谷]|股仓网')
+_NEWS_REPORT_URL = re.compile(
+    r'ai\.eastmoney\.com/report|/pdf/H3_|data\.eastmoney\.com/report|data\.tdx\.com\.cn/tdxfiles',
+    re.I,
+)
+_NEWS_BROKER_SOURCE = re.compile(r'(证券|资管|研究院)(?:股份|有限)?$')
+_NEWS_NONNEWS_TYPE = re.compile(r'REPORT|NOTICE|RESEARCH|INV_RPT|ANN', re.I)
+_NEWS_OPINION = re.compile(r'^(要不|我觉得|求教|请问)|搞个特别分红')
 
 
 class InfoSearchRequest(BaseModel):
@@ -276,6 +293,67 @@ def _normalize_row(raw_row: dict, *, kind: str, provider: str, tool: str, symbol
     }
 
 
+def _keyword_in_news(row: dict, keyword: str) -> bool:
+    blob = f"{row.get('title') or ''} {row.get('summary') or ''}"
+    if keyword in blob:
+        return True
+    tokens = [t for t in re.split(r'[\s,，、]+', keyword) if len(t) >= 2]
+    if re.fullmatch(r'[\u4e00-\u9fff]+', keyword) and len(keyword) >= 2:
+        tokens.extend(keyword[i:i + 2] for i in range(len(keyword) - 1))
+    return any(t in blob for t in tokens)
+
+
+def _is_usable_news(row: dict, raw: dict | None = None, *, keyword: str | None = None,
+                    require_keyword: bool = False) -> bool:
+    """Keep media news; drop research snippets, attachments and SEO crawl hits."""
+    title = str(row.get('title') or '')
+    source = str(row.get('source') or '')
+    url = str(row.get('url') or '')
+    if len(title) < 8 or title in {'动态', '随笔', '评论', '转发'}:
+        return False
+    if _NEWS_OPINION.search(title):
+        return False
+    if _NEWS_REJECT_TITLE.search(title):
+        return False
+    if title.count('|') >= 3:
+        return False
+    if _NEWS_JUNK_SOURCE.search(title) or _NEWS_JUNK_SOURCE.search(source):
+        return False
+    if _NEWS_REPORT_URL.search(url):
+        return False
+    if re.search(r'\.(xlsx|xls|csv|zip)(?:$|\?)', url, re.I):
+        return False
+    if _NEWS_BROKER_SOURCE.search(source) and re.search(r'报告|评级|目标价|增持|买入|超配', title):
+        return False
+    info_type = str((raw or {}).get('信息类型') or (raw or {}).get('info_type') or '')
+    if info_type and _NEWS_NONNEWS_TYPE.search(info_type):
+        return False
+    if require_keyword and keyword and not _keyword_in_news(row, keyword):
+        return False
+    return True
+
+
+def _select_news(parsed: list[dict], raw_rows: list[dict] | None = None, *,
+                 keyword: str | None = None, require_keyword: bool = False) -> tuple[list[dict], int]:
+    kept = []
+    rejected = 0
+    raw_rows = raw_rows or []
+    for i, row in enumerate(parsed):
+        if not row:
+            continue
+        raw = raw_rows[i] if i < len(raw_rows) else None
+        if _is_usable_news(row, raw, keyword=keyword, require_keyword=require_keyword):
+            kept.append(row)
+        else:
+            rejected += 1
+    return kept, rejected
+
+
+def _clip(rows: list[dict], limit: int, extra_truncated: bool = False) -> tuple[list[dict], bool]:
+    truncated = extra_truncated or len(rows) > limit
+    return rows[:limit], truncated
+
+
 def _filter_rows(rows: list[dict], req: InfoSearchRequest) -> list[dict]:
     out = []
     for row in rows:
@@ -287,7 +365,7 @@ def _filter_rows(rows: list[dict], req: InfoSearchRequest) -> list[dict]:
 
 def _source_result(provider: str, *, status: str, reason: str | None = None, tool: str | None = None,
                    rows: list[dict] | None = None, truncated: bool = False, elapsed: float = 0,
-                   environment_error: bool = False) -> dict:
+                   environment_error: bool = False, rejected_non_news: int = 0) -> dict:
     data = rows or []
     return {
         'provider': provider,
@@ -298,8 +376,29 @@ def _source_result(provider: str, *, status: str, reason: str | None = None, too
         'truncated': truncated,
         'elapsed_seconds': round(elapsed, 2),
         'environment_error': environment_error,
+        'rejected_non_news': rejected_non_news,
         'rows': data,
     }
+
+
+def _finish_news(provider: str, tool: str, parsed: list[dict], req: InfoSearchRequest, *,
+                 elapsed: float, extra_truncated: bool = False, raw_rows: list[dict] | None = None) -> dict:
+    usable, rejected = _select_news(
+        parsed, raw_rows, keyword=req.keyword, require_keyword=bool(req.keyword and not req.symbol),
+    )
+    rows = _filter_rows(usable, req)
+    kept, truncated = _clip(rows, req.limit, extra_truncated)
+    if kept:
+        return _source_result(provider, status='ok', tool=tool, rows=kept, truncated=truncated,
+                              elapsed=elapsed, rejected_non_news=rejected)
+    if rejected:
+        return _source_result(
+            provider, status='empty', tool=tool, rows=[], truncated=False, elapsed=elapsed,
+            rejected_non_news=rejected,
+            reason=f'来源返回了条目，过滤后没有可用新闻（已排除研报/附件/网页收录 {rejected} 条，不当作成功新闻）',
+        )
+    return _source_result(provider, status='empty', tool=tool, rows=[], truncated=False,
+                          elapsed=elapsed, rejected_non_news=0)
 
 
 def _is_env_error(msg: str) -> bool:
@@ -322,18 +421,24 @@ async def _choice_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     topic = KIND_LABELS[kind]
     if kind == 'research':
         topic = '券商研报观点评级目标价'
+    elif kind == 'news':
+        topic = '财经新闻媒体报道，只要新闻不要研报评级公告或附件'
     entity = req.symbol or req.keyword or ''
     extra = req.keyword if req.symbol and req.keyword else ''
     query = f'查询{entity} {extra} {when}的{topic}'.strip()
     args = {'query': query, 'size': min(req.limit, 50), 'chunkType': 'chunk'}
     t0 = time.monotonic()
     raw = await _invoke_document('choice', tool_name, args, 45)
-    parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol) for r in _parse_choice_rows(raw)]
+    raw_rows = _parse_choice_rows(raw)
+    parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol) for r in raw_rows]
+    elapsed = time.monotonic() - t0
+    if kind == 'news':
+        return _finish_news('choice', tool_name, parsed, req, elapsed=elapsed,
+                            extra_truncated=len(raw_rows) >= 100, raw_rows=raw_rows)
     rows = _filter_rows([r for r in parsed if r], req)
-    truncated = len(rows) >= min(req.limit, 50) or len(rows) >= 100
-    return _source_result('choice', status='ok' if rows else 'empty', tool=tool_name,
-                          rows=rows[:req.limit], truncated=truncated or len(rows) > req.limit,
-                          elapsed=time.monotonic() - t0)
+    kept, truncated = _clip(rows, req.limit, extra_truncated=len(raw_rows) >= 100)
+    return _source_result('choice', status='ok' if kept else 'empty', tool=tool_name,
+                          rows=kept, truncated=truncated, elapsed=elapsed)
 
 
 async def _tdx_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
@@ -358,11 +463,13 @@ async def _tdx_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     t0 = time.monotonic()
     raw = await _invoke_document('tdx', tool_name, args, 45)
     parsed = [_normalize_row(r, kind=kind, provider='tdx', tool=tool_name, symbol=req.symbol) for r in _parse_tdx_rows(raw)]
+    elapsed = time.monotonic() - t0
+    if kind == 'news':
+        return _finish_news('tdx', tool_name, parsed, req, elapsed=elapsed)
     rows = _filter_rows([r for r in parsed if r], req)
-    truncated = len(rows) >= min(req.limit, 50)
-    return _source_result('tdx', status='ok' if rows else 'empty', tool=tool_name,
-                          rows=rows[:req.limit], truncated=truncated or len(rows) > req.limit,
-                          elapsed=time.monotonic() - t0)
+    kept, truncated = _clip(rows, req.limit)
+    return _source_result('tdx', status='ok' if kept else 'empty', tool=tool_name,
+                          rows=kept, truncated=truncated, elapsed=elapsed)
 
 
 async def _akshare_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
@@ -385,12 +492,15 @@ async def _akshare_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     src_rows = raw.get('rows') if isinstance(raw, dict) else []
     parsed = [_normalize_row(r, kind=kind, provider='akshare', tool=api, symbol=req.symbol)
               for r in (src_rows or []) if isinstance(r, dict)]
-    rows = _filter_rows([r for r in parsed if r], req)
+    elapsed = time.monotonic() - t0
     source_n = len(src_rows or [])
-    truncated = source_n > req.limit or (kind == 'news' and source_n >= 100) or (kind == 'research' and source_n > req.limit)
-    return _source_result('akshare', status='ok' if rows else 'empty', tool=api,
-                          rows=rows[:req.limit], truncated=truncated,
-                          elapsed=time.monotonic() - t0)
+    extra = source_n >= 100
+    if kind == 'news':
+        return _finish_news('akshare', api, parsed, req, elapsed=elapsed, extra_truncated=extra)
+    rows = _filter_rows([r for r in parsed if r], req)
+    kept, truncated = _clip(rows, req.limit, extra_truncated=extra)
+    return _source_result('akshare', status='ok' if kept else 'empty', tool=api,
+                          rows=kept, truncated=truncated, elapsed=elapsed)
 
 
 async def _yingmi_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
@@ -426,11 +536,9 @@ async def _yingmi_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
         row = _normalize_row(mapped, kind='news', provider='yingmi', tool='SearchFinancialNews', symbol=req.symbol)
         if row:
             parsed.append(row)
-    rows = _filter_rows(parsed, req)
-    truncated = bool(raw.get('truncated')) or len(src) >= min(req.limit, 50)
-    return _source_result('yingmi', status='ok' if rows else 'empty', tool='SearchFinancialNews',
-                          rows=rows[:req.limit], truncated=truncated,
-                          elapsed=time.monotonic() - t0)
+    elapsed = time.monotonic() - t0
+    extra = bool(raw.get('truncated')) or len(src) > req.limit
+    return _finish_news('yingmi', 'SearchFinancialNews', parsed, req, elapsed=elapsed, extra_truncated=extra)
 
 
 async def _run_provider(name: str, kind: Kind, req: InfoSearchRequest) -> dict:
@@ -485,9 +593,9 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
     ok_empty = [a for a in attempts if a['status'] == 'empty']
     errors = [a for a in attempts if a['status'] == 'error']
     unavail = [a for a in attempts if a['status'] == 'unavailable']
-    truncated = bool(winner and winner.get('truncated'))
+    source_truncated = bool(winner and winner.get('truncated'))
     if winner:
-        status = 'partial' if truncated else 'success'
+        status = 'partial' if source_truncated else 'success'
     elif ok_empty:
         status = 'empty'
     elif errors and not unavail:
@@ -498,7 +606,7 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
         status = 'error'
     else:
         status = 'unavailable'
-    complete = status == 'success' and not truncated and bool(rows)
+    complete = status == 'success' and not source_truncated and bool(rows)
     rid = uuid.uuid4().hex
     folder = config.ROOT / 'local/results'
     csv_rows = [{k: row.get(k) for k in CSV_COLUMNS} for row in rows]
@@ -507,22 +615,22 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
     trimmed, shown_cols, total_cols = preview_rows_within_budget(
         items, max_rows=INFO_PREVIEW_ROWS, max_cols=8, max_bytes=min(MAX_MCP_PREVIEW_BYTES, 8000),
     )
-    preview_truncated = len(trimmed) < len(items) or shown_cols < total_cols
-    if preview_truncated:
-        truncated = True
-        complete = False
-        if status == 'success':
-            status = 'partial'
+    preview_omitted = len(trimmed) < len(items) or shown_cols < total_cols
+    truncated = source_truncated
     dates = sorted({norm_date(r.get('published_at')) or str(r.get('published_at') or '')[:10]
                     for r in rows if r.get('published_at')})
     dates = [d for d in dates if d]
     notes = []
-    if truncated:
-        notes.append('结果已截断或不完整，完整/较长正文见本地 CSV，不能把预览当全量。')
+    if source_truncated:
+        notes.append('来源或条数上限截断，CSV 含本次返回的全部行，不能当作已取尽上游。')
+    if preview_omitted:
+        notes.append(f'响应预览只含 {len(trimmed)}/{len(items)} 行，完整本次结果见 CSV；预览缩短不等于检索不完整。')
     if winner and any(a['status'] == 'error' for a in attempts):
         notes.append('部分来源失败，已保留成功来源的结果。')
+    if any(a.get('rejected_non_news') for a in attempts):
+        notes.append('已丢弃研报片段、附件或网页收录，不当作成功新闻。')
     if status == 'empty':
-        notes.append('来源已成功检索，当前条件下没有匹配条目；这不是源不可用。')
+        notes.append('来源已成功检索，当前条件下没有匹配的可用新闻/公告/研报；这不是源不可用。')
     if status == 'unavailable':
         notes.append('所选来源没有可用的新闻/公告/研报检索能力，或未配置；不是空结果。')
     if any(a.get('environment_error') for a in attempts):
@@ -538,7 +646,8 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
         'full_row_count': len(rows),
         'preview_row_count': len(trimmed),
         'truncated': truncated,
-        'incomplete': truncated or not complete,
+        'incomplete': source_truncated,
+        'preview_omitted': preview_omitted,
         'csv_path': csv_path,
         'date_range': [dates[0], dates[-1]] if dates else ([req.start_date, req.end_date] if req.start_date else None),
         'source_window': {'start_date': req.start_date, 'end_date': req.end_date},
@@ -554,14 +663,15 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
         'elapsed_seconds': round(time.monotonic() - start, 2),
         'coverage': {
             'status': 'complete' if complete else ('partial' if rows else status),
-            'truncated': truncated,
+            'truncated': source_truncated,
+            'preview_omitted': preview_omitted,
             'row_count': len(rows),
         },
         'raw_path': str(folder / f'{rid}.raw.json'),
         'data_path': str(folder / f'{rid}.json'),
         'download_url': f'/api/results/{rid}/csv',
     }
-    if truncated or preview_truncated:
+    if preview_omitted:
         answer['preview_notice'] = preview_notice(
             len(trimmed), len(rows), csv_path,
             shown_cols=shown_cols if shown_cols < total_cols else None,
@@ -576,7 +686,7 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
     assert 'text_preview' not in redacted
     return prioritize_keys(redacted, [
         'status', 'complete', 'kind', 'csv_path', 'preview_notice', 'truncated', 'incomplete',
-        'full_row_count', 'preview_row_count', 'provider', 'providers', 'coverage',
+        'preview_omitted', 'full_row_count', 'preview_row_count', 'provider', 'providers', 'coverage',
     ])
 
 

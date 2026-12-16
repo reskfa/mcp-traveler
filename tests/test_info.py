@@ -123,7 +123,11 @@ def test_success_preview_has_no_body_or_text_preview(home, monkeypatch):
 
     monkeypatch.setattr(info, '_run_provider', fake_run)
     answer = asyncio.run(info.search_news(symbol='600519.SH', provider='choice'))
-    assert answer['status'] in {'success', 'partial'}
+    assert answer['status'] == 'success'
+    assert answer['complete'] is True
+    assert answer['truncated'] is False
+    assert answer['incomplete'] is False
+    assert answer['preview_omitted'] is False
     assert 'text_preview' not in answer
     assert 'body' not in json.dumps(answer.get('items'), ensure_ascii=False)
     assert LONG_BODY not in json.dumps(answer, ensure_ascii=False)
@@ -165,6 +169,121 @@ def test_truncation_is_marked(home, monkeypatch):
     assert answer['full_row_count'] == 20
     assert answer['preview_row_count'] <= info.INFO_PREVIEW_ROWS
     assert answer['items'][0].get('rating') == '买入'
+    assert answer['preview_omitted'] is True
+
+
+def test_preview_omission_is_not_source_truncation(home, monkeypatch):
+    rows = [{
+        'title': f'新闻{i}', 'published_at': '2026-12-11', 'symbol': '600519.SH',
+        'source': '证券时报', 'url': f'https://finance.eastmoney.com/a/{i}.html',
+        'summary': '短摘要', 'body': None, 'info_type': 'news', 'provider': 'akshare',
+        'tool': 'stock_news_em', 'rating': None, 'institution': None, 'body_truncated': False,
+    } for i in range(10)]
+
+    async def fake_run(name, kind, req):
+        return info._source_result(name, status='ok', tool='stock_news_em', rows=rows, truncated=False)
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_news(symbol='600519.SH', provider='akshare', limit=10))
+    assert answer['row_count'] == 10
+    assert answer['preview_row_count'] == info.INFO_PREVIEW_ROWS
+    assert answer['preview_omitted'] is True
+    assert answer['truncated'] is False
+    assert answer['incomplete'] is False
+    assert answer['complete'] is True
+    assert answer['status'] == 'success'
+    assert answer.get('preview_notice')
+    assert '预览缩短不等于检索不完整' in ' '.join(answer['notes'])
+    assert 'text_preview' not in answer
+    with Path(answer['csv_path']).open(encoding='utf-8-sig') as f:
+        assert len(list(csv.DictReader(f))) == 10
+
+
+def test_news_quality_rejects_reports_attachments_and_seo():
+    keep = {
+        'title': '10派256元！600519，分红320亿元，下周四登记！',
+        'source': '证券时报',
+        'url': 'http://finance.eastmoney.com/a/202612113953596480.html',
+        'summary': '贵州茅台实施中期权益分派',
+    }
+    assert info._is_usable_news(keep)
+    assert not info._is_usable_news({
+        'title': '贵州茅台更新报告：市场化改革破局，真实需求重估',
+        'source': '浙商证券',
+        'url': 'https://ai.eastmoney.com/report/detail?infoCode=AP202604041821024050',
+    })
+    assert not info._is_usable_news({
+        'title': '【开源食饮】贵州茅台:提振行业信心——公司信息更新报告',
+        'source': '开源证券',
+        'url': 'https://ai.eastmoney.com/report/detail?infoCode=1',
+    })
+    assert not info._is_usable_news({
+        'title': '1.2026年第十批茅台酒处置（724瓶酒、37条烟）.xlsx',
+        'source': '贵州省公共资源交易云',
+        'url': 'http://www.prechina.net/websiteAttach/1588/313598_1.xlsx',
+    })
+    assert not info._is_usable_news({
+        'title': '贵州茅台上市股价实时查询，揭秘涨跌背后的投资秘密 - 智慧股仓网',
+        'source': '智慧谷仓网',
+        'url': 'https://www.hkyyi.com/html/gui-zhou-mao-tai.html',
+    })
+    assert not info._is_usable_news({
+        'title': '股票个股行情查询,一、股票市场概述|东方财富|金融市场|贵州茅台|投资者|投资策略_新浪新闻',
+        'source': '新浪网',
+        'url': 'https://k.sina.com.cn/article_1.html',
+    })
+    assert not info._is_usable_news({'title': '动态', 'source': '初善君', 'url': 'https://example.test/a'})
+    assert not info._is_usable_news({
+        'title': '要不茅台搞个特别分红吧，支持贵州省发展',
+        'source': '二马由之',
+        'url': 'https://example.test/b',
+    })
+    assert not info._is_usable_news(
+        {'title': '证券时报电子报实时通过手机APP、网站免费阅读重大财经新闻资讯及上市公司公告',
+         'source': '证券时报网', 'url': 'https://example.test/c', 'summary': ''},
+        keyword='贵州茅台', require_keyword=True,
+    )
+
+
+def test_choice_non_news_is_empty_not_success(home, monkeypatch):
+    junk = [{
+        'title': '贵州茅台更新报告：市场化改革破局',
+        'source': '浙商证券',
+        'url': 'https://ai.eastmoney.com/report/detail?infoCode=1',
+        'summary': '投资要点', 'published_at': '2026-04-04',
+    }]
+    parsed = [info._normalize_row(r, kind='news', provider='choice',
+                                  tool='mx_finance_search_news', symbol='600519.SH') for r in junk]
+    result = info._finish_news('choice', 'mx_finance_search_news', parsed,
+                              info.InfoSearchRequest(kind='news', symbol='600519.SH'), elapsed=0)
+    assert result['status'] == 'empty'
+    assert result['row_count'] == 0
+    assert result['rejected_non_news'] == 1
+    assert '不当作成功新闻' in (result['reason'] or '')
+
+
+def test_auto_news_uses_akshare_not_choice_junk(home, monkeypatch):
+    news = [{
+        'title': '10派256元！600519，分红320亿元，下周四登记！',
+        'published_at': '2026-12-11', 'symbol': '600519.SH',
+        'source': '证券时报', 'url': 'http://finance.eastmoney.com/a/1.html',
+        'summary': '中期分红', 'body': None, 'info_type': 'news', 'provider': 'akshare',
+        'tool': 'stock_news_em', 'rating': None, 'institution': None, 'body_truncated': False,
+    }]
+    called = []
+
+    async def fake_run(name, kind, req):
+        called.append(name)
+        if name == 'akshare':
+            return info._source_result(name, status='ok', tool='stock_news_em', rows=news)
+        raise AssertionError(f'auto should stop at akshare, got {name}')
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_news(symbol='600519.SH', provider='auto', limit=10))
+    assert called == ['akshare']
+    assert answer['provider'] == 'akshare'
+    assert answer['items'][0]['title'].startswith('10派256元')
+    assert answer['status'] == 'success'
 
 
 def test_empty_result_is_not_unavailable(home, monkeypatch):
