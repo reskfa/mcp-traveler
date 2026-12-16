@@ -580,6 +580,18 @@ def _select_research(rows: list[dict], req: InfoSearchRequest) -> list[dict]:
     return _sort_by_published(kept)
 
 
+def _choice_topic_research_unique(parsed: list[dict], req: InfoSearchRequest, *,
+                                  fetched_n: int, requested_n: int) -> tuple[list[dict], bool]:
+    """Newest unique on-topic reports from one Choice page. Dedup is not truncation."""
+    rows = _select_research(_filter_rows([r for r in parsed if r], req), req)
+    unique = _dedupe_news(rows, research=True)
+    truncated = _news_truncated(
+        unique_n=len(unique), limit=req.limit, fetched_n=fetched_n, requested_n=requested_n,
+        extra_truncated=fetched_n >= requested_n,
+    )
+    return unique, truncated
+
+
 def _sort_by_published(rows: list[dict]) -> list[dict]:
     def key(row):
         day = norm_date(row.get('published_at')) or str(row.get('published_at') or '')[:10]
@@ -868,30 +880,18 @@ async def _choice_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     t0 = time.monotonic()
     if kind != 'news':
         if req.topic:
-            size = min(CHOICE_DOC_SIZE_MAX, max(req.limit, 50))
-            raw_rows: list[dict] = []
-            unique: list[dict] = []
-            extra_truncated = False
-            while True:
-                raw = await _invoke_document(
-                    'choice', tool_name, {'query': query, 'size': size, 'chunkType': 'chunk'}, 45,
-                )
-                raw_rows = _parse_choice_rows(raw)
-                parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol)
-                          for r in raw_rows]
-                extra_truncated = extra_truncated or len(raw_rows) >= size
-                rows = _select_research(_filter_rows([r for r in parsed if r], req), req)
-                unique = _dedupe_news(rows, research=True)
-                if len(unique) >= req.limit or len(raw_rows) < size:
-                    break
-                nxt = _grow_news_size(size, unique_n=len(unique), limit=req.limit, cap=CHOICE_DOC_SIZE_MAX)
-                if nxt is None:
-                    break
-                size = nxt
+            # Choice ranks by relevance, not date. Stop-at-limit on a 50-row
+            # page misses newer on-topic reports that sit later in the list.
+            size = CHOICE_DOC_SIZE_MAX
+            raw = await _invoke_document(
+                'choice', tool_name, {'query': query, 'size': size, 'chunkType': 'chunk'}, 45,
+            )
+            raw_rows = _parse_choice_rows(raw)
+            parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol)
+                      for r in raw_rows]
             elapsed = time.monotonic() - t0
-            truncated = _news_truncated(
-                unique_n=len(unique), limit=req.limit, fetched_n=len(raw_rows), requested_n=size,
-                extra_truncated=extra_truncated,
+            unique, truncated = _choice_topic_research_unique(
+                parsed, req, fetched_n=len(raw_rows), requested_n=size,
             )
             kept = unique[:req.limit]
             return _source_result('choice', status='ok' if kept else 'empty', tool=tool_name,

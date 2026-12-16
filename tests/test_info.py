@@ -1363,6 +1363,110 @@ def test_index_flash_does_not_merge_keyword_stock_news():
     assert len(kept) == 2
 
 
+def test_research_dedupe_keeps_guojin_xunmao_on_different_days():
+    a = _research_row(
+        '循锚而动 | 2027年可转债策略', source='国金证券', published_at='2026-12-04',
+        url='https://ai.eastmoney.com/report/detail?infoCode=AP202612041832366433',
+        summary='转债策略框架一',
+    )
+    b = _research_row(
+        '2027年可转债策略：循锚而动', source='国金证券', published_at='2026-12-01',
+        url='https://ai.eastmoney.com/report/detail?infoCode=AP202612011832xxx',
+        summary='转债策略框架二不同开头',
+    )
+    kept = info._dedupe_news([a, b], research=True)
+    assert len(kept) == 2
+    assert {r['published_at'] for r in kept} == {'2026-12-04', '2026-12-01'}
+
+
+def test_choice_topic_research_uses_full_page_not_first_fifty(home, monkeypatch):
+    """Newer on-topic reports can sit after rank 50 in a relevance list."""
+    older = [
+        ['2027年可转债年度策略：而今迈步从头越', '摘要', '2026-12-15', '国海证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=new1', '', 'REPORT'],
+        ['可转债周报：转债小幅收涨，中价、中盘转债表现占优', '摘要', '2026-12-15', '东方金诚',
+         'https://ai.eastmoney.com/report/detail?infoCode=new2', '', 'REPORT'],
+        ['可转债周报：把握转债下修博弈：概率预测与修后定价', '摘要', '2026-12-14', '华创证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=new3', '', 'REPORT'],
+        ['可转债择时与配置周报：内需现支撑，转债周度信号转暖', '摘要', '2026-12-13', '国泰海通',
+         'https://ai.eastmoney.com/report/detail?infoCode=new4', '', 'REPORT'],
+        ['可转债周报：如何看光伏转债再破位？', '摘要', '2026-12-13', '天风证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=new5', '', 'REPORT'],
+        ['2027年可转债投资策略：云高风自起，守拙待春归', '摘要', '2026-12-08', '国联民生',
+         'https://ai.eastmoney.com/report/detail?infoCode=new6', '', 'REPORT'],
+        ['可转债周报：快速轮动行情刻画与转债历史表现', '摘要', '2026-12-07', '华创证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=mid1', '', 'REPORT'],
+        ['转债周策略：近期可转债交易结构和持有结构有何亮点', '摘要', '2026-12-06', '国联民生',
+         'https://ai.eastmoney.com/report/detail?infoCode=old3', '', 'REPORT'],
+        ['循锚而动 | 2027年可转债策略', '摘要乙', '2026-12-04', '国金证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=old2', '', 'REPORT'],
+        ['2027年可转债策略：循锚而动', '摘要甲', '2026-12-01', '国金证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=old1', '', 'REPORT'],
+    ]
+    later_newer = [
+        ['转债市场日度跟踪20261215', '摘要', '2026-12-15', '华创证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=late1', '', 'REPORT'],
+        ['可转债周报：本周上涨', '摘要', '2026-12-13', '光大证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=late2', '', 'REPORT'],
+        ['【山证可转债】耐普转02投资价值分析:正股业绩或持续改善,建议关注转债下修博弈',
+         '摘要', '2026-12-11', '山西证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=late3', '', 'REPORT'],
+        ['可转债周报：光伏转债的定价已较悲观', '摘要', '2026-12-10', '长江证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=late4', '', 'REPORT'],
+        ['可转债周报：转债守中、下修藏暖', '摘要', '2026-12-07', '天风证券',
+         'https://ai.eastmoney.com/report/detail?infoCode=late5', '', 'REPORT'],
+    ]
+    filler = [
+        [f'可转债周报：填充{i}', '摘要', '2026-11-01', f'券商{i}',
+         f'https://ai.eastmoney.com/report/detail?infoCode=fill{i}', '', 'REPORT']
+        for i in range(45)
+    ]
+    page = older + filler + later_newer
+    assert len(page) > 50
+    assert all(row[0] not in {r[0] for r in page[:50]} for row in later_newer)
+
+    sizes = []
+
+    async def fake_ensure(name):
+        return [{'name': 'mx_finance_search_news'}], None
+
+    async def fake_invoke(provider, tool, arguments, timeout):
+        sizes.append(arguments['size'])
+        return _choice_payload(page[:arguments['size']])
+
+    monkeypatch.setattr(info, 'ensure_tools', fake_ensure)
+    monkeypatch.setattr(info, 'cached_tools', lambda name: [{'name': 'mx_finance_search_news'}])
+    monkeypatch.setattr(info, '_invoke_document', fake_invoke)
+
+    req = info.InfoSearchRequest(kind='research', topic='转债', limit=10)
+    result = asyncio.run(info._choice_fetch('research', req))
+    assert sizes == [info.CHOICE_DOC_SIZE_MAX]
+    titles = [r['title'] for r in result['rows']]
+    assert '转债市场日度跟踪20261215' in titles
+    assert '可转债周报：本周上涨' in titles
+    assert '可转债周报：光伏转债的定价已较悲观' in titles
+    assert '【山证可转债】耐普转02投资价值分析:正股业绩或持续改善,建议关注转债下修博弈' in titles
+    assert '2027年可转债策略：循锚而动' not in titles
+    assert '循锚而动 | 2027年可转债策略' not in titles
+    assert '转债周策略：近期可转债交易结构和持有结构有何亮点' not in titles
+    assert '可转债周报：转债守中、下修藏暖' not in titles
+    parsed = [
+        info._normalize_row(
+            {'title': r[0], '摘要': r[1], '发布时间': r[2], '来源': r[3], '跳转链接': r[4], '信息类型': r[6]},
+            kind='research', provider='choice', tool='mx_finance_search_news', symbol=None,
+        )
+        for r in page
+    ]
+    unique, truncated = info._choice_topic_research_unique(
+        parsed, req, fetched_n=len(page), requested_n=info.CHOICE_DOC_SIZE_MAX,
+    )
+    assert [r['title'] for r in unique[:10]] == titles
+    assert '可转债周报：转债守中、下修藏暖' in [r['title'] for r in unique]
+    assert truncated is True
+    assert result['truncated'] is True
+    assert 'text_preview' not in result
+
+
 def test_choice_research_unique_before_limit_keeps_newer_reports(home, monkeypatch):
     newest = [
         _research_row(f'可转债周报：十二月跟踪{i}', source=f'券商{i}',
