@@ -79,13 +79,13 @@ AUTO_ROUTES = {
 NEWS_TOPIC_ALIASES = {
     'a_share': ('a_share', 'ashare', 'a股', '沪深', '两市'),
     'convertible': ('convertible', 'cb', '可转债', '转债'),
-    'fixed_income_plus': ('fixed_income_plus', 'fixed_income', '固收+', '固收', '固收plus'),
+    'fixed_income_plus': ('fixed_income_plus', 'fixed_income', '固收+', '固收plus', '固收加'),
 }
 RESEARCH_TOPIC_ALIASES = {
     'strategy': ('strategy', '策略'),
     'convertible': ('convertible', 'cb', '可转债', '转债'),
     'quant': ('quant', '金工', '量化', '金融工程'),
-    'fixed_income_plus': ('fixed_income_plus', 'fixed_income', '固收+', '固收', '固收plus'),
+    'fixed_income_plus': ('fixed_income_plus', 'fixed_income', '固收+', '固收plus', '固收加'),
 }
 TOPIC_LABELS = {
     'a_share': 'A股',
@@ -97,11 +97,11 @@ TOPIC_LABELS = {
 TOPIC_QUERIES = {
     ('news', 'a_share'): '沪指 深成指 两市成交 A股市场 收评',
     ('news', 'convertible'): '可转债市场 中证转债 转债指数',
-    ('news', 'fixed_income_plus'): '固收+ 债券基金 二级债基 固收理财 信用债',
-    ('research', 'strategy'): '投资策略周报 市场策略 宏观策略 年度策略 策略会',
+    ('news', 'fixed_income_plus'): '固收+ 固收加 二级债基 偏债',
+    ('research', 'strategy'): 'A股市场策略 宏观策略 投资策略周报 投资策略展望',
     ('research', 'convertible'): '可转债策略 转债市场 转债投资 转债配置',
     ('research', 'quant'): '金融工程 金工周报 量化策略 因子 指增',
-    ('research', 'fixed_income_plus'): '固收+基金 固收加 债券基金配置',
+    ('research', 'fixed_income_plus'): '固收+基金 固收加 二级债基',
 }
 YINGMI_TOPIC_KEYWORDS = {
     'a_share': '沪指',
@@ -150,6 +150,17 @@ _COMPANY_FILING = re.compile(
 _STOCK_COMMENT = re.compile(
     r'脱水研报|目标价|维持.{0,8}评级|买入评级|增持评级|跑赢行业评级'
 )
+_FORUM_SOURCE = re.compile(r'雪球|贴吧|股吧|论坛|xueqiu', re.I)
+_FORUM_URL = re.compile(r'xueqiu\.com|guba\.eastmoney|tieba\.baidu|bbs\.', re.I)
+_INDUSTRY_STRATEGY = re.compile(
+    r'证券业|证券行业|非银|券商股|银行(?:业)?年度|计算机行业|零售.?美护|行业(?:20\d{2})?年度策略'
+)
+_RESEARCH_MEDIA_SOURCE = re.compile(
+    r'证券日报|金融界|今日头条|中国基金报|新华财经|每日经济新闻|财联社'
+)
+_RESEARCH_MEDIA_URL = re.compile(r'fund\.jrj\\.com\\.cn|jrj\\.com\\.cn', re.I)
+_TITLE_PUNCT_RE = re.compile(r'[\s“”"‘’\'！!？?。，,、：:；;·\-_|（）()【】\[\]《》<>]+')
+_FIP_RE = re.compile(r'固收\+|固收＋|固收加|二级债基|偏债')
 
 
 def _topic_table(kind: Kind) -> dict[str, tuple[str, ...]]:
@@ -378,6 +389,7 @@ def _normalize_row(raw_row: dict, *, kind: str, provider: str, tool: str, symbol
     summary = _plain(summary_src if summary_src is not None else body, SUMMARY_MAX)
     rating = _plain(_pick(raw_row, RATING_KEYS), 20)
     institution = _plain(_pick(raw_row, INSTITUTION_KEYS), 40)
+    src_type = _plain(_pick(raw_row, ('信息类型', 'src_type')), 20)
     return {
         'title': title,
         'published_at': published_at,
@@ -392,6 +404,7 @@ def _normalize_row(raw_row: dict, *, kind: str, provider: str, tool: str, symbol
         'rating': rating or None,
         'institution': institution or None,
         'body_truncated': body_truncated,
+        '_src_type': src_type or None,
     }
 
 
@@ -401,7 +414,11 @@ def _keyword_in_news(row: dict, keyword: str) -> bool:
         return True
     tokens = [t for t in re.split(r'[\s,，、]+', keyword) if len(t) >= 2]
     if re.fullmatch(r'[\u4e00-\u9fff]+', keyword) and len(keyword) >= 2:
-        tokens.extend(keyword[i:i + 2] for i in range(len(keyword) - 1))
+        if len(keyword) >= 4:
+            # 贵州茅台 → 茅台, not interior 州茅 or lone 贵州.
+            tokens.append(keyword[-2:])
+        else:
+            tokens.extend(keyword[i:i + 2] for i in range(len(keyword) - 1))
     return any(t in blob for t in tokens)
 
 
@@ -414,6 +431,10 @@ def _matches_topic(row: dict, kind: Kind, topic: str | None) -> bool:
     if not topic:
         return True
     title = str(row.get('title') or '')
+    summary = str(row.get('summary') or '')
+    blob = f'{title} {summary}'
+    url = str(row.get('url') or '')
+    source = str(row.get('source') or '')
     if kind == 'news':
         if _COMPANY_HEAD.search(title) or _COMPANY_FILING.search(title):
             return False
@@ -430,34 +451,40 @@ def _matches_topic(row: dict, kind: Kind, topic: str | None) -> bool:
                 return False
             return bool(re.search(r'可转债|转债指数|中证转债|转股溢价|转债市场|转债周报', title))
         if topic == 'fixed_income_plus':
-            return bool(re.search(
-                r'固收\+|固收加|固收类|固收理财|固收增强|“固收|债券基金|二级债基|'
-                r'偏债|信用债|利率债',
-                title,
-            ))
+            return bool(_FIP_RE.search(blob))
         return False
     if _STOCK_COMMENT.search(title):
         return False
     if re.search(r'今日头条|Loading', title, re.I):
         return False
+    src_type = str(row.get('_src_type') or '')
+    if src_type and re.search(r'NEWS|WECHAT|INV_NEWS', src_type, re.I):
+        return False
+    if _RESEARCH_MEDIA_URL.search(url):
+        return False
+    if _RESEARCH_MEDIA_SOURCE.search(source) or not url:
+        return False
     if _COMPANY_HEAD.search(title) and topic == 'strategy':
         return False
     if topic == 'strategy':
-        if re.search(r'核心研判|亮观点|已有共识|密集出炉|密集发布', title):
+        if _INDUSTRY_STRATEGY.search(title):
+            return False
+        if re.search(r'头部券商|策略会|受资金青睐|红利低波ETF', title):
             return False
         return bool(re.search(
-            r'投资策略|市场策略|宏观策略|年度策略|策略会|策略周报|策略月报|策略展望|策略报告',
+            r'市场策略|宏观策略|投资策略(?:周报|月报|展望|报告)|策略周报|'
+            r'(?:A股|港股|权益|股债).{0,8}策略',
             title,
         ))
     if topic == 'convertible':
-        return bool(re.search(r'可转债|转债', title)) and bool(re.search(
-            r'策略|市场|配置|投资|框架|指数|展望|周报|月报|日度',
+        return bool(re.search(
+            r'可转债|转债策略|转债市场|转债配置|转债周报|转债月报|转债指数|转债手册',
             title,
         ))
     if topic == 'quant':
         return bool(re.search(r'金工|量化|金融工程|因子|指增', title))
     if topic == 'fixed_income_plus':
-        return bool(re.search(r'固收\+|固收加|固收类|“固收|债券基金', title))
+        return bool(_FIP_RE.search(title))
     return False
 
 
@@ -476,6 +503,10 @@ def _is_usable_news(row: dict, raw: dict | None = None, *, keyword: str | None =
     if title.count('|') >= 3:
         return False
     if _NEWS_JUNK_SOURCE.search(title) or _NEWS_JUNK_SOURCE.search(source):
+        return False
+    if _FORUM_SOURCE.search(source) or _FORUM_SOURCE.search(title) or _FORUM_URL.search(url):
+        return False
+    if re.fullmatch(r'\$[^$\n]{2,40}\$', title.strip()):
         return False
     if _NEWS_REPORT_URL.search(url):
         return False
@@ -512,8 +543,17 @@ def _select_news(parsed: list[dict], raw_rows: list[dict] | None = None, *,
 
 def _select_research(rows: list[dict], req: InfoSearchRequest) -> list[dict]:
     if not req.topic:
-        return [row for row in rows if row]
-    return [row for row in rows if row and _matches_topic(row, 'research', req.topic)]
+        kept = [row for row in rows if row]
+    else:
+        kept = [row for row in rows if row and _matches_topic(row, 'research', req.topic)]
+    return _sort_by_published(kept)
+
+
+def _sort_by_published(rows: list[dict]) -> list[dict]:
+    def key(row):
+        day = norm_date(row.get('published_at')) or str(row.get('published_at') or '')[:10]
+        return day or ''
+    return sorted(rows, key=key, reverse=True)
 
 
 def _norm_news_url(url: str | None) -> str:
@@ -523,21 +563,50 @@ def _norm_news_url(url: str | None) -> str:
     return text.split('#', 1)[0].rstrip('/').casefold()
 
 
+def _norm_title_key(title: str | None) -> str:
+    text = _SPACE_RE.sub(' ', str(title or '')).strip().casefold()
+    text = re.sub(r'(?:-|_|｜).{0,16}(网|报|电子报)$', '', text)
+    return _TITLE_PUNCT_RE.sub('', text)
+
+
+def _same_title_day(core: str, prev: str) -> bool:
+    if not core or not prev:
+        return False
+    if core == prev:
+        return True
+    shorter, longer = (core, prev) if len(core) <= len(prev) else (prev, core)
+    return len(shorter) >= 16 and shorter in longer
+
+
 def _dedupe_news(rows: list[dict]) -> list[dict]:
-    """Keep the first news row per URL, or per title+date+source when URL is empty."""
-    seen: set[tuple] = set()
+    """Keep the first row per URL, and per same-day reprint of the same title.
+
+    Dedup itself is not truncation.
+    """
+    seen_url: set[str] = set()
+    seen_day_cores: list[tuple[str, str]] = []
     out = []
     for row in rows:
         url_key = _norm_news_url(row.get('url'))
-        if url_key:
-            key: tuple = ('url', url_key)
-        else:
-            title = _SPACE_RE.sub(' ', str(row.get('title') or '')).strip().casefold()
-            source = _SPACE_RE.sub(' ', str(row.get('source') or '')).strip().casefold()
-            key = ('meta', title, str(row.get('published_at') or ''), source)
-        if key in seen:
+        day = str(row.get('published_at') or '')[:10]
+        core = _norm_title_key(row.get('title'))
+        if url_key and url_key in seen_url:
             continue
-        seen.add(key)
+        reprint = False
+        if core:
+            for d, prev in seen_day_cores:
+                if core == prev and d == day:
+                    reprint = True
+                    break
+                if core != prev and _same_title_day(core, prev):
+                    reprint = True
+                    break
+        if reprint:
+            continue
+        if url_key:
+            seen_url.add(url_key)
+        if core and day:
+            seen_day_cores.append((day, core))
         out.append(row)
     return out
 
@@ -959,6 +1028,8 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
     merge_rows = req.kind == 'news' or (req.kind == 'research' and req.topic)
     if merge_rows:
         merged = _merged_news_rows(attempts)
+        if req.kind == 'research':
+            merged = _sort_by_published(merged)
         rows = merged[:req.limit]
         used_providers = []
         for row in rows:

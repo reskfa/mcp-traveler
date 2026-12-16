@@ -895,7 +895,15 @@ def test_topic_news_keeps_index_titles_without_query_phrase():
     }, 'news', 'a_share')
     assert not info._matches_topic({
         'title': '华商基金张永志：把回撤纪律写进投资流程 让主动管理服务绝对收益',
-        'summary': '固收+产品回撤纪律',
+        'summary': '把回撤纪律写进投资流程',
+    }, 'news', 'fixed_income_plus')
+    assert not info._matches_topic({
+        'title': '智评理财吸金榜||11月国有理财吸金榜出炉，交银理财纯固收类产品表现优秀',
+        'summary': '纯固收类产品表现优秀',
+    }, 'news', 'fixed_income_plus')
+    assert info._matches_topic({
+        'title': '个人养老金“固收+”货架年末再上新 嘉实双利债券增设Y类份额',
+        'summary': '二级债基增设Y份额',
     }, 'news', 'fixed_income_plus')
     kept, rejected = info._select_news(
         [info._normalize_row(hu, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None),
@@ -971,7 +979,7 @@ def test_topic_research_keeps_theme_reports_not_stock_comments():
     strategy = {
         'title': '2027年港股年度策略：长夜未央，微光可寻',
         'source': '广发证券', 'url': 'https://example.test/s', 'summary': '策略',
-        'institution': '广发证券', 'published_at': '2026-12-16',
+        'institution': '广发证券', 'published_at': '2026-12-14',
     }
     cb = {
         'title': '循锚而动 | 2027年可转债策略',
@@ -996,9 +1004,36 @@ def test_topic_research_keeps_theme_reports_not_stock_comments():
     req = info.InfoSearchRequest(kind='research', topic='金工')
     kept = info._select_research([keep, strategy, cb, drop, rating, morning], req)
     assert [r['title'] for r in kept] == [keep['title']]
-    strat = info._select_research([keep, strategy, cb, drop, rating, morning],
-                                  info.InfoSearchRequest(kind='research', topic='策略'))
-    assert [r['title'] for r in strat] == [strategy['title']]
+    industry = {
+        'title': '证券行业2027年度策略报告：从周期弹性到结构韧性',
+        'source': '平安证券', 'url': 'https://ai.eastmoney.com/report/detail?infoCode=1',
+        'summary': '券商', 'institution': '平安证券', 'published_at': '2026-12-08',
+    }
+    brokerage = {
+        'title': '证券业2027年投资策略报告：审势知变，分化掘金',
+        'source': '中国银河', 'url': 'https://ai.eastmoney.com/report/detail?infoCode=3',
+        'summary': '证券业', 'institution': '中国银河', 'published_at': '2026-12-07',
+    }
+    media = {
+        'title': '头部券商2027年投资策略展望：经济向新而行 市场稳中求进',
+        'source': '证券日报', 'url': '', 'summary': '投资策略',
+        'institution': None, 'published_at': '2026-11-12',
+    }
+    fund_news = {
+        'title': '券商年度策略强化红利低波配置逻辑，红利低波ETF易方达（563020）受资金青睐',
+        'source': '金融界', 'url': 'https://fund.jrj.com.cn/2026/12/10140759444274.shtml',
+        'summary': 'ETF', 'institution': None, 'published_at': '2026-12-10',
+    }
+    market = {
+        'title': '市场策略周报：政策底夯实，指数以震荡整固为主',
+        'source': '广发证券', 'url': 'https://ai.eastmoney.com/report/detail?infoCode=2',
+        'summary': '市场策略', 'institution': '广发证券', 'published_at': '2026-12-16',
+    }
+    strat = info._select_research(
+        [keep, strategy, cb, drop, rating, morning, industry, brokerage, media, fund_news, market],
+        info.InfoSearchRequest(kind='research', topic='策略'),
+    )
+    assert [r['title'] for r in strat] == [market['title'], strategy['title']]
     cbs = info._select_research([keep, strategy, cb, drop, rating, morning],
                                 info.InfoSearchRequest(kind='research', topic='转债'))
     assert [r['title'] for r in cbs] == [cb['title']]
@@ -1098,3 +1133,123 @@ def test_yingmi_nested_items_use_publish_date():
     assert row['published_at'] == '2026-12-16'
     assert row['source'] == '钱眼'
     assert info._matches_topic(row, 'news', 'a_share')
+
+
+def test_news_dedupes_same_title_different_urls_same_day():
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    parsed = [
+        info._normalize_row(r, kind='news', provider='yingmi', tool='SearchFinancialNews', symbol=None)
+        for r in [
+            {'title': '供需失衡下的新券红利：可转债上市初期超额收益机制与策略研究',
+             'published_at': '2026-12-16', 'source': '中国基金报-电子报',
+             'url': 'https://www.chnfund.com/article/AR7fc9d2f3', 'summary': '可转债'},
+            {'title': '供需失衡下的新券红利：可转债上市初期超额收益机制与策略研究',
+             'published_at': '2026-12-16', 'source': '中国基金报',
+             'url': 'http://mp.weixin.qq.com/s?__biz=MzA5MDEzNjQwMA==', 'summary': '可转债'},
+        ]
+    ]
+    result = info._finish_news(
+        'yingmi', 'SearchFinancialNews', parsed,
+        info.InfoSearchRequest(kind='news', topic='可转债', limit=10), elapsed=0,
+        requested_n=10, fetched_n=2,
+    )
+    monkeypatch.undo()
+    assert result['row_count'] == 1
+    assert result['truncated'] is False
+
+
+def test_news_dedupes_near_duplicate_reprints_same_day():
+    parsed = [
+        info._normalize_row(r, kind='news', provider='yingmi', tool='SearchFinancialNews', symbol=None)
+        for r in [
+            {'title': '两家国企借道可转债，新进上海银行前十大股东!',
+             'published_at': '2026-12-08', 'source': '中国基金报',
+             'url': 'https://example.test/a', 'summary': '可转债'},
+            {'title': '又见“白衣骑士”！两家国企借道可转债，新进上海银行前十大股东',
+             'published_at': '2026-12-09', 'source': '券商中国',
+             'url': 'https://example.test/b', 'summary': '可转债'},
+        ]
+    ]
+    kept = info._dedupe_news(parsed)
+    assert len(kept) == 1
+    assert '两家国企借道可转债' in kept[0]['title']
+
+
+def test_keyword_drops_xueqiu_and_requires_maotai_in_title_or_summary():
+    assert info._keyword_in_news({'title': '贵州茅台涨超1%', 'summary': ''}, '贵州茅台')
+    assert info._keyword_in_news({'title': '7只科技股退场！茅台笑到最后', 'summary': ''}, '贵州茅台')
+    assert info._keyword_in_news(
+        {'title': 'A股股王，再创年内新高', 'summary': '贵州茅台股价再创年内新高'}, '贵州茅台',
+    )
+    assert not info._keyword_in_news(
+        {'title': '主动ETF最新调仓，来了', 'summary': '贵州省国企改革与科技持仓调整'}, '贵州茅台',
+    )
+    xueqiu = {
+        'title': '贵州茅台中期分红320亿元将于下周登记',
+        'source': '雪球基金资讯',
+        'url': 'https://xueqiu.com/s/SH600519',
+        'summary': '贵州茅台分红',
+    }
+    assert not info._is_usable_news(xueqiu, keyword='贵州茅台', require_keyword=True)
+    ticker = {
+        'title': '$贵州茅台(SH600519)$',
+        'source': '雪球基金资讯',
+        'url': 'https://xueqiu.com/1',
+        'summary': '贵州茅台',
+    }
+    assert not info._is_usable_news(ticker, keyword='贵州茅台', require_keyword=True)
+
+
+def test_topic_research_sorts_newest_first_and_drops_media(home, monkeypatch):
+    old = {
+        'title': '大类资产配置研究系列(9)-可转债配置：低估值增强与风格轮动',
+        'published_at': '2024-05-30', 'symbol': None, 'source': '开源证券',
+        'url': 'https://data.tdx.com.cn/tdxfiles/yb/old.pdf', 'summary': '转债配置',
+        'body': None, 'info_type': 'research', 'provider': 'tdx',
+        'tool': 'wenda_report_query', 'rating': None, 'institution': '开源证券',
+        'body_truncated': False,
+    }
+    media = {
+        'title': '供需失衡下的新券红利：可转债上市初期超额收益机制与策略研究',
+        'published_at': '2026-12-16', 'symbol': None, 'source': '中国基金报',
+        'url': '', 'summary': '可转债', 'body': None, 'info_type': 'research',
+        'provider': 'choice', 'tool': 'mx_finance_search_news',
+        'rating': None, 'institution': None, 'body_truncated': False,
+    }
+    assert not info._matches_topic(media, 'research', 'convertible')
+    assert not info._matches_topic({
+        'title': '固收资产配置深度报告：分化、聚焦与互补，2026Q3基金季报里的转债投资线索',
+        'source': '长江证券', 'url': 'https://ai.eastmoney.com/report/detail?infoCode=x',
+        'summary': '二级债基',
+    }, 'research', 'convertible')
+    fresh = {
+        'title': '2027年可转债年度策略：而今迈步从头越',
+        'published_at': '2026-12-15', 'symbol': None, 'source': '国海证券',
+        'url': 'https://ai.eastmoney.com/report/detail?infoCode=1', 'summary': '转债策略',
+        'body': None, 'info_type': 'research', 'provider': 'choice',
+        'tool': 'mx_finance_search_news', 'rating': None, 'institution': '国海证券',
+        'body_truncated': False,
+    }
+
+    async def fake_run(name, kind, req):
+        if name == 'akshare':
+            return info._source_result(name, status='unavailable', tool='stock_research_report_em')
+        if name == 'tdx':
+            return info._source_result(name, status='ok', tool='wenda_report_query',
+                                       rows=[old], truncated=False)
+        if name == 'choice':
+            return info._source_result(name, status='ok', tool='mx_finance_search_news',
+                                       rows=[fresh], truncated=True)
+        raise AssertionError(name)
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_research_reports(topic='转债', provider='auto', limit=10))
+    titles = [item['title'] for item in answer['items']]
+    assert titles[0].startswith('2027年可转债年度策略')
+    assert titles.index('2027年可转债年度策略：而今迈步从头越') < titles.index(old['title'])
+    assert 'text_preview' not in answer
+    with Path(answer['csv_path']).open(encoding='utf-8-sig') as f:
+        dumped = list(csv.DictReader(f))
+    assert dumped[0]['summary']
+    assert dumped[0]['published_at'] == '2026-12-15'
