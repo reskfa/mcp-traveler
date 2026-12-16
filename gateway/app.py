@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from fastapi.responses import FileResponse,JSONResponse,Response
 from fastapi.staticfiles import StaticFiles
 from mcp.server.fastmcp import FastMCP
-from . import accounts,config,core,efund,fund_skills,htbr,yingmi
+from . import accounts,config,core,efund,fund_skills,htbr,info,yingmi
 from .catalog import catalog,dictionary_view
 from .dictionary import search_metrics as find_metrics,delete_user_metric
 from .exploration import ExplorationRequest,explore,save_exploration
@@ -104,8 +104,23 @@ async def portfolio_diagnosis(holdings:list[dict],include_correlation:bool=False
 
 @mcp.tool()
 async def fund_research_content(keyword:str|None=None,kind:str='news',start_date:str|None=None,end_date:str|None=None,page:int=1,page_size:int=10)->dict:
-    """盈米基金 MCP（且慢）：投研内容搜索。kind 可选 news（财经资讯）、viewpoint（基金经理行业观点）、ai_analysis（实时 AI 资讯解读）、hot_topic（市场热点榜）、advisor（投顾专栏观点）。"""
+    """盈米基金 MCP（且慢）：投研内容搜索。kind 可选 news（财经资讯）、viewpoint（基金经理行业观点）、ai_analysis（实时 AI 资讯解读）、hot_topic（市场热点榜）、advisor（投顾专栏观点）。上市公司新闻/公告/研报请用 search_news、search_announcements、search_research_reports。"""
     return await yingmi.search_research_content(keyword=keyword,kind=kind,start_date=start_date,end_date=end_date,page=page,page_size=page_size)
+
+@mcp.tool()
+async def search_news(symbol:str|None=None,keyword:str|None=None,topic:str|None=None,start_date:str|None=None,end_date:str|None=None,provider:str='auto',limit:int=20)->dict:
+    """检索财经新闻。个股用 symbol（如 600519.SH）或 keyword。市场总量用 topic，不必给股票代码：A股/a_share、可转债/convertible、固收+/fixed_income_plus。市场主题按沪指/两市/转债指数等判断，不要求标题出现完整查询词，个股公告/SEO/附件仍丢弃。默认短摘要+本地 CSV，不含正文全文。auto 个股先 AKShare；主题则通达信/盈米/Choice 合并。Tushare 专属新闻接口不调用。"""
+    return await info.search_news(symbol=symbol,keyword=keyword,topic=topic,start_date=start_date,end_date=end_date,provider=provider,limit=limit)
+
+@mcp.tool()
+async def search_announcements(symbol:str|None=None,keyword:str|None=None,start_date:str|None=None,end_date:str|None=None,provider:str='auto',limit:int=20)->dict:
+    """检索上市公司公告与官方披露。可按证券代码或关键词。默认短摘要+本地 CSV，公告正文只在 CSV。auto 路由 Choice 公告检索 → 通达信 wenda_notice_query → AKShare 个股公告。Wind/iFinD 公司行动事件不是公告正文；Tushare 专属公告接口不调用。源不可用与空结果可区分。"""
+    return await info.search_announcements(symbol=symbol,keyword=keyword,start_date=start_date,end_date=end_date,provider=provider,limit=limit)
+
+@mcp.tool()
+async def search_research_reports(symbol:str|None=None,keyword:str|None=None,topic:str|None=None,start_date:str|None=None,end_date:str|None=None,provider:str='auto',limit:int=20)->dict:
+    """检索券商研究报告。个股用 symbol 或 keyword。主题用 topic，不必给股票代码：策略/strategy、转债/convertible、金工/quant，以及来源稳定的 固收+/fixed_income_plus。主题路径过滤个股点评，返回报告标题/机构/日期/评级或链接。默认短摘要+本地 CSV，不含研报全文。auto 个股先 AKShare；主题则通达信与 Choice 按主题合并。盈米基金观点不能替代券商研报。"""
+    return await info.search_research_reports(symbol=symbol,keyword=keyword,topic=topic,start_date=start_date,end_date=end_date,provider=provider,limit=limit)
 
 @mcp.tool()
 async def fund_skill_invoke(provider:str,action:str='invoke',api_id:str|None=None,path:str|None=None,tool_name:str|None=None,method:str='GET',params:dict|None=None,query:dict|None=None,body:dict|None=None)->dict:
@@ -420,6 +435,15 @@ async def fund_skills_portfolio_api(request:fund_skills.YingmiPortfolioDiagnosis
 @app.post('/api/fund-skills/research')
 async def fund_skills_research_api(request:fund_skills.YingmiResearchRequest):
     return await yingmi.search_research_content(keyword=request.keyword,kind=request.kind,start_date=request.start_date,end_date=request.end_date,page=request.page,page_size=request.page_size)
+@app.post('/api/info/news')
+async def info_news_api(request:info.InfoSearchRequest):
+    return await info.search_information(request.model_copy(update={'kind':'news'}))
+@app.post('/api/info/announcements')
+async def info_announcements_api(request:info.InfoSearchRequest):
+    return await info.search_information(request.model_copy(update={'kind':'announcement'}))
+@app.post('/api/info/research')
+async def info_research_api(request:info.InfoSearchRequest):
+    return await info.search_information(request.model_copy(update={'kind':'research'}))
 @app.post('/api/fund-skills/invoke')
 async def fund_skills_invoke_api(request:fund_skills.FundSkillInvokeRequest):
     return await fund_skills.run_fund_skill_invoke(request)
@@ -445,7 +469,7 @@ def result(rid:str,kind:str):
         cols=['symbol']+list(data.get('columns',[]))
     elif ds_name=='panel_time_series':
         cols=['date']+list(data.get('columns',[]))
-    elif ds_name.startswith('helper_'):
+    elif ds_name.startswith('helper_') or ds_name.startswith('info_'):
         cols=list(data.get('fields',{}).keys()) or (list(data['data'][0].keys()) if data.get('data') else [])
     else:
         cols=['symbol','date']+list(data['fields'])

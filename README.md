@@ -20,7 +20,7 @@
 
 | 能力 | 说明 |
 |------|------|
-| **统一接口** | 网页、Python、HTTP、MCP 共用一个查询核心，Agent 只接一个端点（共 **40 个 MCP 工具**） |
+| **统一接口** | 网页、Python、HTTP、MCP 共用一个查询核心，Agent 只接一个端点（共 **43 个 MCP 工具**） |
 | **A 股 + 转债 + ETF 全覆盖** | 六家核心源均已支持 A 股、可转债与 ETF 日线、基础档案、全市场截面/时序与 **前/后复权（qfq/hfq）** |
 | **公募与投顾扩展源** | 独立接入 **华泰柏瑞（67 接口）**、**易方达（46 接口）**、**盈米（71 工具）**，补齐 PCF、ETF 资金流、股票反查 ETF、温度计、Brinson/Campisi 归因与组合诊断 |
 | **逐字段补齐** | 优先来源缺的字段自动从下一家补，已有值不动，每个值标明来源 |
@@ -105,8 +105,18 @@ MCP 端点：`http://127.0.0.1:8765/mcp`。端口冲突加 `--port 8766`。
 | `market_temperature` | 盈米（且慢） | 全市场与核心指数估值温度计（低估/正常/高估评级） |
 | `fund_diagnosis` | 盈米（且慢） | 单只基金/ETF 一站式诊断 + 可选股票 Brinson / 债券 Campisi 收益归因 |
 | `portfolio_diagnosis` | 盈米（且慢） | 基金组合资产配置穿透、历史回测、相关性矩阵与三维评分 |
-| `fund_research_content` | 盈米（且慢） | 财经资讯、基金经理行业观点、实时 AI 解读、市场热点榜、投顾专栏 |
+| `fund_research_content` | 盈米（且慢） | 基金投研资讯、基金经理行业观点、实时 AI 解读、市场热点榜、投顾专栏（不能替代上市公司新闻/公告/券商研报） |
 | `fund_skill_invoke` | 三家通用 | 直调三家全部 **184 个原生接口**（`action="catalog"` 查看完整清单） |
+
+**新闻、公告与研究报告**（独立于日线/探索工具；默认短摘要 + 本地 CSV，不含正文全文）
+
+| 工具 | 用途 |
+|------|------|
+| `search_news` | 财经新闻：个股用 `symbol`/`keyword`；市场总量用 `topic`（`A股`/`可转债`/`固收+`，不必给股票代码）。auto 个股先 AKShare；主题走通达信/盈米/Choice。过滤研报/附件/网页收录。预览缩短不等于不完整 |
+| `search_announcements` | 上市公司公告与官方披露；auto 路由 Choice 公告检索 → 通达信 `wenda_notice_query` → AKShare 个股公告 |
+| `search_research_reports` | 券商研究报告目录（标题/评级/PDF 链接）；个股用 `symbol`/`keyword`；主题用 `topic`（`策略`/`转债`/`金工`，以及稳定的 `固收+`）。auto 个股先 AKShare；主题过滤个股点评后合并通达信与 Choice |
+
+返回约定：`status` 为 `success` / `partial` / `empty` / `unavailable` / `error`，可区分「没有结果」与「源不可用」。预览只含标题、时间（`published_at`）、证券、来源、链接和短摘要；正文只在 CSV。`truncated`/`incomplete` 只表示来源或 `limit` 截断；预览少展示几行时用 `preview_omitted`/`preview_notice`，CSV 仍含本次全部行，不把预览缩短标成不完整。Tushare 专属新闻/公告/研报接口不调用；Wind/iFinD `get_stock_events` 是结构化公司行动，不是公告正文。HTTP：`POST /api/info/news|announcements|research`。
 
 **基础辅助函数**（独立于单券查询的公共基础能力，多源自动路由，不锁定 Tushare）
 
@@ -156,7 +166,7 @@ result = asyncio.run(query(Query(
 print(result["data"])
 ```
 
-HTTP：`POST /api/query`（单券）、`POST /api/market/universe|daily|returns`（跨券）。日期 `YYYY-MM-DD`，代码带 `.SH/.SZ/.BJ`。
+HTTP：`POST /api/query`（单券）、`POST /api/market/universe|daily|returns`（跨券）、`POST /api/info/news|announcements|research`（新闻/公告/研报）。日期 `YYYY-MM-DD`，代码带 `.SH/.SZ/.BJ`。
 
 ---
 
