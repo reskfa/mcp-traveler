@@ -400,6 +400,24 @@ def _clip(rows: list[dict], limit: int, extra_truncated: bool = False) -> tuple[
     return rows[:limit], truncated
 
 
+def _source_has_no_more(attempt: dict) -> bool:
+    """True when this attempt proves the source has no further matching news."""
+    status = attempt.get('status')
+    if status in ('empty', 'unavailable'):
+        return True
+    if status == 'ok':
+        return not attempt.get('truncated')
+    return False
+
+
+def _merged_news_rows(attempts: list[dict]) -> list[dict]:
+    rows = []
+    for attempt in attempts:
+        if attempt.get('status') == 'ok':
+            rows.extend(attempt.get('rows') or [])
+    return _dedupe_news(rows)
+
+
 def _grow_news_size(current: int, *, unique_n: int, limit: int, cap: int) -> int | None:
     """Next page size after a full page still has fewer unique news than limit."""
     if current >= cap or unique_n >= limit:
@@ -718,6 +736,7 @@ def _preview_items(rows: list[dict]) -> list[dict]:
             'symbol': row.get('symbol'),
             'source': row.get('source'),
             'url': row.get('url'),
+            'provider': row.get('provider'),
             'summary': _plain(row.get('summary'), SUMMARY_MAX),
             **({k: row[k] for k in ('rating', 'institution') if row.get(k)}),
         })
@@ -725,14 +744,35 @@ def _preview_items(rows: list[dict]) -> list[dict]:
 
 
 def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict:
-    winner = next((a for a in attempts if a['status'] == 'ok' and a.get('rows')), None)
-    rows = list(winner['rows']) if winner else []
-    used = winner['provider'] if winner else None
     ok_empty = [a for a in attempts if a['status'] == 'empty']
     errors = [a for a in attempts if a['status'] == 'error']
     unavail = [a for a in attempts if a['status'] == 'unavailable']
-    source_truncated = bool(winner and winner.get('truncated'))
-    if winner:
+    if req.kind == 'news':
+        merged = _merged_news_rows(attempts)
+        rows = merged[:req.limit]
+        used_providers = []
+        for row in rows:
+            name = row.get('provider')
+            if name and name not in used_providers:
+                used_providers.append(name)
+        used = used_providers[0] if used_providers else None
+        limit_clipped = len(merged) > req.limit
+        source_extra = any(a.get('truncated') for a in attempts if a.get('status') == 'ok' and a.get('rows'))
+        proven = bool(attempts) and all(_source_has_no_more(a) for a in attempts)
+        if rows:
+            if len(rows) < req.limit:
+                source_truncated = (not proven) or source_extra or limit_clipped
+            else:
+                source_truncated = limit_clipped or source_extra
+        else:
+            source_truncated = False
+    else:
+        winner = next((a for a in attempts if a['status'] == 'ok' and a.get('rows')), None)
+        rows = list(winner['rows']) if winner else []
+        used = winner['provider'] if winner else None
+        used_providers = [used] if used else []
+        source_truncated = bool(winner and winner.get('truncated'))
+    if rows:
         status = 'partial' if source_truncated else 'success'
     elif ok_empty:
         status = 'empty'
@@ -763,7 +803,7 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
         notes.append('来源或条数上限截断，CSV 含本次返回的全部行，不能当作已取尽上游。')
     if preview_omitted:
         notes.append(f'响应预览只含 {len(trimmed)}/{len(items)} 行，完整本次结果见 CSV；预览缩短不等于检索不完整。')
-    if winner and any(a['status'] == 'error' for a in attempts):
+    if rows and any(a['status'] == 'error' for a in attempts):
         notes.append('部分来源失败，已保留成功来源的结果。')
     if any(a.get('rejected_non_news') for a in attempts):
         notes.append('已丢弃研报片段、附件或网页收录，不当作成功新闻。')
@@ -780,7 +820,7 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
         'complete': complete,
         'kind': req.kind,
         'provider': used,
-        'providers': [used] if used else [],
+        'providers': used_providers if rows else ([used] if used else []),
         'row_count': len(rows),
         'full_row_count': len(rows),
         'preview_row_count': len(trimmed),
@@ -841,12 +881,17 @@ async def search_information(request: InfoSearchRequest) -> dict:
     else:
         order = [request.provider]
     attempts = []
+    merge_news = request.provider == 'auto' and request.kind == 'news'
     for name in order:
         result = await _run_provider(name, request.kind, request)
         attempts.append(result)
         if result['status'] == 'ok' and result.get('rows'):
             if name in config.PROVIDERS:
                 core.record(name, True)
+            if merge_news:
+                if len(_merged_news_rows(attempts)) >= request.limit:
+                    break
+                continue
             break
     return _package(request, attempts, start)
 

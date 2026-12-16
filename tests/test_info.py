@@ -264,12 +264,12 @@ def test_choice_non_news_is_empty_not_success(home, monkeypatch):
 
 def test_auto_news_uses_akshare_not_choice_junk(home, monkeypatch):
     news = [{
-        'title': '10派256元！600519，分红320亿元，下周四登记！',
+        'title': f'10派256元！600519，分红320亿元，登记{i}！',
         'published_at': '2026-12-11', 'symbol': '600519.SH',
-        'source': '证券时报', 'url': 'http://finance.eastmoney.com/a/1.html',
+        'source': '证券时报', 'url': f'http://finance.eastmoney.com/a/{i}.html',
         'summary': '中期分红', 'body': None, 'info_type': 'news', 'provider': 'akshare',
         'tool': 'stock_news_em', 'rating': None, 'institution': None, 'body_truncated': False,
-    }]
+    } for i in range(10)]
     called = []
 
     async def fake_run(name, kind, req):
@@ -284,6 +284,108 @@ def test_auto_news_uses_akshare_not_choice_junk(home, monkeypatch):
     assert answer['provider'] == 'akshare'
     assert answer['items'][0]['title'].startswith('10派256元')
     assert answer['status'] == 'success'
+
+
+def _news_row(title, url, provider, published_at='2026-12-11'):
+    return {
+        'title': title, 'published_at': published_at, 'symbol': None,
+        'source': '证券时报', 'url': url, 'summary': '贵州茅台',
+        'body': None, 'info_type': 'news', 'provider': provider,
+        'tool': 'wenda_news_query' if provider == 'tdx' else 'mx_finance_search_news',
+        'rating': None, 'institution': None, 'body_truncated': False,
+    }
+
+
+def test_auto_keyword_continues_and_merges_when_tdx_has_one_row(home, monkeypatch):
+    called = []
+    tdx = [_news_row('贵州茅台捐款1000万元支持甘肃会宁抗震救灾',
+                     'https://www.stcn.com/article/detail/4381576.html', 'tdx', '2026-12-15')]
+    choice = [
+        _news_row(f'贵州茅台中期分红新闻{i:02d}详情', f'https://example.test/c{i}', 'choice')
+        for i in range(8)
+    ]
+
+    async def fake_run(name, kind, req):
+        called.append(name)
+        if name == 'akshare':
+            return info._source_result(name, status='unavailable',
+                                       reason='AKShare 需要证券代码', tool='stock_news_em')
+        if name == 'tdx':
+            return info._source_result(name, status='ok', tool='wenda_news_query',
+                                       rows=tdx, truncated=False)
+        if name == 'yingmi':
+            return info._source_result(name, status='empty', tool='SearchFinancialNews')
+        if name == 'choice':
+            return info._source_result(name, status='ok', tool='mx_finance_search_news',
+                                       rows=choice, truncated=True)
+        raise AssertionError(name)
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_news(keyword='贵州茅台', provider='auto', limit=10))
+    assert called == ['akshare', 'tdx', 'yingmi', 'choice']
+    assert answer['row_count'] == 9
+    assert answer['complete'] is False
+    assert answer['truncated'] is True
+    assert answer['status'] == 'partial'
+    assert answer['providers'] == ['tdx', 'choice']
+    titles = [item['title'] for item in answer['items']]
+    assert '捐款' in titles[0]
+    assert any('中期分红新闻' in t for t in titles)
+    with Path(answer['csv_path']).open(encoding='utf-8-sig') as f:
+        dumped = list(csv.DictReader(f))
+    assert [row['provider'] for row in dumped] == ['tdx'] + ['choice'] * 8
+    assert 'text_preview' not in answer
+
+
+def test_auto_keyword_incomplete_when_later_source_unproven(home, monkeypatch):
+    async def fake_run(name, kind, req):
+        if name == 'akshare':
+            return info._source_result(name, status='unavailable', tool='stock_news_em')
+        if name == 'tdx':
+            return info._source_result(
+                name, status='ok', tool='wenda_news_query', truncated=False,
+                rows=[_news_row('贵州茅台捐款1000万元支持甘肃会宁抗震救灾',
+                                'https://www.stcn.com/a.html', 'tdx')],
+            )
+        if name == 'yingmi':
+            return info._source_result(name, status='error', reason='TLS handshake failed',
+                                       environment_error=True, tool='SearchFinancialNews')
+        if name == 'choice':
+            return info._source_result(
+                name, status='ok', tool='mx_finance_search_news', truncated=True,
+                rows=[_news_row('贵州茅台中期分红新闻00详情', 'https://example.test/c0', 'choice')],
+            )
+        raise AssertionError(name)
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_news(keyword='贵州茅台', provider='auto', limit=10))
+    assert answer['row_count'] == 2
+    assert answer['complete'] is False
+    assert answer['truncated'] is True
+    assert any('部分来源失败' in n for n in answer['notes'])
+    assert answer['providers'] == ['tdx', 'choice']
+
+
+def test_explicit_news_provider_does_not_continue(home, monkeypatch):
+    called = []
+
+    async def fake_run(name, kind, req):
+        called.append(name)
+        if name != 'tdx':
+            raise AssertionError(f'explicit provider should not call {name}')
+        return info._source_result(
+            name, status='ok', tool='wenda_news_query', truncated=False,
+            rows=[_news_row('贵州茅台捐款1000万元支持甘肃会宁抗震救灾',
+                            'https://www.stcn.com/a.html', 'tdx')],
+        )
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_news(keyword='贵州茅台', provider='tdx', limit=10))
+    assert called == ['tdx']
+    assert answer['row_count'] == 1
+    assert answer['provider'] == 'tdx'
+    assert answer['complete'] is True
+    assert answer['truncated'] is False
 
 
 def test_keyword_news_without_dates_rejects_out_of_window_old_items(home, monkeypatch):
