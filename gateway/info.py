@@ -43,6 +43,8 @@ KIND_LABELS = {
 INFO_PREVIEW_ROWS = 8
 SUMMARY_MAX = 80
 BODY_CSV_MAX = 4000
+CHOICE_DOC_SIZE_MAX = 100
+YINGMI_NEWS_MAX_PAGES = 5
 CSV_COLUMNS = (
     'title', 'published_at', 'symbol', 'source', 'url', 'summary', 'body',
     'info_type', 'provider', 'tool', 'rating', 'institution', 'body_truncated',
@@ -398,6 +400,34 @@ def _clip(rows: list[dict], limit: int, extra_truncated: bool = False) -> tuple[
     return rows[:limit], truncated
 
 
+def _grow_news_size(current: int, *, unique_n: int, limit: int, cap: int) -> int | None:
+    """Next page size after a full page still has fewer unique news than limit."""
+    if current >= cap or unique_n >= limit:
+        return None
+    grown = min(cap, max(current + (limit - unique_n), current * 2))
+    return grown if grown > current else None
+
+
+def _news_truncated(*, unique_n: int, limit: int, fetched_n: int, requested_n: int | None,
+                    extra_truncated: bool) -> bool:
+    """Dedup itself is not truncation. A full upstream page that still lacks unique rows is."""
+    if extra_truncated or unique_n > limit:
+        return True
+    if unique_n >= limit:
+        return False
+    if requested_n is None:
+        return False
+    return fetched_n >= requested_n
+
+
+def _prepared_news(parsed: list[dict], req: InfoSearchRequest,
+                   raw_rows: list[dict] | None = None) -> tuple[list[dict], int]:
+    usable, rejected = _select_news(
+        parsed, raw_rows, keyword=req.keyword, require_keyword=bool(req.keyword and not req.symbol),
+    )
+    return _dedupe_news(_filter_rows(usable, req)), rejected
+
+
 def _filter_rows(rows: list[dict], req: InfoSearchRequest) -> list[dict]:
     start, end = _local_window(req)
     out = []
@@ -426,13 +456,25 @@ def _source_result(provider: str, *, status: str, reason: str | None = None, too
     }
 
 
+_REQUESTED_DEFAULT = object()
+
+
 def _finish_news(provider: str, tool: str, parsed: list[dict], req: InfoSearchRequest, *,
-                 elapsed: float, extra_truncated: bool = False, raw_rows: list[dict] | None = None) -> dict:
+                 elapsed: float, extra_truncated: bool = False, raw_rows: list[dict] | None = None,
+                 requested_n: int | None | object = _REQUESTED_DEFAULT, fetched_n: int | None = None) -> dict:
     usable, rejected = _select_news(
         parsed, raw_rows, keyword=req.keyword, require_keyword=bool(req.keyword and not req.symbol),
     )
     rows = _dedupe_news(_filter_rows(usable, req))
-    kept, truncated = _clip(rows, req.limit, extra_truncated)
+    kept = rows[:req.limit]
+    if fetched_n is None:
+        fetched_n = len(raw_rows) if raw_rows is not None else len([p for p in parsed if p])
+    if requested_n is _REQUESTED_DEFAULT:
+        requested_n = req.limit
+    truncated = _news_truncated(
+        unique_n=len(rows), limit=req.limit, fetched_n=fetched_n, requested_n=requested_n,
+        extra_truncated=extra_truncated,
+    )
     if kept:
         return _source_result(provider, status='ok', tool=tool, rows=kept, truncated=truncated,
                               elapsed=elapsed, rejected_non_news=rejected)
@@ -480,19 +522,41 @@ async def _choice_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     entity = req.symbol or req.keyword or ''
     extra = req.keyword if req.symbol and req.keyword else ''
     query = f'查询{entity} {extra} {when}的{topic}'.strip()
-    args = {'query': query, 'size': min(req.limit, 50), 'chunkType': 'chunk'}
     t0 = time.monotonic()
-    raw = await _invoke_document('choice', tool_name, args, 45)
-    raw_rows = _parse_choice_rows(raw)
-    parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol) for r in raw_rows]
+    if kind != 'news':
+        args = {'query': query, 'size': min(req.limit, 50), 'chunkType': 'chunk'}
+        raw = await _invoke_document('choice', tool_name, args, 45)
+        raw_rows = _parse_choice_rows(raw)
+        parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol) for r in raw_rows]
+        elapsed = time.monotonic() - t0
+        rows = _filter_rows([r for r in parsed if r], req)
+        kept, truncated = _clip(rows, req.limit, extra_truncated=len(raw_rows) >= CHOICE_DOC_SIZE_MAX)
+        return _source_result('choice', status='ok' if kept else 'empty', tool=tool_name,
+                              rows=kept, truncated=truncated, elapsed=elapsed)
+    size = min(req.limit, 50)
+    raw_rows: list[dict] = []
+    parsed: list[dict | None] = []
+    extra_truncated = False
+    while True:
+        raw = await _invoke_document(
+            'choice', tool_name, {'query': query, 'size': size, 'chunkType': 'chunk'}, 45,
+        )
+        raw_rows = _parse_choice_rows(raw)
+        parsed = [_normalize_row(r, kind='news', provider='choice', tool=tool_name, symbol=req.symbol)
+                  for r in raw_rows]
+        extra_truncated = extra_truncated or len(raw_rows) >= CHOICE_DOC_SIZE_MAX
+        unique, _rejected = _prepared_news(parsed, req, raw_rows)
+        if len(unique) >= req.limit or len(raw_rows) < size:
+            break
+        nxt = _grow_news_size(size, unique_n=len(unique), limit=req.limit, cap=CHOICE_DOC_SIZE_MAX)
+        if nxt is None:
+            break
+        size = nxt
     elapsed = time.monotonic() - t0
-    if kind == 'news':
-        return _finish_news('choice', tool_name, parsed, req, elapsed=elapsed,
-                            extra_truncated=len(raw_rows) >= 100, raw_rows=raw_rows)
-    rows = _filter_rows([r for r in parsed if r], req)
-    kept, truncated = _clip(rows, req.limit, extra_truncated=len(raw_rows) >= 100)
-    return _source_result('choice', status='ok' if kept else 'empty', tool=tool_name,
-                          rows=kept, truncated=truncated, elapsed=elapsed)
+    return _finish_news(
+        'choice', tool_name, parsed, req, elapsed=elapsed, extra_truncated=extra_truncated,
+        raw_rows=raw_rows, requested_n=size, fetched_n=len(raw_rows),
+    )
 
 
 async def _tdx_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
@@ -504,9 +568,10 @@ async def _tdx_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     if not any(t.get('name') == tool_name for t in catalog):
         return _source_result('tdx', status='unavailable', reason='通达信能力目录没有该资讯工具', tool=tool_name)
     start, end = (req.start_date, req.end_date) if req.start_date else _default_window()
+    asked = min(req.limit, 50)
     args = {
         'query': f'{req.symbol or ""} {req.keyword or ""} {KIND_LABELS[kind]}'.strip(),
-        'top_k': min(req.limit, 50),
+        'top_k': asked,
         'bdate': start,
         'edate': end,
     }
@@ -519,7 +584,10 @@ async def _tdx_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     parsed = [_normalize_row(r, kind=kind, provider='tdx', tool=tool_name, symbol=req.symbol) for r in _parse_tdx_rows(raw)]
     elapsed = time.monotonic() - t0
     if kind == 'news':
-        return _finish_news('tdx', tool_name, parsed, req, elapsed=elapsed)
+        # top_k is not forwarded by 通达信; a full page cannot be continued.
+        return _finish_news(
+            'tdx', tool_name, parsed, req, elapsed=elapsed, requested_n=asked, fetched_n=len(parsed),
+        )
     rows = _filter_rows([r for r in parsed if r], req)
     kept, truncated = _clip(rows, req.limit)
     return _source_result('tdx', status='ok' if kept else 'empty', tool=tool_name,
@@ -550,7 +618,10 @@ async def _akshare_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     source_n = len(src_rows or [])
     extra = source_n >= 100
     if kind == 'news':
-        return _finish_news('akshare', api, parsed, req, elapsed=elapsed, extra_truncated=extra)
+        return _finish_news(
+            'akshare', api, parsed, req, elapsed=elapsed, extra_truncated=extra, requested_n=None,
+            fetched_n=source_n,
+        )
     rows = _filter_rows([r for r in parsed if r], req)
     kept, truncated = _clip(rows, req.limit, extra_truncated=extra)
     return _source_result('akshare', status='ok' if kept else 'empty', tool=api,
@@ -564,35 +635,48 @@ async def _yingmi_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
                               tool='SearchFinancialNews')
     from . import yingmi
     t0 = time.monotonic()
-    raw = await yingmi.search_research_content(
-        keyword=req.keyword or req.symbol,
-        kind='news',
-        start_date=_local_window(req)[0],
-        end_date=_local_window(req)[1],
-        page=1,
-        page_size=min(req.limit, 50),
-    )
-    src = raw.get('data') if isinstance(raw, dict) else None
-    if not isinstance(src, list):
-        src = []
-    parsed = []
-    for item in src:
-        if not isinstance(item, dict):
-            continue
-        mapped = {
-            'title': item.get('title') or item.get('newsTitle'),
-            'published_at': item.get('publishTime') or item.get('publishedDate') or item.get('date'),
-            'source': item.get('source') or item.get('media') or 'yingmi',
-            'url': item.get('url') or item.get('link'),
-            'summary': item.get('summary') or item.get('content') or item.get('digest'),
-            'body': item.get('content') or item.get('summary'),
-        }
-        row = _normalize_row(mapped, kind='news', provider='yingmi', tool='SearchFinancialNews', symbol=req.symbol)
-        if row:
-            parsed.append(row)
+    win = _local_window(req)
+    page_size = min(req.limit, 50)
+    parsed: list[dict] = []
+    extra = False
+    last_fetched = 0
+    for page in range(1, YINGMI_NEWS_MAX_PAGES + 1):
+        raw = await yingmi.search_research_content(
+            keyword=req.keyword or req.symbol,
+            kind='news',
+            start_date=win[0],
+            end_date=win[1],
+            page=page,
+            page_size=page_size,
+        )
+        src = raw.get('data') if isinstance(raw, dict) else None
+        if not isinstance(src, list):
+            src = []
+        last_fetched = len(src)
+        extra = extra or bool(raw.get('truncated'))
+        for item in src:
+            if not isinstance(item, dict):
+                continue
+            mapped = {
+                'title': item.get('title') or item.get('newsTitle'),
+                'published_at': item.get('publishTime') or item.get('publishedDate') or item.get('date'),
+                'source': item.get('source') or item.get('media') or 'yingmi',
+                'url': item.get('url') or item.get('link'),
+                'summary': item.get('summary') or item.get('content') or item.get('digest'),
+                'body': item.get('content') or item.get('summary'),
+            }
+            row = _normalize_row(mapped, kind='news', provider='yingmi', tool='SearchFinancialNews',
+                                 symbol=req.symbol)
+            if row:
+                parsed.append(row)
+        unique, _rejected = _prepared_news(parsed, req)
+        if len(unique) >= req.limit or last_fetched < page_size:
+            break
     elapsed = time.monotonic() - t0
-    extra = bool(raw.get('truncated')) or len(src) > req.limit
-    return _finish_news('yingmi', 'SearchFinancialNews', parsed, req, elapsed=elapsed, extra_truncated=extra)
+    return _finish_news(
+        'yingmi', 'SearchFinancialNews', parsed, req, elapsed=elapsed, extra_truncated=extra,
+        requested_n=page_size, fetched_n=last_fetched,
+    )
 
 
 async def _run_provider(name: str, kind: Kind, req: InfoSearchRequest) -> dict:

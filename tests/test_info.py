@@ -479,6 +479,141 @@ def test_news_dedupe_reducing_count_is_not_truncation(home, monkeypatch):
     assert len(urls) == len(set(urls))
 
 
+def test_news_full_page_after_dedupe_shortfall_is_truncated(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    raw = []
+    for i in range(8):
+        raw.append({
+            'title': f'贵州茅台中期分红新闻{i:02d}详情', 'published_at': '2026-12-11',
+            'source': '证券时报', 'url': f'https://example.test/{i}', 'summary': '贵州茅台',
+        })
+    raw.append({
+        'title': '贵州茅台中期分红新闻00详情（重复）', 'published_at': '2026-12-11',
+        'source': '证券时报', 'url': 'https://example.test/0', 'summary': '贵州茅台',
+    })
+    raw.append({
+        'title': '贵州茅台中期分红新闻01详情（重复）', 'published_at': '2026-12-11',
+        'source': '证券时报', 'url': 'https://example.test/1', 'summary': '贵州茅台',
+    })
+    parsed = [
+        info._normalize_row(r, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+        for r in raw
+    ]
+    result = info._finish_news(
+        'choice', 'mx_finance_search_news', parsed,
+        info.InfoSearchRequest(kind='news', keyword='贵州茅台', limit=10), elapsed=0,
+        requested_n=10, fetched_n=10,
+    )
+    assert result['row_count'] == 8
+    assert result['truncated'] is True
+
+
+def test_news_short_page_after_dedupe_is_not_truncated(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    parsed = [
+        info._normalize_row(r, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+        for r in [
+            {'title': '贵州茅台：拟每股派发现金红利25.60元', 'published_at': '2026-12-11',
+             'source': '证券日报网', 'url': 'http://www.zqrb.cn/gscy/ggkx/2026-12-11/A1796993152066.html',
+             'summary': '贵州茅台分红'},
+            {'title': '贵州茅台：拟每股派发现金红利25.60元-证券日报网-证券日报网', 'published_at': '2026-12-11',
+             'source': '证券日报网', 'url': 'http://www.zqrb.cn/gscy/ggkx/2026-12-11/A1796993152066.html',
+             'summary': '贵州茅台分红'},
+            {'title': '贵州茅台中期分红320亿元将于下周登记', 'published_at': '2026-12-11',
+             'source': '每日经济新闻', 'url': 'https://example.test/a', 'summary': '贵州茅台'},
+        ]
+    ]
+    result = info._finish_news(
+        'choice', 'mx_finance_search_news', parsed,
+        info.InfoSearchRequest(kind='news', keyword='贵州茅台', limit=10), elapsed=0,
+        requested_n=10, fetched_n=3,
+    )
+    assert result['row_count'] == 2
+    assert result['truncated'] is False
+
+
+def _choice_news_row(i, *, url=None, title=None):
+    return [
+        title or f'贵州茅台中期分红新闻{i:02d}详情',
+        '贵州茅台分红',
+        '2026-12-11',
+        '证券时报',
+        url if url is not None else f'https://example.test/{i}',
+        '600519',
+        'NEWS',
+    ]
+
+
+def _stub_choice_news(monkeypatch, pages):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+
+    async def fake_ensure(name):
+        return [{'name': 'mx_finance_search_news'}], None
+
+    sizes = []
+
+    async def fake_invoke(provider, tool, arguments, timeout):
+        sizes.append(arguments['size'])
+        items = pages[min(len(sizes) - 1, len(pages) - 1)](arguments['size'])
+        return _choice_payload(items)
+
+    monkeypatch.setattr(info, 'ensure_tools', fake_ensure)
+    monkeypatch.setattr(info, 'cached_tools', lambda name: [{'name': 'mx_finance_search_news'}])
+    monkeypatch.setattr(info, '_invoke_document', fake_invoke)
+    return sizes
+
+
+def test_choice_news_refills_after_dedupe_to_limit(home, monkeypatch):
+    def page0(size):
+        rows = [_choice_news_row(i) for i in range(8)]
+        rows.append(_choice_news_row(0, title='贵州茅台中期分红新闻00详情（重复）'))
+        rows.append(_choice_news_row(1, title='贵州茅台中期分红新闻01详情（重复）'))
+        return rows[:size]
+
+    def page1(size):
+        rows = [_choice_news_row(i) for i in range(10)]
+        while len(rows) < size:
+            rows.append(_choice_news_row(0, title=f'贵州茅台中期分红新闻00详情（补页重复{len(rows)}）'))
+        return rows
+
+    sizes = _stub_choice_news(monkeypatch, [page0, page1])
+    answer = asyncio.run(info.search_news(keyword='贵州茅台', provider='choice', limit=10))
+    assert sizes[0] == 10
+    assert sizes[1] > 10
+    assert answer['row_count'] == 10
+    assert answer['truncated'] is False
+    assert answer['complete'] is True
+    assert answer['status'] == 'success'
+    assert 'text_preview' not in answer
+    urls = [item['url'] for item in answer['items']]
+    csv_urls = []
+    with Path(answer['csv_path']).open(encoding='utf-8-sig') as f:
+        csv_urls = [row['url'] for row in csv.DictReader(f)]
+    assert len(csv_urls) == 10
+    assert len(set(csv_urls)) == 10
+
+
+def test_choice_news_truncated_when_refill_cannot_fill(home, monkeypatch):
+    def full_of_eight(size):
+        rows = [_choice_news_row(i) for i in range(8)]
+        while len(rows) < size:
+            i = len(rows) % 8
+            rows.append(_choice_news_row(i, title=f'贵州茅台中期分红新闻{i:02d}详情（重复{len(rows)}）'))
+        return rows
+
+    sizes = _stub_choice_news(monkeypatch, [full_of_eight])
+    answer = asyncio.run(info.search_news(keyword='贵州茅台', provider='choice', limit=10))
+    assert sizes[0] == 10
+    assert sizes[-1] == info.CHOICE_DOC_SIZE_MAX
+    assert len(sizes) > 1
+    assert answer['row_count'] == 8
+    assert answer['truncated'] is True
+    assert answer['complete'] is False
+    assert answer['status'] == 'partial'
+    assert answer['incomplete'] is True
+    assert 'text_preview' not in answer
+
+
 def test_news_dedupe_then_limit_still_marks_truncation(home, monkeypatch):
     monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
     raw = []
