@@ -286,6 +286,104 @@ def test_auto_news_uses_akshare_not_choice_junk(home, monkeypatch):
     assert answer['status'] == 'success'
 
 
+def test_keyword_news_without_dates_rejects_out_of_window_old_items(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    parsed = [
+        info._normalize_row(r, kind='news', provider='tdx', tool='wenda_news_query', symbol=None)
+        for r in [
+            {'title': '贵州茅台总经理王莉回归工作,股价升近1%', 'published_at': '2026-05-07',
+             'source': '经济通', 'url': 'https://example.test/1', 'summary': '贵州茅台'},
+            {'title': '贵州茅台微升,每瓶1.1万元茅台酒新品开售首日秒光', 'published_at': '2025-12-08',
+             'source': '经济通', 'url': 'https://example.test/2', 'summary': '贵州茅台'},
+            {'title': '茅台收涨3.5%,茅台1935暂停投放相关报道', 'published_at': '2024-07-02',
+             'source': '经济通', 'url': 'https://example.test/3', 'summary': '茅台'},
+        ]
+    ]
+    result = info._finish_news(
+        'tdx', 'wenda_news_query', parsed,
+        info.InfoSearchRequest(kind='news', keyword='贵州茅台'), elapsed=0,
+    )
+    assert result['status'] == 'empty'
+    assert result['row_count'] == 0
+    assert '窗口内没有可用新闻' in (result['reason'] or '')
+    assert '不当作成功结果' in (result['reason'] or '')
+
+    async def fake_run(name, kind, req):
+        if name == 'akshare':
+            return info._source_result(name, status='unavailable', reason='AKShare 需要证券代码', tool='stock_news_em')
+        if name == 'tdx':
+            return result
+        if name == 'yingmi':
+            return info._source_result(name, status='empty', tool='SearchFinancialNews')
+        if name == 'choice':
+            return info._source_result(name, status='empty', tool='mx_finance_search_news')
+        raise AssertionError(name)
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_news(keyword='贵州茅台', provider='auto', limit=10))
+    assert answer['status'] != 'success'
+    assert answer['complete'] is False
+    assert answer['row_count'] == 0
+    assert answer['provider'] is None
+
+
+def test_keyword_news_keeps_only_in_window_items(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    parsed = [
+        info._normalize_row(r, kind='news', provider='tdx', tool='wenda_news_query', symbol=None)
+        for r in [
+            {'title': '贵州茅台总经理王莉回归工作,股价升近1%', 'published_at': '2026-05-07',
+             'source': '经济通', 'url': 'https://example.test/1', 'summary': '贵州茅台'},
+            {'title': '贵州茅台中期分红320亿元将于下周登记', 'published_at': '2026-12-11',
+             'source': '经济通', 'url': 'https://example.test/2', 'summary': '贵州茅台'},
+            {'title': '茅台收涨3.5%,茅台1935暂停投放相关报道', 'published_at': '2024-07-02',
+             'source': '经济通', 'url': 'https://example.test/3', 'summary': '茅台'},
+        ]
+    ]
+    result = info._finish_news(
+        'tdx', 'wenda_news_query', parsed,
+        info.InfoSearchRequest(kind='news', keyword='贵州茅台'), elapsed=0,
+    )
+    assert result['status'] == 'ok'
+    assert result['row_count'] == 1
+    assert result['rows'][0]['published_at'] == '2026-12-11'
+    assert '分红' in result['rows'][0]['title']
+
+
+def test_explicit_news_date_window_is_not_forced_to_30_days(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    parsed = [
+        info._normalize_row(r, kind='news', provider='tdx', tool='wenda_news_query', symbol=None)
+        for r in [
+            {'title': '贵州茅台总经理王莉回归工作,股价升近1%', 'published_at': '2026-05-07',
+             'source': '经济通', 'url': 'https://example.test/1', 'summary': '贵州茅台'},
+            {'title': '茅台收涨3.5%,茅台1935暂停投放相关报道', 'published_at': '2024-07-02',
+             'source': '经济通', 'url': 'https://example.test/3', 'summary': '茅台'},
+        ]
+    ]
+    result = info._finish_news(
+        'tdx', 'wenda_news_query', parsed,
+        info.InfoSearchRequest(kind='news', keyword='贵州茅台', start_date='2024-01-01', end_date='2024-12-31'),
+        elapsed=0,
+    )
+    assert result['status'] == 'ok'
+    assert result['row_count'] == 1
+    assert result['rows'][0]['published_at'] == '2024-07-02'
+
+
+def test_announcements_without_dates_do_not_use_news_default_window(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    rows = [{
+        'title': '贵州茅台2025年年度报告', 'published_at': '2026-03-31',
+        'symbol': '600519.SH', 'source': 'choice', 'url': 'https://example.test/a',
+    }]
+    req = info.InfoSearchRequest(kind='announcement', symbol='600519.SH')
+    assert info._local_window(req) == (None, None)
+    kept = info._filter_rows(rows, req)
+    assert len(kept) == 1
+    assert kept[0]['published_at'] == '2026-03-31'
+
+
 def test_empty_result_is_not_unavailable(home, monkeypatch):
     async def fake_run(name, kind, req):
         return info._source_result(name, status='empty', tool='mx_finance_search_notice',

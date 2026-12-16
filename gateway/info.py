@@ -185,14 +185,32 @@ def _default_window():
     return start.isoformat(), end.isoformat()
 
 
+def _local_window(req: InfoSearchRequest) -> tuple[str | None, str | None]:
+    """Date filter actually applied locally.
+
+    News always has a window: the caller's dates, or the last 30 days when omitted.
+    Announcements and research only filter when the caller passed dates.
+    """
+    if req.start_date and req.end_date:
+        return req.start_date, req.end_date
+    if req.kind == 'news':
+        return _default_window()
+    return None, None
+
+
 def _in_window(published_at: str | None, start: str | None, end: str | None) -> bool:
-    if not start or not end or not published_at:
+    if not start or not end:
         return True
-    day = norm_date(published_at) or str(published_at)[:10]
+    day = norm_date(published_at) if published_at else None
+    if not day:
+        try:
+            day = date.fromisoformat(str(published_at or '')[:10]).isoformat()
+        except ValueError:
+            return False
     try:
         date.fromisoformat(day)
     except ValueError:
-        return True
+        return False
     return start <= day <= end
 
 
@@ -355,9 +373,10 @@ def _clip(rows: list[dict], limit: int, extra_truncated: bool = False) -> tuple[
 
 
 def _filter_rows(rows: list[dict], req: InfoSearchRequest) -> list[dict]:
+    start, end = _local_window(req)
     out = []
     for row in rows:
-        if not _in_window(row.get('published_at'), req.start_date, req.end_date):
+        if not _in_window(row.get('published_at'), start, end):
             continue
         out.append(row)
     return out
@@ -391,6 +410,15 @@ def _finish_news(provider: str, tool: str, parsed: list[dict], req: InfoSearchRe
     if kept:
         return _source_result(provider, status='ok', tool=tool, rows=kept, truncated=truncated,
                               elapsed=elapsed, rejected_non_news=rejected)
+    start, end = _local_window(req)
+    if usable and not rows:
+        defaulted = not (req.start_date and req.end_date)
+        return _source_result(
+            provider, status='empty', tool=tool, rows=[], truncated=False, elapsed=elapsed,
+            rejected_non_news=rejected,
+            reason=f'{start}至{end} 窗口内没有可用新闻'
+                   f'{"（调用方未给日期，使用最近 30 天）" if defaulted else ""}，不当作成功结果',
+        )
     if rejected:
         return _source_result(
             provider, status='empty', tool=tool, rows=[], truncated=False, elapsed=elapsed,
@@ -416,7 +444,7 @@ async def _choice_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
         return _source_result('choice', status='unavailable', reason=err, tool=tool_name)
     if not any(t.get('name') == tool_name for t in (tools or cached_tools('choice'))):
         return _source_result('choice', status='unavailable', reason='Choice 能力目录没有该资讯工具', tool=tool_name)
-    start, end = req.start_date, req.end_date
+    start, end = _local_window(req) if kind == 'news' else (req.start_date, req.end_date)
     when = f'{start}至{end}' if start else '最近'
     topic = KIND_LABELS[kind]
     if kind == 'research':
@@ -513,8 +541,8 @@ async def _yingmi_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     raw = await yingmi.search_research_content(
         keyword=req.keyword or req.symbol,
         kind='news',
-        start_date=req.start_date,
-        end_date=req.end_date,
+        start_date=_local_window(req)[0],
+        end_date=_local_window(req)[1],
         page=1,
         page_size=min(req.limit, 50),
     )
@@ -635,6 +663,7 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
         notes.append('所选来源没有可用的新闻/公告/研报检索能力，或未配置；不是空结果。')
     if any(a.get('environment_error') for a in attempts):
         notes.append('部分失败是本环境访问上游失败（例如 TLS 握手），不能据此断定该源本身不可用。')
+    win_start, win_end = _local_window(req)
     sources = [{k: v for k, v in a.items() if k != 'rows'} for a in attempts]
     answer = {
         'status': status,
@@ -649,8 +678,12 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
         'incomplete': source_truncated,
         'preview_omitted': preview_omitted,
         'csv_path': csv_path,
-        'date_range': [dates[0], dates[-1]] if dates else ([req.start_date, req.end_date] if req.start_date else None),
-        'source_window': {'start_date': req.start_date, 'end_date': req.end_date},
+        'date_range': [dates[0], dates[-1]] if dates else ([win_start, win_end] if win_start else None),
+        'source_window': {
+            'start_date': win_start,
+            'end_date': win_end,
+            'defaulted': req.kind == 'news' and not req.start_date,
+        },
         'items': trimmed,
         'describe': desc,
         'sources': sources,
