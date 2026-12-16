@@ -371,6 +371,139 @@ def test_explicit_news_date_window_is_not_forced_to_30_days(home, monkeypatch):
     assert result['rows'][0]['published_at'] == '2024-07-02'
 
 
+def test_news_dedupes_duplicate_url_before_limit(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    parsed = [
+        info._normalize_row(r, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+        for r in [
+            {'title': '贵州茅台：拟每股派发现金红利25.60元', 'published_at': '2026-12-11',
+             'source': '证券日报网', 'url': 'http://www.zqrb.cn/gscy/ggkx/2026-12-11/A1796993152066.html',
+             'summary': '贵州茅台分红'},
+            {'title': '贵州茅台：拟每股派发现金红利25.60元-证券日报网-证券日报网', 'published_at': '2026-12-11',
+             'source': '证券日报网', 'url': 'http://www.zqrb.cn/gscy/ggkx/2026-12-11/A1796993152066.html',
+             'summary': '贵州茅台分红'},
+        ]
+    ]
+    result = info._finish_news(
+        'choice', 'mx_finance_search_news', parsed,
+        info.InfoSearchRequest(kind='news', keyword='贵州茅台', limit=10), elapsed=0,
+    )
+    assert result['status'] == 'ok'
+    assert result['row_count'] == 1
+    assert result['truncated'] is False
+    assert result['rows'][0]['title'] == '贵州茅台：拟每股派发现金红利25.60元'
+
+
+def test_news_dedupes_empty_url_by_title_date_source(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    parsed = [
+        info._normalize_row(r, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+        for r in [
+            {'title': '贵州茅台最新分红到账日期定了', 'published_at': '2026-12-12',
+             'source': '茅台时空', 'url': '', 'summary': '贵州茅台分红'},
+            {'title': '贵州茅台最新分红到账日期定了', 'published_at': '2026-12-12',
+             'source': '茅台时空', 'url': None, 'summary': '贵州茅台分红'},
+        ]
+    ]
+    result = info._finish_news(
+        'choice', 'mx_finance_search_news', parsed,
+        info.InfoSearchRequest(kind='news', keyword='贵州茅台', limit=10), elapsed=0,
+    )
+    assert result['row_count'] == 1
+    assert result['truncated'] is False
+
+
+def test_news_dedupe_keeps_different_titles(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    parsed = [
+        info._normalize_row(r, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+        for r in [
+            {'title': '贵州茅台中期分红320亿元将于下周登记', 'published_at': '2026-12-11',
+             'source': '每日经济新闻', 'url': '', 'summary': '贵州茅台'},
+            {'title': '贵州茅台旗下进出口公司换帅陈璐接任董事长', 'published_at': '2026-12-11',
+             'source': '每日经济新闻', 'url': '', 'summary': '贵州茅台'},
+        ]
+    ]
+    result = info._finish_news(
+        'choice', 'mx_finance_search_news', parsed,
+        info.InfoSearchRequest(kind='news', keyword='贵州茅台', limit=10), elapsed=0,
+    )
+    assert result['row_count'] == 2
+    assert {r['title'] for r in result['rows']} == {
+        '贵州茅台中期分红320亿元将于下周登记',
+        '贵州茅台旗下进出口公司换帅陈璐接任董事长',
+    }
+    assert result['truncated'] is False
+
+
+def test_news_dedupe_reducing_count_is_not_truncation(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    raw = []
+    for i in range(8):
+        raw.append({
+            'title': f'贵州茅台中期分红新闻{i:02d}详情', 'published_at': '2026-12-11',
+            'source': '证券时报', 'url': f'https://example.test/{i}', 'summary': '贵州茅台',
+        })
+    raw.append({
+        'title': '贵州茅台：拟每股派发现金红利25.60元', 'published_at': '2026-12-11',
+        'source': '证券日报网', 'url': 'http://www.zqrb.cn/gscy/ggkx/2026-12-11/A1796993152066.html',
+        'summary': '贵州茅台分红',
+    })
+    raw.append({
+        'title': '贵州茅台：拟每股派发现金红利25.60元-证券日报网-证券日报网',
+        'published_at': '2026-12-11',
+        'source': '证券日报网', 'url': 'http://www.zqrb.cn/gscy/ggkx/2026-12-11/A1796993152066.html',
+        'summary': '贵州茅台分红',
+    })
+    raw.append({
+        'title': '贵州茅台最新分红到账日期定了', 'published_at': '2026-12-12',
+        'source': '茅台时空', 'url': 'http://mp.weixin.qq.com/s/A-Aqi1ZUtQOYMYClMnyzEA',
+        'summary': '贵州茅台',
+    })
+    raw.append({
+        'title': '贵州茅台最新分红到账日期定了', 'published_at': '2026-12-12',
+        'source': '茅台时空', 'url': 'http://mp.weixin.qq.com/s/A-Aqi1ZUtQOYMYClMnyzEA',
+        'summary': '贵州茅台',
+    })
+    parsed = [
+        info._normalize_row(r, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+        for r in raw
+    ]
+    result = info._finish_news(
+        'choice', 'mx_finance_search_news', parsed,
+        info.InfoSearchRequest(kind='news', keyword='贵州茅台', limit=10), elapsed=0,
+    )
+    assert result['row_count'] == 10
+    assert result['truncated'] is False
+    urls = [r['url'] for r in result['rows']]
+    assert len(urls) == len(set(urls))
+
+
+def test_news_dedupe_then_limit_still_marks_truncation(home, monkeypatch):
+    monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
+    raw = []
+    for i in range(12):
+        raw.append({
+            'title': f'贵州茅台中期分红新闻{i:02d}详情', 'published_at': '2026-12-11',
+            'source': '证券时报', 'url': f'https://example.test/{i}', 'summary': '贵州茅台',
+        })
+    raw.append({
+        'title': '贵州茅台中期分红新闻00详情（重复）', 'published_at': '2026-12-11',
+        'source': '证券时报', 'url': 'https://example.test/0', 'summary': '贵州茅台',
+    })
+    parsed = [
+        info._normalize_row(r, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+        for r in raw
+    ]
+    result = info._finish_news(
+        'choice', 'mx_finance_search_news', parsed,
+        info.InfoSearchRequest(kind='news', keyword='贵州茅台', limit=10), elapsed=0,
+    )
+    assert result['row_count'] == 10
+    assert result['truncated'] is True
+    assert [r['title'] for r in result['rows']] == [f'贵州茅台中期分红新闻{i:02d}详情' for i in range(10)]
+
+
 def test_announcements_without_dates_do_not_use_news_default_window(home, monkeypatch):
     monkeypatch.setattr(info, '_default_window', lambda: ('2026-11-16', '2026-12-16'))
     rows = [{

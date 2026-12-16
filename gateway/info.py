@@ -367,6 +367,32 @@ def _select_news(parsed: list[dict], raw_rows: list[dict] | None = None, *,
     return kept, rejected
 
 
+def _norm_news_url(url: str | None) -> str:
+    text = str(url or '').strip()
+    if not text:
+        return ''
+    return text.split('#', 1)[0].rstrip('/').casefold()
+
+
+def _dedupe_news(rows: list[dict]) -> list[dict]:
+    """Keep the first news row per URL, or per title+date+source when URL is empty."""
+    seen: set[tuple] = set()
+    out = []
+    for row in rows:
+        url_key = _norm_news_url(row.get('url'))
+        if url_key:
+            key: tuple = ('url', url_key)
+        else:
+            title = _SPACE_RE.sub(' ', str(row.get('title') or '')).strip().casefold()
+            source = _SPACE_RE.sub(' ', str(row.get('source') or '')).strip().casefold()
+            key = ('meta', title, str(row.get('published_at') or ''), source)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    return out
+
+
 def _clip(rows: list[dict], limit: int, extra_truncated: bool = False) -> tuple[list[dict], bool]:
     truncated = extra_truncated or len(rows) > limit
     return rows[:limit], truncated
@@ -405,7 +431,7 @@ def _finish_news(provider: str, tool: str, parsed: list[dict], req: InfoSearchRe
     usable, rejected = _select_news(
         parsed, raw_rows, keyword=req.keyword, require_keyword=bool(req.keyword and not req.symbol),
     )
-    rows = _filter_rows(usable, req)
+    rows = _dedupe_news(_filter_rows(usable, req))
     kept, truncated = _clip(rows, req.limit, extra_truncated)
     if kept:
         return _source_result(provider, status='ok', tool=tool, rows=kept, truncated=truncated,
