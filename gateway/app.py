@@ -108,9 +108,9 @@ async def fund_research_content(keyword:str|None=None,kind:str='news',start_date
     return await yingmi.search_research_content(keyword=keyword,kind=kind,start_date=start_date,end_date=end_date,page=page,page_size=page_size)
 
 @mcp.tool()
-async def search_news(symbol:str|None=None,keyword:str|None=None,start_date:str|None=None,end_date:str|None=None,provider:str='auto',limit:int=20)->dict:
-    """检索财经新闻。可按证券代码（如 600519.SH）或关键词。默认短摘要+本地 CSV，不含正文全文。auto 路由 AKShare 个股新闻 → 通达信 wenda_news_query → 盈米基金资讯 → Choice（过滤研报/附件/网页收录后才采用）。预览缩短不等于结果不完整；来源或 limit 截断才会标 truncated。Tushare 专属新闻接口不调用。源不可用与空结果可区分。"""
-    return await info.search_news(symbol=symbol,keyword=keyword,start_date=start_date,end_date=end_date,provider=provider,limit=limit)
+async def search_news(symbol:str|None=None,keyword:str|None=None,topic:str|None=None,start_date:str|None=None,end_date:str|None=None,provider:str='auto',limit:int=20)->dict:
+    """检索财经新闻。个股用 symbol（如 600519.SH）或 keyword。市场总量用 topic，不必给股票代码：A股/a_share、可转债/convertible、固收+/fixed_income_plus。市场主题按沪指/两市/转债指数等判断，不要求标题出现完整查询词，个股公告/SEO/附件仍丢弃。默认短摘要+本地 CSV，不含正文全文。auto 个股先 AKShare；主题则通达信/盈米/Choice 合并。Tushare 专属新闻接口不调用。"""
+    return await info.search_news(symbol=symbol,keyword=keyword,topic=topic,start_date=start_date,end_date=end_date,provider=provider,limit=limit)
 
 @mcp.tool()
 async def search_announcements(symbol:str|None=None,keyword:str|None=None,start_date:str|None=None,end_date:str|None=None,provider:str='auto',limit:int=20)->dict:
@@ -118,9 +118,9 @@ async def search_announcements(symbol:str|None=None,keyword:str|None=None,start_
     return await info.search_announcements(symbol=symbol,keyword=keyword,start_date=start_date,end_date=end_date,provider=provider,limit=limit)
 
 @mcp.tool()
-async def search_research_reports(symbol:str|None=None,keyword:str|None=None,start_date:str|None=None,end_date:str|None=None,provider:str='auto',limit:int=20)->dict:
-    """检索券商研究报告。可按证券代码或关键词。默认标题/评级/短摘要+本地 CSV（含 PDF 链接），不含研报全文。auto 路由 AKShare 个股研报目录 → 通达信 wenda_report_query → Choice 资讯检索。盈米基金观点不能替代券商研报。源不可用与空结果可区分。"""
-    return await info.search_research_reports(symbol=symbol,keyword=keyword,start_date=start_date,end_date=end_date,provider=provider,limit=limit)
+async def search_research_reports(symbol:str|None=None,keyword:str|None=None,topic:str|None=None,start_date:str|None=None,end_date:str|None=None,provider:str='auto',limit:int=20)->dict:
+    """检索券商研究报告。个股用 symbol 或 keyword。主题用 topic，不必给股票代码：策略/strategy、转债/convertible、金工/quant，以及来源稳定的 固收+/fixed_income_plus。主题路径过滤个股点评，返回报告标题/机构/日期/评级或链接。默认短摘要+本地 CSV，不含研报全文。auto 个股先 AKShare；主题则通达信与 Choice 按主题合并。盈米基金观点不能替代券商研报。"""
+    return await info.search_research_reports(symbol=symbol,keyword=keyword,topic=topic,start_date=start_date,end_date=end_date,provider=provider,limit=limit)
 
 @mcp.tool()
 async def fund_skill_invoke(provider:str,action:str='invoke',api_id:str|None=None,path:str|None=None,tool_name:str|None=None,method:str='GET',params:dict|None=None,query:dict|None=None,body:dict|None=None)->dict:

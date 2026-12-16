@@ -73,9 +73,9 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 | `fund_diagnosis` | 盈米 MCP（且慢）：基金一站式诊断 + 可选股票 Brinson / 债券 Campisi 收益归因 |
 | `portfolio_diagnosis` | 盈米 MCP（且慢）：基金组合资产配置穿透、历史回测、评分与相关性矩阵 |
 | `fund_research_content` | 盈米 MCP（且慢）：基金投研资讯、基金经理观点、实时 AI 解读、热点榜与投顾专栏搜索（不能替代上市公司新闻/公告/券商研报） |
-| `search_news` | 财经新闻：按证券或关键词；短摘要 + 本地 CSV；auto 先走 AKShare 个股新闻，Choice 研报/附件不当作新闻；预览缩短不等于 truncated |
+| `search_news` | 财经新闻：个股用证券/关键词；市场用 `topic`（A股/可转债/固收+，不必给代码）；短摘要 + 本地 CSV；auto 个股先 AKShare；Choice 研报/附件不当作新闻；预览缩短不等于 truncated |
 | `search_announcements` | 上市公司公告与官方披露；正文只在 CSV |
-| `search_research_reports` | 券商研报目录（标题/评级/PDF）；不含研报全文 |
+| `search_research_reports` | 券商研报目录（标题/评级/PDF）；个股用证券/关键词；主题用 `topic`（策略/转债/金工）；不含研报全文 |
 | `fund_skill_invoke` | 扩展源通用调用入口（华泰柏瑞 67 / 易方达 46 / 盈米 71 接口，`action='catalog'` 查目录） |
 | `query_basic_info` | 公司档案、名称历史、行业与板块 |
 | `query_daily_prices` | 日期区间内的日线与复权 |

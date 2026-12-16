@@ -75,6 +75,39 @@ AUTO_ROUTES = {
     'announcement': ['choice', 'tdx', 'akshare'],
     'research': ['akshare', 'tdx', 'choice'],
 }
+# Market/theme search. Small closed set; callers pass topic, not a stock code.
+NEWS_TOPIC_ALIASES = {
+    'a_share': ('a_share', 'ashare', 'a股', '沪深', '两市'),
+    'convertible': ('convertible', 'cb', '可转债', '转债'),
+    'fixed_income_plus': ('fixed_income_plus', 'fixed_income', '固收+', '固收', '固收plus'),
+}
+RESEARCH_TOPIC_ALIASES = {
+    'strategy': ('strategy', '策略'),
+    'convertible': ('convertible', 'cb', '可转债', '转债'),
+    'quant': ('quant', '金工', '量化', '金融工程'),
+    'fixed_income_plus': ('fixed_income_plus', 'fixed_income', '固收+', '固收', '固收plus'),
+}
+TOPIC_LABELS = {
+    'a_share': 'A股',
+    'convertible': '可转债',
+    'fixed_income_plus': '固收+',
+    'strategy': '策略',
+    'quant': '金工',
+}
+TOPIC_QUERIES = {
+    ('news', 'a_share'): '沪指 深成指 两市成交 A股市场 收评',
+    ('news', 'convertible'): '可转债市场 中证转债 转债指数',
+    ('news', 'fixed_income_plus'): '固收+ 债券基金 二级债基 固收理财 信用债',
+    ('research', 'strategy'): '投资策略周报 市场策略 宏观策略 年度策略 策略会',
+    ('research', 'convertible'): '可转债策略 转债市场 转债投资 转债配置',
+    ('research', 'quant'): '金融工程 金工周报 量化策略 因子 指增',
+    ('research', 'fixed_income_plus'): '固收+基金 固收加 债券基金配置',
+}
+YINGMI_TOPIC_KEYWORDS = {
+    'a_share': '沪指',
+    'convertible': '可转债',
+    'fixed_income_plus': '固收+',
+}
 STATIC_UNAVAILABLE = {
     'wind': 'Wind MCP 仅有 get_stock_events 结构化公司行动，不含新闻/公告正文或研报检索。',
     'ifind': 'iFinD MCP 仅有 get_stock_events 结构化披露事件，不含新闻/公告正文或研报检索。',
@@ -92,7 +125,7 @@ _TAG_RE = re.compile(r'<[^>]+>')
 _SPACE_RE = re.compile(r'\s+')
 _CODE6_RE = re.compile(r'^\d{6}(?:\.(?:SH|SZ|BJ))?$', re.I)
 _NEWS_REJECT_TITLE = re.compile(
-    r'(更新报告|跟踪报告|公司信息更新报告|投资要点|深度报告|调研报告|点评报告|'
+    r'(更新报告|跟踪报告|公司信息更新报告|投资要点|深度报告|调研报告|点评报告|报告精读|'
     r'季报点评|中报点评|年报点评|评级报告|目标价|'
     r'\.xlsx|\.xls|\.csv|\.docx?|\.zip|处置项目清单|'
     r'今日资金流向一览|股价实时查询|揭秘.{0,12}投资秘密)',
@@ -106,12 +139,58 @@ _NEWS_REPORT_URL = re.compile(
 _NEWS_BROKER_SOURCE = re.compile(r'(证券|资管|研究院)(?:股份|有限)?$')
 _NEWS_NONNEWS_TYPE = re.compile(r'REPORT|NOTICE|RESEARCH|INV_RPT|ANN', re.I)
 _NEWS_OPINION = re.compile(r'^(要不|我觉得|求教|请问)|搞个特别分红')
+_COMPANY_HEAD = re.compile(
+    r'^(?:\d{6}(?:\.(?:SH|SZ|BJ))?\s*|'
+    r'[A-Za-z]{2,6}\.[A-Z]{1,2}\s*|'
+    r'[^\s：:]{2,12}(?:股份|集团|科技|有限公司|有限|银行))[：:]'
+)
+_COMPANY_FILING = re.compile(
+    r'提示性公告|进展公告|关于预计触发|转股价格向下修正|赎回公告|回售实施|回购请求权'
+)
+_STOCK_COMMENT = re.compile(
+    r'脱水研报|目标价|维持.{0,8}评级|买入评级|增持评级|跑赢行业评级'
+)
+
+
+def _topic_table(kind: Kind) -> dict[str, tuple[str, ...]]:
+    if kind == 'news':
+        return NEWS_TOPIC_ALIASES
+    if kind == 'research':
+        return RESEARCH_TOPIC_ALIASES
+    return {}
+
+
+def _normalize_topic(kind: Kind, value: str | None) -> str | None:
+    raw = (value or '').strip()
+    if not raw:
+        return None
+    table = _topic_table(kind)
+    if not table:
+        raise ValueError('公告检索不支持市场主题，请提供证券代码')
+    key = raw.casefold()
+    for canonical, aliases in table.items():
+        if key in {alias.casefold() for alias in aliases}:
+            return canonical
+    allowed = '、'.join(dict.fromkeys(alias for aliases in table.values() for alias in aliases))
+    raise ValueError(f'{KIND_LABELS[kind]} topic 仅支持 {allowed}')
+
+
+def _search_entity(kind: Kind, req: 'InfoSearchRequest') -> str:
+    if req.topic:
+        return TOPIC_QUERIES.get((kind, req.topic), TOPIC_LABELS.get(req.topic, req.topic))
+    extra = req.keyword if req.symbol and req.keyword else ''
+    return f'{req.symbol or req.keyword or ""} {extra}'.strip()
 
 
 class InfoSearchRequest(BaseModel):
     kind: Kind = 'news'
     symbol: str | None = None
     keyword: str | None = None
+    topic: str | None = Field(
+        default=None,
+        description='市场/主题检索：新闻 a_share/A股、convertible/可转债、fixed_income_plus/固收+；'
+                    '研报 strategy/策略、convertible/转债、quant/金工，以及来源稳定的 固收+。不要同时传股票代码。',
+    )
     start_date: str | None = None
     end_date: str | None = None
     provider: ProviderName = 'auto'
@@ -121,13 +200,16 @@ class InfoSearchRequest(BaseModel):
     def valid(self):
         keyword = (self.keyword or '').strip() or None
         self.keyword = keyword
+        self.topic = _normalize_topic(self.kind, self.topic)
         if self.symbol:
             ns = normalize_symbol(self.symbol)
             if not ns or ns.endswith('.CSI'):
                 raise ValueError('证券代码格式不正确，需为 600519.SH 这类 A 股/转债/ETF 代码')
             self.symbol = ns
-        if not self.symbol and not keyword:
-            raise ValueError('请提供 symbol 或 keyword')
+        if self.topic and self.symbol:
+            raise ValueError('市场主题检索不要同时传证券代码；个股用 symbol，市场用 topic')
+        if not self.symbol and not keyword and not self.topic:
+            raise ValueError('请提供 symbol、keyword 或 topic')
         for value in (self.start_date, self.end_date):
             if value and date.fromisoformat(value).isoformat() != value:
                 raise ValueError('日期使用 YYYY-MM-DD')
@@ -323,6 +405,62 @@ def _keyword_in_news(row: dict, keyword: str) -> bool:
     return any(t in blob for t in tokens)
 
 
+def _require_keyword(req: InfoSearchRequest) -> bool:
+    return bool(req.keyword and not req.symbol and not req.topic)
+
+
+def _matches_topic(row: dict, kind: Kind, topic: str | None) -> bool:
+    """Keep on-theme market items. Do not require the query phrase to appear in the title."""
+    if not topic:
+        return True
+    title = str(row.get('title') or '')
+    if kind == 'news':
+        if _COMPANY_HEAD.search(title) or _COMPANY_FILING.search(title):
+            return False
+        if topic == 'a_share':
+            if re.search(r'涨停复盘|龙虎榜', title):
+                return False
+            return bool(re.search(
+                r'沪指|上证指|上证综|深成指|创业板指|科创50|北证50|两市|A股|沪深|'
+                r'北向|南向资金|成交额|大盘',
+                title,
+            ))
+        if topic == 'convertible':
+            if re.search(r'控股股东|转债质押|解除.{0,6}质押', title):
+                return False
+            return bool(re.search(r'可转债|转债指数|中证转债|转股溢价|转债市场|转债周报', title))
+        if topic == 'fixed_income_plus':
+            return bool(re.search(
+                r'固收\+|固收加|固收类|固收理财|固收增强|“固收|债券基金|二级债基|'
+                r'偏债|信用债|利率债',
+                title,
+            ))
+        return False
+    if _STOCK_COMMENT.search(title):
+        return False
+    if re.search(r'今日头条|Loading', title, re.I):
+        return False
+    if _COMPANY_HEAD.search(title) and topic == 'strategy':
+        return False
+    if topic == 'strategy':
+        if re.search(r'核心研判|亮观点|已有共识|密集出炉|密集发布', title):
+            return False
+        return bool(re.search(
+            r'投资策略|市场策略|宏观策略|年度策略|策略会|策略周报|策略月报|策略展望|策略报告',
+            title,
+        ))
+    if topic == 'convertible':
+        return bool(re.search(r'可转债|转债', title)) and bool(re.search(
+            r'策略|市场|配置|投资|框架|指数|展望|周报|月报|日度',
+            title,
+        ))
+    if topic == 'quant':
+        return bool(re.search(r'金工|量化|金融工程|因子|指增', title))
+    if topic == 'fixed_income_plus':
+        return bool(re.search(r'固收\+|固收加|固收类|“固收|债券基金', title))
+    return False
+
+
 def _is_usable_news(row: dict, raw: dict | None = None, *, keyword: str | None = None,
                     require_keyword: bool = False) -> bool:
     """Keep media news; drop research snippets, attachments and SEO crawl hits."""
@@ -354,7 +492,8 @@ def _is_usable_news(row: dict, raw: dict | None = None, *, keyword: str | None =
 
 
 def _select_news(parsed: list[dict], raw_rows: list[dict] | None = None, *,
-                 keyword: str | None = None, require_keyword: bool = False) -> tuple[list[dict], int]:
+                 keyword: str | None = None, require_keyword: bool = False,
+                 topic: str | None = None) -> tuple[list[dict], int]:
     kept = []
     rejected = 0
     raw_rows = raw_rows or []
@@ -362,11 +501,19 @@ def _select_news(parsed: list[dict], raw_rows: list[dict] | None = None, *,
         if not row:
             continue
         raw = raw_rows[i] if i < len(raw_rows) else None
-        if _is_usable_news(row, raw, keyword=keyword, require_keyword=require_keyword):
+        if _is_usable_news(row, raw, keyword=keyword, require_keyword=require_keyword) and _matches_topic(
+            row, 'news', topic,
+        ):
             kept.append(row)
         else:
             rejected += 1
     return kept, rejected
+
+
+def _select_research(rows: list[dict], req: InfoSearchRequest) -> list[dict]:
+    if not req.topic:
+        return [row for row in rows if row]
+    return [row for row in rows if row and _matches_topic(row, 'research', req.topic)]
 
 
 def _norm_news_url(url: str | None) -> str:
@@ -441,7 +588,8 @@ def _news_truncated(*, unique_n: int, limit: int, fetched_n: int, requested_n: i
 def _prepared_news(parsed: list[dict], req: InfoSearchRequest,
                    raw_rows: list[dict] | None = None) -> tuple[list[dict], int]:
     usable, rejected = _select_news(
-        parsed, raw_rows, keyword=req.keyword, require_keyword=bool(req.keyword and not req.symbol),
+        parsed, raw_rows, keyword=req.keyword, require_keyword=_require_keyword(req),
+        topic=req.topic,
     )
     return _dedupe_news(_filter_rows(usable, req)), rejected
 
@@ -481,7 +629,8 @@ def _finish_news(provider: str, tool: str, parsed: list[dict], req: InfoSearchRe
                  elapsed: float, extra_truncated: bool = False, raw_rows: list[dict] | None = None,
                  requested_n: int | None | object = _REQUESTED_DEFAULT, fetched_n: int | None = None) -> dict:
     usable, rejected = _select_news(
-        parsed, raw_rows, keyword=req.keyword, require_keyword=bool(req.keyword and not req.symbol),
+        parsed, raw_rows, keyword=req.keyword, require_keyword=_require_keyword(req),
+        topic=req.topic,
     )
     rows = _dedupe_news(_filter_rows(usable, req))
     kept = rows[:req.limit]
@@ -537,17 +686,17 @@ async def _choice_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
         topic = '券商研报观点评级目标价'
     elif kind == 'news':
         topic = '财经新闻媒体报道，只要新闻不要研报评级公告或附件'
-    entity = req.symbol or req.keyword or ''
-    extra = req.keyword if req.symbol and req.keyword else ''
-    query = f'查询{entity} {extra} {when}的{topic}'.strip()
+    entity = _search_entity(kind, req)
+    query = f'查询{entity} {when}的{topic}'.strip()
     t0 = time.monotonic()
     if kind != 'news':
-        args = {'query': query, 'size': min(req.limit, 50), 'chunkType': 'chunk'}
+        size = min(CHOICE_DOC_SIZE_MAX if req.topic else 50, max(req.limit, 50 if req.topic else req.limit))
+        args = {'query': query, 'size': size, 'chunkType': 'chunk'}
         raw = await _invoke_document('choice', tool_name, args, 45)
         raw_rows = _parse_choice_rows(raw)
         parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol) for r in raw_rows]
         elapsed = time.monotonic() - t0
-        rows = _filter_rows([r for r in parsed if r], req)
+        rows = _select_research(_filter_rows([r for r in parsed if r], req), req)
         kept, truncated = _clip(rows, req.limit, extra_truncated=len(raw_rows) >= CHOICE_DOC_SIZE_MAX)
         return _source_result('choice', status='ok' if kept else 'empty', tool=tool_name,
                               rows=kept, truncated=truncated, elapsed=elapsed)
@@ -585,18 +734,23 @@ async def _tdx_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
         return _source_result('tdx', status='unavailable', reason=err, tool=tool_name)
     if not any(t.get('name') == tool_name for t in catalog):
         return _source_result('tdx', status='unavailable', reason='通达信能力目录没有该资讯工具', tool=tool_name)
-    start, end = (req.start_date, req.end_date) if req.start_date else _default_window()
+    if kind == 'news' or req.start_date:
+        start, end = (req.start_date, req.end_date) if req.start_date else _default_window()
+    else:
+        start, end = None, None
     asked = min(req.limit, 50)
     args = {
-        'query': f'{req.symbol or ""} {req.keyword or ""} {KIND_LABELS[kind]}'.strip(),
+        'query': f'{_search_entity(kind, req)} {KIND_LABELS[kind]}'.strip(),
         'top_k': asked,
-        'bdate': start,
-        'edate': end,
     }
+    if start and end:
+        args['bdate'] = start
+        args['edate'] = end
     if req.symbol:
         args['symbol'] = req.symbol
-    if req.keyword:
-        args['keywords'] = req.keyword
+    keywords = req.keyword or (TOPIC_LABELS.get(req.topic) if req.topic else None)
+    if keywords:
+        args['keywords'] = keywords
     t0 = time.monotonic()
     raw = await _invoke_document('tdx', tool_name, args, 45)
     parsed = [_normalize_row(r, kind=kind, provider='tdx', tool=tool_name, symbol=req.symbol) for r in _parse_tdx_rows(raw)]
@@ -606,13 +760,46 @@ async def _tdx_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
         return _finish_news(
             'tdx', tool_name, parsed, req, elapsed=elapsed, requested_n=asked, fetched_n=len(parsed),
         )
-    rows = _filter_rows([r for r in parsed if r], req)
+    rows = _select_research(_filter_rows([r for r in parsed if r], req), req)
     kept, truncated = _clip(rows, req.limit)
     return _source_result('tdx', status='ok' if kept else 'empty', tool=tool_name,
                           rows=kept, truncated=truncated, elapsed=elapsed)
 
 
+def _map_akshare_news_row(row: dict) -> dict:
+    published = row.get('发布日期') or row.get('发布时间') or row.get('published_at')
+    return {
+        'title': row.get('标题') or row.get('title'),
+        'published_at': published,
+        'source': row.get('来源') or row.get('source') or 'akshare',
+        'url': row.get('链接') or row.get('跳转链接') or row.get('url'),
+        'summary': row.get('内容') or row.get('摘要') or row.get('summary'),
+        'body': row.get('内容') or row.get('摘要') or row.get('body'),
+    }
+
+
 async def _akshare_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
+    if req.topic:
+        if kind != 'news' or req.topic != 'a_share':
+            return _source_result(
+                'akshare', status='unavailable',
+                reason=f'AKShare 个股接口不能检索{TOPIC_LABELS.get(req.topic, req.topic)}主题，请用 auto / Choice / 通达信 / 盈米',
+                tool=AKSHARE_APIS[kind],
+            )
+        api = 'stock_news_global_cls'
+        kwargs: dict[str, Any] = {'symbol': '全部'}
+        t0 = time.monotonic()
+        raw = await core.invoke('akshare', {'sdk_probe': {'api_name': api, 'kwargs': kwargs}}, 60)
+        src_rows = raw.get('rows') if isinstance(raw, dict) else []
+        parsed = [
+            _normalize_row(_map_akshare_news_row(r), kind='news', provider='akshare', tool=api, symbol=None)
+            for r in (src_rows or []) if isinstance(r, dict)
+        ]
+        elapsed = time.monotonic() - t0
+        return _finish_news(
+            'akshare', api, parsed, req, elapsed=elapsed, extra_truncated=len(src_rows or []) >= 100,
+            requested_n=None, fetched_n=len(src_rows or []),
+        )
     api = AKSHARE_APIS[kind]
     if not req.symbol:
         return _source_result('akshare', status='unavailable',
@@ -646,6 +833,25 @@ async def _akshare_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
                           rows=kept, truncated=truncated, elapsed=elapsed)
 
 
+def _yingmi_news_items(raw) -> tuple[list[dict], int | None]:
+    """Yingmi SearchFinancialNews nests items under data.data.items."""
+    payload = raw.get('data') if isinstance(raw, dict) else None
+    total_pages = None
+    if isinstance(payload, list):
+        return [row for row in payload if isinstance(row, dict)], None
+    if isinstance(payload, dict):
+        inner = payload.get('data') if isinstance(payload.get('data'), dict) else payload
+        items = inner.get('items') or inner.get('list') or inner.get('records') or []
+        pages = inner.get('totalPages')
+        try:
+            total_pages = int(pages) if pages is not None else None
+        except (TypeError, ValueError):
+            total_pages = None
+        if isinstance(items, list):
+            return [row for row in items if isinstance(row, dict)], total_pages
+    return [], None
+
+
 async def _yingmi_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     if kind != 'news':
         return _source_result('yingmi', status='unavailable',
@@ -658,27 +864,29 @@ async def _yingmi_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     parsed: list[dict] = []
     extra = False
     last_fetched = 0
+    keyword = req.keyword or req.symbol
+    if req.topic:
+        keyword = YINGMI_TOPIC_KEYWORDS.get(req.topic, TOPIC_LABELS.get(req.topic, req.topic))
     for page in range(1, YINGMI_NEWS_MAX_PAGES + 1):
         raw = await yingmi.search_research_content(
-            keyword=req.keyword or req.symbol,
+            keyword=keyword,
             kind='news',
             start_date=win[0],
             end_date=win[1],
             page=page,
             page_size=page_size,
         )
-        src = raw.get('data') if isinstance(raw, dict) else None
-        if not isinstance(src, list):
-            src = []
+        src, total_pages = _yingmi_news_items(raw)
         last_fetched = len(src)
-        extra = extra or bool(raw.get('truncated'))
+        extra = extra or bool(raw.get('truncated')) or (total_pages is not None and page < total_pages)
         for item in src:
-            if not isinstance(item, dict):
-                continue
             mapped = {
                 'title': item.get('title') or item.get('newsTitle'),
-                'published_at': item.get('publishTime') or item.get('publishedDate') or item.get('date'),
-                'source': item.get('source') or item.get('media') or 'yingmi',
+                'published_at': (
+                    item.get('publishDate') or item.get('publishTime')
+                    or item.get('publishedDate') or item.get('date')
+                ),
+                'source': item.get('sources') or item.get('source') or item.get('media') or 'yingmi',
                 'url': item.get('url') or item.get('link'),
                 'summary': item.get('summary') or item.get('content') or item.get('digest'),
                 'body': item.get('content') or item.get('summary'),
@@ -689,6 +897,7 @@ async def _yingmi_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
                 parsed.append(row)
         unique, _rejected = _prepared_news(parsed, req)
         if len(unique) >= req.limit or last_fetched < page_size:
+            extra = extra and last_fetched >= page_size
             break
     elapsed = time.monotonic() - t0
     return _finish_news(
@@ -747,7 +956,8 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
     ok_empty = [a for a in attempts if a['status'] == 'empty']
     errors = [a for a in attempts if a['status'] == 'error']
     unavail = [a for a in attempts if a['status'] == 'unavailable']
-    if req.kind == 'news':
+    merge_rows = req.kind == 'news' or (req.kind == 'research' and req.topic)
+    if merge_rows:
         merged = _merged_news_rows(attempts)
         rows = merged[:req.limit]
         used_providers = []
@@ -881,14 +1091,16 @@ async def search_information(request: InfoSearchRequest) -> dict:
     else:
         order = [request.provider]
     attempts = []
-    merge_news = request.provider == 'auto' and request.kind == 'news'
+    merge_rows = request.provider == 'auto' and (
+        request.kind == 'news' or (request.kind == 'research' and request.topic)
+    )
     for name in order:
         result = await _run_provider(name, request.kind, request)
         attempts.append(result)
         if result['status'] == 'ok' and result.get('rows'):
             if name in config.PROVIDERS:
                 core.record(name, True)
-            if merge_news:
+            if merge_rows:
                 if len(_merged_news_rows(attempts)) >= request.limit:
                     break
                 continue

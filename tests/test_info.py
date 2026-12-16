@@ -69,7 +69,7 @@ def test_akshare_pin_stays_below_12046():
 
 
 def test_request_requires_symbol_or_keyword():
-    with pytest.raises(ValueError, match='symbol 或 keyword'):
+    with pytest.raises(ValueError, match='symbol、keyword 或 topic'):
         info.InfoSearchRequest(kind='news')
     with pytest.raises(ValueError, match='证券代码'):
         info.InfoSearchRequest(kind='news', symbol='000922.CSI')
@@ -852,3 +852,249 @@ def test_http_endpoints_exist(home, monkeypatch):
         res = client.post(path, json={'symbol': '600519.SH'})
         assert res.status_code == 200, res.text
         assert res.json()['kind'] == kind
+    topic_res = client.post('/api/info/news', json={'topic': 'A股'})
+    assert topic_res.status_code == 200, topic_res.text
+    assert topic_res.json()['kind'] == 'news'
+
+
+def test_topic_aliases_and_rejects_stock_mix():
+    assert info.InfoSearchRequest(kind='news', topic='A股').topic == 'a_share'
+    assert info.InfoSearchRequest(kind='news', topic='可转债').topic == 'convertible'
+    assert info.InfoSearchRequest(kind='news', topic='固收+').topic == 'fixed_income_plus'
+    assert info.InfoSearchRequest(kind='research', topic='策略').topic == 'strategy'
+    assert info.InfoSearchRequest(kind='research', topic='金工').topic == 'quant'
+    assert info.InfoSearchRequest(kind='research', topic='转债').topic == 'convertible'
+    with pytest.raises(ValueError, match='同时传证券代码'):
+        info.InfoSearchRequest(kind='news', topic='A股', symbol='600519.SH')
+    with pytest.raises(ValueError, match='公告检索不支持'):
+        info.InfoSearchRequest(kind='announcement', topic='A股')
+    with pytest.raises(ValueError, match='仅支持'):
+        info.InfoSearchRequest(kind='news', topic='策略')
+
+
+def test_topic_news_keeps_index_titles_without_query_phrase():
+    hu = {
+        'title': '收评：沪指震荡收涨0.4% 算力芯片概念股活跃',
+        'source': '中国经济网',
+        'url': 'http://finance.ce.cn/stock/gsgdbd/202612/t20261202_3317724.shtml',
+        'summary': '两市成交回升',
+    }
+    two_city = {
+        'title': '沪深两市成交额超1万亿元',
+        'source': '证券时报',
+        'url': 'https://example.test/amount',
+        'summary': '全市场成交',
+    }
+    assert info._matches_topic(hu, 'news', 'a_share')
+    assert info._matches_topic(two_city, 'news', 'a_share')
+    assert info._is_usable_news(hu, require_keyword=False)
+    assert not info._keyword_in_news(hu, 'A股市场总量')
+    assert not info._matches_topic({
+        'title': '硬科技回暖！端侧AI领涨，科创芯片设计ETF华宝摸高2%',
+        'summary': 'A股成交回升 沪指',
+    }, 'news', 'a_share')
+    assert not info._matches_topic({
+        'title': '华商基金张永志：把回撤纪律写进投资流程 让主动管理服务绝对收益',
+        'summary': '固收+产品回撤纪律',
+    }, 'news', 'fixed_income_plus')
+    kept, rejected = info._select_news(
+        [info._normalize_row(hu, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None),
+         info._normalize_row(two_city, kind='news', provider='yingmi', tool='SearchFinancialNews', symbol=None)],
+        topic='a_share',
+    )
+    assert len(kept) == 2
+    assert rejected == 0
+
+
+def test_topic_news_drops_company_filings_seo_and_attachments():
+    rows = [
+        {
+            'title': '嘉益股份：关于预计触发可转债转股价格向下修正条件的提示性公告',
+            'source': '证券日报网',
+            'url': 'http://www.zqrb.cn/gscy/ggkx/2026-12-10/A1796898413089.html',
+            'summary': '可转债转股价格',
+        },
+        {
+            'title': '贵州茅台更新报告：市场化改革破局，真实需求重估',
+            'source': '浙商证券',
+            'url': 'https://ai.eastmoney.com/report/detail?infoCode=AP202604041821024050',
+            'summary': '投资要点',
+        },
+        {
+            'title': '股票个股行情查询,一、股票市场概述|东方财富|金融市场|贵州茅台|投资者|投资策略_新浪新闻',
+            'source': '新浪网',
+            'url': 'https://k.sina.com.cn/article_1.html',
+            'summary': 'A股',
+        },
+        {
+            'title': '1.2026年第十批茅台酒处置（724瓶酒、37条烟）.xlsx',
+            'source': '贵州省公共资源交易云',
+            'url': 'http://www.prechina.net/websiteAttach/1588/313598_1.xlsx',
+            'summary': '附件',
+        },
+        {
+            'title': '中证转债指数收跌0.94%，33只可转债收涨',
+            'source': '南方财经网',
+            'url': 'https://example.test/cb',
+            'summary': '转债市场',
+        },
+        {
+            'title': '盛德鑫泰：控股股东解除可转债质押',
+            'source': '中国基金报',
+            'url': 'https://example.test/pledge',
+            'summary': '可转债质押',
+        },
+    ]
+    parsed = [
+        info._normalize_row(r, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+        for r in rows
+    ]
+    a_share, _ = info._select_news(parsed, topic='a_share')
+    assert a_share == []
+    limit_up = info._normalize_row({
+        'title': '涨停复盘：41只股涨停 诚邦股份6天4板',
+        'source': '东方财富网', 'url': 'https://example.test/zt', 'summary': '两市涨停',
+    }, kind='news', provider='yingmi', tool='SearchFinancialNews', symbol=None)
+    assert not info._matches_topic(limit_up, 'news', 'a_share')
+    cb, rejected = info._select_news(parsed, topic='convertible')
+    assert len(cb) == 1
+    assert '中证转债' in cb[0]['title']
+    assert rejected >= 4
+
+
+def test_topic_research_keeps_theme_reports_not_stock_comments():
+    keep = {
+        'title': '金工量化投资周报：防御风格回暖，300指增基金略占优',
+        'source': '华泰证券', 'url': 'https://example.test/q', 'summary': '金工',
+        'institution': '华泰证券', 'published_at': '2026-12-14',
+    }
+    strategy = {
+        'title': '2027年港股年度策略：长夜未央，微光可寻',
+        'source': '广发证券', 'url': 'https://example.test/s', 'summary': '策略',
+        'institution': '广发证券', 'published_at': '2026-12-16',
+    }
+    cb = {
+        'title': '循锚而动 | 2027年可转债策略',
+        'source': '券商', 'url': 'https://example.test/cb', 'summary': '转债',
+        'institution': '某券商', 'published_at': '2026-12-01',
+    }
+    drop = {
+        'title': '胜宏科技脱水研报：1.6T光模块放量与H股募资扩产并进',
+        'source': '券商', 'url': 'https://example.test/stock', 'summary': '个股',
+        'institution': '某券商', 'published_at': '2026-12-01',
+    }
+    rating = {
+        'title': '中金公司：维持MINIMAX跑赢行业评级 目标价786港元',
+        'source': '中金公司', 'url': 'https://example.test/r', 'summary': '评级',
+        'institution': '中金公司', 'published_at': '2026-12-01',
+    }
+    morning = {
+        'title': '晨会纪要',
+        'source': 'tdx', 'url': 'https://example.test/m', 'summary': '晨会',
+        'institution': None, 'published_at': '2026-12-16',
+    }
+    req = info.InfoSearchRequest(kind='research', topic='金工')
+    kept = info._select_research([keep, strategy, cb, drop, rating, morning], req)
+    assert [r['title'] for r in kept] == [keep['title']]
+    strat = info._select_research([keep, strategy, cb, drop, rating, morning],
+                                  info.InfoSearchRequest(kind='research', topic='策略'))
+    assert [r['title'] for r in strat] == [strategy['title']]
+    cbs = info._select_research([keep, strategy, cb, drop, rating, morning],
+                                info.InfoSearchRequest(kind='research', topic='转债'))
+    assert [r['title'] for r in cbs] == [cb['title']]
+
+
+def test_auto_topic_research_skips_stock_like_tdx_and_merges_choice(home, monkeypatch):
+    tdx = [{
+        'title': '晨会纪要', 'published_at': '2026-12-16', 'symbol': None,
+        'source': 'tdx', 'url': 'https://example.test/m', 'summary': '晨会',
+        'body': None, 'info_type': 'research', 'provider': 'tdx',
+        'tool': 'wenda_report_query', 'rating': None, 'institution': None, 'body_truncated': False,
+    }]
+    choice = [{
+        'title': '金工量化投资周报：防御风格回暖，300指增基金略占优',
+        'published_at': '2026-12-14', 'symbol': None, 'source': '华泰证券',
+        'url': 'https://example.test/q', 'summary': '金工', 'body': None,
+        'info_type': 'research', 'provider': 'choice', 'tool': 'mx_finance_search_news',
+        'rating': None, 'institution': '华泰证券', 'body_truncated': False,
+    }]
+    called = []
+
+    async def fake_run(name, kind, req):
+        called.append(name)
+        assert req.topic == 'quant'
+        if name == 'akshare':
+            return info._source_result(name, status='unavailable', tool='stock_research_report_em')
+        if name == 'tdx':
+            return info._source_result(name, status='empty', tool='wenda_report_query',
+                                       rows=[], reason='过滤后没有该主题研报')
+        if name == 'choice':
+            return info._source_result(name, status='ok', tool='mx_finance_search_news',
+                                       rows=choice, truncated=True)
+        raise AssertionError(name)
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_research_reports(topic='金工', provider='auto', limit=10))
+    assert called == ['akshare', 'tdx', 'choice']
+    assert answer['provider'] == 'choice'
+    assert '金工量化' in answer['items'][0]['title']
+    assert '脱水研报' not in json.dumps(answer, ensure_ascii=False)
+    assert 'text_preview' not in answer
+
+
+def test_maotai_symbol_news_still_stops_at_akshare(home, monkeypatch):
+    news = [{
+        'title': f'10派256元！600519，分红320亿元，登记{i}！',
+        'published_at': '2026-12-11', 'symbol': '600519.SH',
+        'source': '证券时报', 'url': f'http://finance.eastmoney.com/a/{i}.html',
+        'summary': '中期分红', 'body': None, 'info_type': 'news', 'provider': 'akshare',
+        'tool': 'stock_news_em', 'rating': None, 'institution': None, 'body_truncated': False,
+    } for i in range(10)]
+    called = []
+
+    async def fake_run(name, kind, req):
+        called.append(name)
+        assert req.topic is None
+        assert req.symbol == '600519.SH'
+        if name == 'akshare':
+            return info._source_result(name, status='ok', tool='stock_news_em', rows=news)
+        raise AssertionError(f'auto should stop at akshare, got {name}')
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_news(symbol='600519.SH', provider='auto', limit=10))
+    assert called == ['akshare']
+    assert answer['provider'] == 'akshare'
+    assert answer['row_count'] == 10
+
+
+def test_yingmi_nested_items_use_publish_date():
+    raw = {
+        'status': 'ok',
+        'data': {
+            'success': True,
+            'data': {
+                'total': 1, 'page': 1, 'pageSize': 10, 'totalPages': 1,
+                'items': [{
+                    'title': '收评：沪指放量涨0.49% 消费股集体走强',
+                    'summary': '两市成交回升',
+                    'sources': '钱眼',
+                    'url': 'https://example.test/hu',
+                    'publishDate': '2026-12-16 15:05:00',
+                }],
+            },
+        },
+    }
+    items, pages = info._yingmi_news_items(raw)
+    assert pages == 1
+    mapped = {
+        'title': items[0]['title'],
+        'published_at': items[0]['publishDate'],
+        'source': items[0]['sources'],
+        'url': items[0]['url'],
+        'summary': items[0]['summary'],
+    }
+    row = info._normalize_row(mapped, kind='news', provider='yingmi',
+                              tool='SearchFinancialNews', symbol=None)
+    assert row['published_at'] == '2026-12-16'
+    assert row['source'] == '钱眼'
+    assert info._matches_topic(row, 'news', 'a_share')
