@@ -754,6 +754,27 @@ def test_announcements_without_dates_do_not_use_news_default_window(home, monkey
     assert kept[0]['published_at'] == '2026-03-31'
 
 
+def test_choice_announcements_limit_page_is_not_source_truncation(home, monkeypatch):
+    async def fake_ensure(name):
+        return [{'name': 'mx_finance_search_notice'}], None
+
+    async def fake_invoke(provider, tool, arguments, timeout):
+        items = [[
+            f'贵州茅台:贵州茅台公告{i}', '摘要', '2026-12-12', '上交所',
+            f'http://example.test/ann{i}', '600519', 'NOTICE',
+        ] for i in range(arguments['size'])]
+        return _choice_payload(items)
+
+    monkeypatch.setattr(info, 'ensure_tools', fake_ensure)
+    monkeypatch.setattr(info, 'cached_tools', lambda name: [{'name': 'mx_finance_search_notice'}])
+    monkeypatch.setattr(info, '_invoke_document', fake_invoke)
+    answer = asyncio.run(info.search_announcements(symbol='600519.SH', provider='choice', limit=10))
+    assert answer['row_count'] == 10
+    assert answer['truncated'] is False
+    assert answer['status'] == 'success'
+    assert 'text_preview' not in answer
+
+
 def test_empty_result_is_not_unavailable(home, monkeypatch):
     async def fake_run(name, kind, req):
         return info._source_result(name, status='empty', tool='mx_finance_search_notice',
@@ -1253,3 +1274,164 @@ def test_topic_research_sorts_newest_first_and_drops_media(home, monkeypatch):
         dumped = list(csv.DictReader(f))
     assert dumped[0]['summary']
     assert dumped[0]['published_at'] == '2026-12-15'
+
+
+def _research_row(title, *, source, published_at, url=None,
+                  summary='策略', provider='choice'):
+    if url is None:
+        url = f'https://ai.eastmoney.com/report/detail?infoCode={abs(hash(title)) % 10_000_000}'
+    return {
+        'title': title, 'published_at': published_at, 'symbol': None, 'source': source,
+        'url': url, 'summary': summary, 'body': None, 'info_type': 'research',
+        'provider': provider, 'tool': 'mx_finance_search_news', 'rating': None,
+        'institution': source, 'body_truncated': False,
+    }
+
+
+def test_research_dedupes_same_broker_day_core_prefers_url():
+    empty = _research_row(
+        'A股投资策略周报：市场反弹之后，后续怎么走？',
+        source='招商证券', published_at='2026-10-11', url='',
+    )
+    linked = _research_row(
+        '【招商策略】市场反弹之后,后续怎么走?——A股投资策略周报(1011)',
+        source='招商证券', published_at='2026-10-11',
+        url='https://ai.eastmoney.com/report/detail?infoCode=AP202610111830336209',
+    )
+    later_week = _research_row(
+        'A股投资策略周报：政策底夯实，指数以震荡整固为主',
+        source='招商证券', published_at='2026-10-18',
+        url='https://ai.eastmoney.com/report/detail?infoCode=2',
+    )
+    kept = info._dedupe_news([empty, linked, later_week], research=True)
+    assert len(kept) == 2
+    assert kept[0]['url'].startswith('https://ai.eastmoney.com')
+    assert '市场反弹之后' in kept[0]['title']
+    assert kept[1]['published_at'] == '2026-10-18'
+
+
+def test_index_flash_open_close_same_day_prefers_url():
+    close_empty = info._normalize_row({
+        'title': '中证转债指数收跌0.43%，65只可转债收涨',
+        'published_at': '2026-11-26', 'source': '南方财经网', 'url': '',
+        'summary': '中证转债指数收跌0.43%',
+    }, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+    close_url = info._normalize_row({
+        'title': '中证转债指数收跌0.43%报417.7，成交额为1063亿元。宏图转债跌幅居前',
+        'published_at': '2026-11-26', 'source': '新华财经',
+        'url': 'https://www.cnfin.com/kx/detail/20261126/4500610_1.html',
+        'summary': '中证转债指数收跌0.43%',
+    }, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+    open_empty = info._normalize_row({
+        'title': '中证转债指数开盘涨0.52%，报421.70点',
+        'published_at': '2026-11-26', 'source': '每日经济新闻', 'url': '',
+        'summary': '中证转债指数开盘涨0.52%',
+    }, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+    open_url = info._normalize_row({
+        'title': '中证转债指数开盘上涨0.52%，报421.70。宏图转债涨幅居前',
+        'published_at': '2026-11-26', 'source': '新华财经',
+        'url': 'https://www.cnfin.com/kx/detail/20261126/open.html',
+        'summary': '中证转债指数开盘上涨0.52%',
+    }, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+    other_day = info._normalize_row({
+        'title': '中证转债指数收跌0.94%报424.18，成交额为694亿元',
+        'published_at': '2026-12-16', 'source': '新华财经',
+        'url': 'https://www.cnfin.com/kx/detail/20261216/4509786_1.html',
+        'summary': '中证转债指数收跌0.94%',
+    }, kind='news', provider='choice', tool='mx_finance_search_news', symbol=None)
+    kept = info._dedupe_news([close_empty, close_url, open_empty, open_url, other_day])
+    assert len(kept) == 3
+    titles = [r['title'] for r in kept]
+    assert any('收跌0.43%' in t and r.get('url') for r, t in zip(kept, titles))
+    assert any('开盘' in t and '0.52%' in t and r.get('url') for r, t in zip(kept, titles))
+    assert any('0.94%' in t for t in titles)
+    assert all(r.get('url') for r in kept)
+
+
+def test_index_flash_does_not_merge_keyword_stock_news():
+    a = info._normalize_row({
+        'title': '贵州茅台中期分红320亿元将于下周登记',
+        'published_at': '2026-12-11', 'source': '每日经济新闻',
+        'url': 'https://example.test/a', 'summary': '贵州茅台',
+    }, kind='news', provider='yingmi', tool='SearchFinancialNews', symbol=None)
+    b = info._normalize_row({
+        'title': '贵州茅台旗下进出口公司换帅陈璐接任董事长',
+        'published_at': '2026-12-11', 'source': '每日经济新闻',
+        'url': 'https://example.test/b', 'summary': '贵州茅台',
+    }, kind='news', provider='yingmi', tool='SearchFinancialNews', symbol=None)
+    kept = info._dedupe_news([a, b])
+    assert len(kept) == 2
+
+
+def test_choice_research_unique_before_limit_keeps_newer_reports(home, monkeypatch):
+    newest = [
+        _research_row(f'可转债周报：十二月跟踪{i}', source=f'券商{i}',
+                      published_at=f'2026-12-{15 - i:02d}',
+                      url=f'https://ai.eastmoney.com/report/detail?infoCode={i}',
+                      summary='转债')
+        for i in range(8)
+    ]
+    copies = []
+    for row in newest[:3]:
+        copies.append({**row, 'url': row['url'] + '-copy'})
+    old = _research_row(
+        '大类资产配置研究系列(9)-可转债配置：低估值增强与风格轮动',
+        source='开源证券', published_at='2024-05-30',
+        url='https://data.tdx.com.cn/tdxfiles/yb/old.pdf', summary='转债',
+        provider='tdx',
+    )
+
+    async def fake_run(name, kind, req):
+        if name == 'akshare':
+            return info._source_result(name, status='unavailable', tool='stock_research_report_em')
+        if name == 'tdx':
+            return info._source_result(name, status='ok', tool='wenda_report_query',
+                                       rows=[old], truncated=False)
+        if name == 'choice':
+            # Unique-before-clip would send 8 distinct 2026 reports, not copies.
+            return info._source_result(name, status='ok', tool='mx_finance_search_news',
+                                       rows=info._dedupe_news(newest + copies, research=True),
+                                       truncated=True)
+        raise AssertionError(name)
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_research_reports(topic='转债', provider='auto', limit=10))
+    dates = [item['published_at'] for item in answer['items']]
+    assert all(d.startswith('2026-12') for d in dates[:8])
+    assert '2024-05-30' not in dates[:8]
+    assert answer['truncated'] is True
+    assert 'text_preview' not in answer
+
+
+def test_strategy_duplicate_not_counted_as_complete_coverage(home, monkeypatch):
+    rows = [
+        _research_row('A股投资策略周报告：当前市场较前期明显趋稳', source='华龙证券',
+                      published_at='2026-12-15',
+                      url='https://ai.eastmoney.com/report/detail?infoCode=AP1'),
+        _research_row('A股市场2027年年度投资策略报告：韧者行远', source='渤海证券',
+                      published_at='2026-12-12',
+                      url='https://ai.eastmoney.com/report/detail?infoCode=AP2'),
+        _research_row('A股投资策略周报：市场反弹之后，后续怎么走？', source='招商证券',
+                      published_at='2026-10-11', url=''),
+        _research_row('【招商策略】市场反弹之后,后续怎么走?——A股投资策略周报(1011)',
+                      source='招商证券', published_at='2026-10-11',
+                      url='https://ai.eastmoney.com/report/detail?infoCode=AP202610111830336209'),
+    ]
+
+    async def fake_run(name, kind, req):
+        if name == 'akshare':
+            return info._source_result(name, status='unavailable', tool='stock_research_report_em')
+        if name == 'tdx':
+            return info._source_result(name, status='empty', tool='wenda_report_query')
+        if name == 'choice':
+            return info._source_result(name, status='ok', tool='mx_finance_search_news',
+                                       rows=rows, truncated=False)
+        raise AssertionError(name)
+
+    monkeypatch.setattr(info, '_run_provider', fake_run)
+    answer = asyncio.run(info.search_research_reports(topic='策略', provider='auto', limit=10))
+    titles = [item['title'] for item in answer['items']]
+    assert sum('市场反弹之后' in t for t in titles) == 1
+    assert answer['row_count'] == 3
+    assert answer['truncated'] is False
+    assert 'text_preview' not in answer

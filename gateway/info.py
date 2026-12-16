@@ -161,6 +161,14 @@ _RESEARCH_MEDIA_SOURCE = re.compile(
 _RESEARCH_MEDIA_URL = re.compile(r'fund\.jrj\\.com\\.cn|jrj\\.com\\.cn', re.I)
 _TITLE_PUNCT_RE = re.compile(r'[\s“”"‘’\'！!？?。，,、：:；;·\-_|（）()【】\[\]《》<>]+')
 _FIP_RE = re.compile(r'固收\+|固收＋|固收加|二级债基|偏债')
+_INDEX_NAME_RE = re.compile(r'中证转债指数|沪指|上证综指|上证指数|深成指|创业板指')
+_INDEX_FLASH_RE = re.compile(
+    r'(中证转债指数|沪指|上证综指|上证指数|深成指|创业板指).{0,24}?(\d+(?:\.\d+)?)%',
+)
+_RESEARCH_BRACKET_RE = re.compile(r'【[^】]{1,40}】')
+_RESEARCH_EMDASH_TAIL_RE = re.compile(r'——.+$')
+_RESEARCH_DATECODE_RE = re.compile(r'[（(]\d{3,4}[）)]\s*$')
+_RESEARCH_WEEKLY_WRAP_RE = re.compile(r'(?:a股)?(?:市场)?(?:投资)?策略周报')
 
 
 def _topic_table(kind: Kind) -> dict[str, tuple[str, ...]]:
@@ -488,6 +496,29 @@ def _matches_topic(row: dict, kind: Kind, topic: str | None) -> bool:
     return False
 
 
+def _topic_research_drop_reason(row: dict, topic: str) -> str | None:
+    """Why a research row is not kept for this topic. None means keep."""
+    if _matches_topic(row, 'research', topic):
+        return None
+    title = str(row.get('title') or '')
+    url = str(row.get('url') or '')
+    source = str(row.get('source') or '')
+    src_type = str(row.get('_src_type') or '')
+    if _STOCK_COMMENT.search(title):
+        return '个股点评/评级'
+    if re.search(r'今日头条|Loading', title, re.I):
+        return '媒体/Loading'
+    if src_type and re.search(r'NEWS|WECHAT|INV_NEWS', src_type, re.I):
+        return f'信息类型={src_type}'
+    if _RESEARCH_MEDIA_URL.search(url):
+        return '媒体URL'
+    if _RESEARCH_MEDIA_SOURCE.search(source):
+        return f'媒体来源={source}'
+    if not url:
+        return '无链接'
+    return '标题不对题'
+
+
 def _is_usable_news(row: dict, raw: dict | None = None, *, keyword: str | None = None,
                     require_keyword: bool = False) -> bool:
     """Keep media news; drop research snippets, attachments and SEO crawl hits."""
@@ -578,36 +609,113 @@ def _same_title_day(core: str, prev: str) -> bool:
     return len(shorter) >= 16 and shorter in longer
 
 
-def _dedupe_news(rows: list[dict]) -> list[dict]:
-    """Keep the first row per URL, and per same-day reprint of the same title.
+def _research_title_core(title: str | None) -> str:
+    """Strip broker wrappers so the same weekly report matches across titles."""
+    text = str(title or '')
+    text = _RESEARCH_BRACKET_RE.sub('', text)
+    text = _RESEARCH_EMDASH_TAIL_RE.sub('', text)
+    text = _RESEARCH_DATECODE_RE.sub('', text.strip())
+    core = _norm_title_key(text)
+    core = _RESEARCH_WEEKLY_WRAP_RE.sub('', core)
+    return core
 
-    Dedup itself is not truncation.
+
+def _institution_key(row: dict) -> str:
+    inst = str(row.get('institution') or '').strip() or str(row.get('source') or '').strip()
+    return _SPACE_RE.sub('', inst).casefold()
+
+
+def _index_flash_key(row: dict) -> tuple | None:
+    """Same-day open or close flash for one index level. Open and close stay distinct."""
+    title = str(row.get('title') or '')
+    day = str(row.get('published_at') or '')[:10]
+    if not day or not _INDEX_NAME_RE.search(title):
+        return None
+    if re.search(r'开盘', title):
+        session = 'open'
+    elif re.search(r'收盘|收跌|收涨', title):
+        session = 'close'
+    else:
+        return None
+    m = _INDEX_FLASH_RE.search(title)
+    if not m:
+        return None
+    return (day, m.group(1), session, m.group(2))
+
+
+def _has_url(row: dict) -> bool:
+    return bool(_norm_news_url(row.get('url')))
+
+
+def _prefer_url(existing: dict, incoming: dict) -> dict:
+    if _has_url(incoming) and not _has_url(existing):
+        return incoming
+    return existing
+
+
+def _dedupe_news(rows: list[dict], *, research: bool = False) -> list[dict]:
+    """Keep one row per URL, same-day reprint, index flash, or research core.
+
+    Prefer the copy that has a URL. Dedup itself is not truncation.
     """
     seen_url: set[str] = set()
-    seen_day_cores: list[tuple[str, str]] = []
-    out = []
+    seen_day_cores: list[tuple[str, str, int]] = []
+    flash_at: dict[tuple, int] = {}
+    research_at: dict[tuple, int] = {}
+    out: list[dict] = []
+
+    def replace(idx: int, incoming: dict) -> None:
+        chosen = _prefer_url(out[idx], incoming)
+        if chosen is out[idx]:
+            return
+        old_url = _norm_news_url(out[idx].get('url'))
+        new_url = _norm_news_url(chosen.get('url'))
+        if old_url and old_url in seen_url:
+            seen_url.discard(old_url)
+        if new_url:
+            seen_url.add(new_url)
+        out[idx] = chosen
+
     for row in rows:
         url_key = _norm_news_url(row.get('url'))
         day = str(row.get('published_at') or '')[:10]
         core = _norm_title_key(row.get('title'))
         if url_key and url_key in seen_url:
             continue
-        reprint = False
+        reprint_idx = None
         if core:
-            for d, prev in seen_day_cores:
+            for d, prev, idx in seen_day_cores:
                 if core == prev and d == day:
-                    reprint = True
+                    reprint_idx = idx
                     break
                 if core != prev and _same_title_day(core, prev):
-                    reprint = True
+                    reprint_idx = idx
                     break
-        if reprint:
+        if reprint_idx is not None:
+            replace(reprint_idx, row)
             continue
+        flash = None if research else _index_flash_key(row)
+        if flash is not None and flash in flash_at:
+            replace(flash_at[flash], row)
+            continue
+        rkey = None
+        if research:
+            rcore = _research_title_core(row.get('title'))
+            inst = _institution_key(row)
+            rkey = (inst, day, rcore) if inst and day and rcore else None
+            if rkey and rkey in research_at:
+                replace(research_at[rkey], row)
+                continue
         if url_key:
             seen_url.add(url_key)
-        if core and day:
-            seen_day_cores.append((day, core))
+        idx = len(out)
         out.append(row)
+        if core and day:
+            seen_day_cores.append((day, core, idx))
+        if flash is not None:
+            flash_at[flash] = idx
+        if rkey:
+            research_at[rkey] = idx
     return out
 
 
@@ -626,12 +734,12 @@ def _source_has_no_more(attempt: dict) -> bool:
     return False
 
 
-def _merged_news_rows(attempts: list[dict]) -> list[dict]:
+def _merged_news_rows(attempts: list[dict], *, research: bool = False) -> list[dict]:
     rows = []
     for attempt in attempts:
         if attempt.get('status') == 'ok':
             rows.extend(attempt.get('rows') or [])
-    return _dedupe_news(rows)
+    return _dedupe_news(rows, research=research)
 
 
 def _grow_news_size(current: int, *, unique_n: int, limit: int, cap: int) -> int | None:
@@ -759,11 +867,42 @@ async def _choice_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     query = f'查询{entity} {when}的{topic}'.strip()
     t0 = time.monotonic()
     if kind != 'news':
-        size = min(CHOICE_DOC_SIZE_MAX if req.topic else 50, max(req.limit, 50 if req.topic else req.limit))
-        args = {'query': query, 'size': size, 'chunkType': 'chunk'}
-        raw = await _invoke_document('choice', tool_name, args, 45)
+        if req.topic:
+            size = min(CHOICE_DOC_SIZE_MAX, max(req.limit, 50))
+            raw_rows: list[dict] = []
+            unique: list[dict] = []
+            extra_truncated = False
+            while True:
+                raw = await _invoke_document(
+                    'choice', tool_name, {'query': query, 'size': size, 'chunkType': 'chunk'}, 45,
+                )
+                raw_rows = _parse_choice_rows(raw)
+                parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol)
+                          for r in raw_rows]
+                extra_truncated = extra_truncated or len(raw_rows) >= size
+                rows = _select_research(_filter_rows([r for r in parsed if r], req), req)
+                unique = _dedupe_news(rows, research=True)
+                if len(unique) >= req.limit or len(raw_rows) < size:
+                    break
+                nxt = _grow_news_size(size, unique_n=len(unique), limit=req.limit, cap=CHOICE_DOC_SIZE_MAX)
+                if nxt is None:
+                    break
+                size = nxt
+            elapsed = time.monotonic() - t0
+            truncated = _news_truncated(
+                unique_n=len(unique), limit=req.limit, fetched_n=len(raw_rows), requested_n=size,
+                extra_truncated=extra_truncated,
+            )
+            kept = unique[:req.limit]
+            return _source_result('choice', status='ok' if kept else 'empty', tool=tool_name,
+                                  rows=kept, truncated=truncated, elapsed=elapsed)
+        size = min(50, max(req.limit, req.limit))
+        raw = await _invoke_document(
+            'choice', tool_name, {'query': query, 'size': size, 'chunkType': 'chunk'}, 45,
+        )
         raw_rows = _parse_choice_rows(raw)
-        parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol) for r in raw_rows]
+        parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol)
+                  for r in raw_rows]
         elapsed = time.monotonic() - t0
         rows = _select_research(_filter_rows([r for r in parsed if r], req), req)
         kept, truncated = _clip(rows, req.limit, extra_truncated=len(raw_rows) >= CHOICE_DOC_SIZE_MAX)
@@ -830,7 +969,8 @@ async def _tdx_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
             'tdx', tool_name, parsed, req, elapsed=elapsed, requested_n=asked, fetched_n=len(parsed),
         )
     rows = _select_research(_filter_rows([r for r in parsed if r], req), req)
-    kept, truncated = _clip(rows, req.limit)
+    unique = _dedupe_news(rows, research=bool(req.topic))
+    kept, truncated = _clip(unique, req.limit)
     return _source_result('tdx', status='ok' if kept else 'empty', tool=tool_name,
                           rows=kept, truncated=truncated, elapsed=elapsed)
 
@@ -1027,7 +1167,7 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
     unavail = [a for a in attempts if a['status'] == 'unavailable']
     merge_rows = req.kind == 'news' or (req.kind == 'research' and req.topic)
     if merge_rows:
-        merged = _merged_news_rows(attempts)
+        merged = _merged_news_rows(attempts, research=req.kind == 'research')
         if req.kind == 'research':
             merged = _sort_by_published(merged)
         rows = merged[:req.limit]
