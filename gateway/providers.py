@@ -155,6 +155,9 @@ def fetch(name,q,p,key):
     if q.get('generic_call'):
         from .generic_data import fetch_remote
         return fetch_remote(name,p,key,q['generic_call'])
+    if q.get('document_call'):
+        from .info import fetch_document
+        return fetch_document(name,p,key,q['document_call'])
     if q.get('sdk_probe'):
         return _sdk_probe(name,q['sdk_probe'],key)
     if q.get('probe'):

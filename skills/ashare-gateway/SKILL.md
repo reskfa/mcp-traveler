@@ -12,7 +12,7 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 1. **跨券或全市场行情先用专用市场工具**：名单用 `query_market_universe`，多券／全市场日线用 `query_market_daily`，区间收益排名用 `query_market_returns`，不要循环旧单券工具。`symbols=None`（省略）才是全市场，空数组无效。`provider="auto"` 的市场查询优先原生全量／批量能力，不沿用旧单券逐券优先级。
 2. 单券及其他需求用 `search_metrics` 找常用字段或个人取法。只有含义匹配才复用；相近字段不能替代用户所要的名单、范围或口径。需要时用 `data_catalog(dataset, field)` 定点查定义，不读整本字典。
 3. **没有精确匹配时，统一使用多源探针 `explore_field`**：直接传入需求描述、证券（单券 `symbol` / 多券 `symbols` / 省略即全市场）与时间参数。`request` **最多 300 字符**，批量代码必须放 `symbols` 数组，不要写进 `request`。`explore_field` **不重查字典、不早停**，按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引）。若想指定某来源的工具或 SDK 接口，传 `tool_overrides={"tushare": "cb_daily"}`。Choice 批量资金流内置受控并发分片（约 240 行预算、最多 40 只/批）、历史单券缓存与异常隔离，金额列统一为元；无日期行为 `row_kind=snapshot`。有资金流但无总市值（如新上市）会标注 `market_cap_status=unpublished_or_unlisted`，不要直接算流入/市值比。
-4. **预览 + `describe` + 本地 CSV（防爆 Token）**：大表工具（`explore_field`、`query_market_cross_section`、`query_market_time_series`、`helper_market_symbols`、`query_etf_daily` 及三大扩展源）会在返回 JSON **最顶部**给出 `csv_path`、`preview_notice`、`full_row_count`、`full_col_count`，正文仅保留受字节预算约束的少量行列预览。需要做统计计算（全市场回撤/年化/排名/画图）时，**直接用 Python/`pandas.read_csv(csv_path)` 读取本地 CSV**，切勿把预览当全量。
+4. **预览 + `describe` + 本地 CSV（防爆 Token）**：大表工具（`explore_field`、`query_market_cross_section`、`query_market_time_series`、`helper_market_symbols`、`query_etf_daily`、资讯检索及三大扩展源）会在返回 JSON **最顶部**给出 `csv_path`、`preview_notice`、`full_row_count`、`full_col_count`，正文仅保留受字节预算约束的少量行列预览。需要做统计计算（全市场回撤/年化/排名/画图）时，**直接用 Python/`pandas.read_csv(csv_path)` 读取本地 CSV**，切勿把预览当全量。上市公司新闻/公告/研报用 `search_news`、`search_announcements`、`search_research_reports`，不要走 `explore_data` 或循环通用自然语言工具；默认响应只有短摘要，正文在 CSV。`fund_research_content` 仅覆盖盈米基金投研资讯，不能替代上市公司公告或券商研报。
 5. **批量与频控最佳实践**：
    - 全市场 ETF 一整年日线/复权收益回撤计算：优先用 `query_market_time_series(scope="etf", adjust="hfq", provider="tushare")`（已修复全市场 50 列截断并内置 Tushare 历史日线并发+磁盘缓存）；若首次冷缓存跨度超 6 个月，可按季度/半年分 2~3 段并发拉取再在 pandas 拼接，避免触发客户端 30s 超时。
    - 华泰柏瑞 `fund_return_risk` 内置 3 秒频控，**单批建议 ≤ 50 只、串行或 ≤ 2 并发**；`Sharpe`/`Info` 为日度未年化值（年化约 ×√252），`indexCycle=998`（今年以来）不满一年时 `AnnualReturn` 为 `NaN`，请取 `ReturnSum` 自行年化；`etf-active-list` 仅含主动管理型 ETF，查全市场 ETF 请用 `helper_market_symbols(scope="etf")`。
@@ -72,7 +72,10 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 | `market_temperature` | 盈米 MCP（且慢）：全市场与核心指数估值温度计及评级 |
 | `fund_diagnosis` | 盈米 MCP（且慢）：基金一站式诊断 + 可选股票 Brinson / 债券 Campisi 收益归因 |
 | `portfolio_diagnosis` | 盈米 MCP（且慢）：基金组合资产配置穿透、历史回测、评分与相关性矩阵 |
-| `fund_research_content` | 盈米 MCP（且慢）：财经资讯、基金经理观点、实时 AI 解读、热点榜与投顾专栏搜索 |
+| `fund_research_content` | 盈米 MCP（且慢）：基金投研资讯、基金经理观点、实时 AI 解读、热点榜与投顾专栏搜索（不能替代上市公司新闻/公告/券商研报） |
+| `search_news` | 财经新闻：按证券或关键词；短摘要 + 本地 CSV；`status` 区分空结果与源不可用 |
+| `search_announcements` | 上市公司公告与官方披露；正文只在 CSV |
+| `search_research_reports` | 券商研报目录（标题/评级/PDF）；不含研报全文 |
 | `fund_skill_invoke` | 扩展源通用调用入口（华泰柏瑞 67 / 易方达 46 / 盈米 71 接口，`action='catalog'` 查目录） |
 | `query_basic_info` | 公司档案、名称历史、行业与板块 |
 | `query_daily_prices` | 日期区间内的日线与复权 |

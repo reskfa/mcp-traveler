@@ -1,7 +1,8 @@
 """In-process async HTTP MCP client pool with persistent keep-alive and session reuse.
 
 Replaces per-request subprocess spawning + repeated MCP initialize handshakes for
-HTTP MCP providers (choice / wind / ifind / tdx) on generic_call & probe paths.
+HTTP MCP providers (choice / wind / ifind / tdx) on generic_call, document_call
+and probe paths.
 Entries are keyed by (loop_id, provider, url, key_tag) so pytest's multiple
 asyncio.run() loops never collide on a closed loop.
 """
@@ -186,7 +187,7 @@ def _compact_tool(tool: dict[str, Any]) -> dict[str, Any]:
 
 
 async def invoke_mcp_fast(name: str, query: dict[str, Any], timeout: float) -> Any:
-    """Execute generic_call or probe for an HTTP MCP provider via the persistent async pool."""
+    """Execute generic_call, document_call or probe for an HTTP MCP provider via the persistent async pool."""
     from .providers import resolve_mcp_call
 
     p = config.load()['providers'][name]
@@ -196,8 +197,12 @@ async def invoke_mcp_fast(name: str, query: dict[str, Any], timeout: float) -> A
         raise ValueError('尚未配置 MCP 地址')
 
     async def _run():
-        if query.get('generic_call'):
-            call = query['generic_call']
+        call = query.get('generic_call') or query.get('document_call')
+        if call:
+            if query.get('document_call'):
+                from .info import is_document_tool
+                if not is_document_tool(call.get('tool')):
+                    raise ValueError('只能执行已发现的资讯/公告/研报只读工具')
             server, tool, args = resolve_mcp_call(name, servers, call.get('tool'), call.get('arguments'))
             remote = _get_remote(name, server, key, p.get('timeout_seconds', 60))
             return await remote.rpc('tools/call', {'name': tool, 'arguments': args}, timeout=timeout)

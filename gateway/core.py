@@ -92,7 +92,7 @@ async def invoke(name,query,timeout):
     if (
         name in config.MCP_PROVIDERS
         and isinstance(query, dict)
-        and (query.get('generic_call') or query.get('probe'))
+        and (query.get('generic_call') or query.get('document_call') or query.get('probe'))
         and not __import__('os').environ.get('MCP_DISABLE_FAST_POOL')
     ):
         from .mcp_pool import invoke_mcp_fast
