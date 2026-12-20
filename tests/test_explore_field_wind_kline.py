@@ -13,6 +13,9 @@ from gateway.app import app
 
 
 WI_PRICE_REQUEST = '万得微盘股指数8841431.WI日线行情：开高低收、成交量、成交额、换手率'
+RECORDED_PRICE_NO_OVERRIDE = WI_PRICE_REQUEST
+RECORDED_PRICE_WITH_OVERRIDE = '指数代码8841431.WI的日线行情：开盘价、收盘价、最高价、最低价、成交量、成交额、换手率'
+RECORDED_PE_BURST = '每日市盈率PE_TTM、市净率PB_LF、市销率PS_TTM、股息率'
 CSI_CATALOG_COLUMNS = ['指数代码', '指数简称', '指数全称']
 CSI_CATALOG_ROWS = [
     ['000001.CSI', '上证综指', '上证综合指数'],
@@ -106,12 +109,32 @@ def home(tmp_path, monkeypatch):
 
 def test_daily_price_request_classifier():
     assert explorer.is_daily_price_kline_request(WI_PRICE_REQUEST)
+    assert explorer.is_daily_price_kline_request(RECORDED_PRICE_WITH_OVERRIDE)
     assert explorer.is_daily_price_kline_request('开盘价、收盘价、最高价、最低价、成交量')
     assert explorer.is_daily_price_kline_request('日线行情')
     assert not explorer.is_daily_price_kline_request('每日市盈率PE_TTM')
+    assert not explorer.is_daily_price_kline_request(RECORDED_PE_BURST)
     assert not explorer.is_daily_price_kline_request('市净率 PB')
     assert not explorer.is_daily_price_kline_request('营业收入')
     assert not explorer.is_daily_price_kline_request('风险指标 VaR 波动率')
+
+
+def test_explicit_codes_in_text_do_not_invent_suffixes():
+    assert explorer._explicit_codes_in_text(RECORDED_PRICE_WITH_OVERRIDE) == ['8841431.WI']
+    assert explorer._explicit_codes_in_text(RECORDED_PRICE_NO_OVERRIDE) == ['8841431.WI']
+    assert explorer._explicit_codes_in_text('指数代码881001.WI的日线行情：开盘价、收盘价') == ['881001.WI']
+    assert explorer._explicit_codes_in_text('A股日线行情：开高低收、成交量') == []
+    assert explorer._explicit_codes_in_text('微盘股指数日线') == []
+    assert explorer._explicit_codes_in_text('600519 日线') == []
+    assert explorer._explicit_codes_in_text(RECORDED_PE_BURST) == []
+    req = explorer.ExploreFieldRequest(
+        request=RECORDED_PRICE_WITH_OVERRIDE, scope='index',
+        start_date='2026-11-01', end_date='2026-12-18',
+    )
+    assert req.symbol is None and req.symbols is None
+    assert explorer._wind_kline_symbols(req) == ['8841431.WI']
+    row = {'WINDCODE': '8841431.WI', 'TIME': '2026-11-03', 'MATCH': 2505.4, '证券代码': '8841431.WI'}
+    assert explorer._missing_symbols(['8841431.WI'], [row]) == []
 
 
 def test_explore_field_accepts_wind_index_suffix_without_rewriting_csi():
@@ -142,6 +165,41 @@ def test_query_data_symbol_validation_unchanged():
     ok = core.Query(dataset='daily_prices', symbol='000922.CSI',
                     start_date='2026-11-01', end_date='2026-12-18')
     assert ok.symbol == '000922.CSI'
+
+
+@pytest.mark.parametrize('request_text,overrides', [
+    (RECORDED_PRICE_NO_OVERRIDE, None),
+    (RECORDED_PRICE_WITH_OVERRIDE, {'wind': 'get_risk_metrics'}),
+])
+def test_recorded_no_symbol_price_texts_call_kline(home, monkeypatch, request_text, overrides):
+    seen = []
+
+    async def fake_invoke(name, query, timeout):
+        call = query['generic_call']
+        seen.append((name, call['tool'], dict(call['arguments'])))
+        if call['tool'] in {'get_risk_metrics', 'get_stock_fundamentals'}:
+            return _csi_catalog_raw()
+        return _kline_raw(call['arguments']['windcode'])
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    kwargs = dict(
+        request=request_text, scope='index',
+        start_date='2026-11-01', end_date='2026-12-18',
+        providers=['wind'],
+    )
+    if overrides:
+        kwargs['tool_overrides'] = overrides
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(**kwargs)))
+    r0 = res['results'][0]
+    assert seen == [('wind', 'get_stock_kline', {
+        'windcode': '8841431.WI', 'begin_date': '2026-11-01', 'end_date': '2026-12-18', 'period': '10',
+    })]
+    assert r0['tool'] == 'get_stock_kline'
+    assert r0['status'] == 'ok'
+    assert r0.get('missing_symbols') in (None, [])
+    assert 'text_preview' not in r0
+    blob = json.dumps(r0, ensure_ascii=False)
+    assert '上证综指' not in blob
 
 
 def test_wi_daily_price_explore_without_override_calls_kline(home, monkeypatch):
@@ -289,6 +347,9 @@ def test_batch_kline_keeps_partial_rows_when_one_symbol_fails(home, monkeypatch)
     assert r0['tool'] == 'get_stock_kline'
     assert r0['row_count'] == 1
     assert r0.get('missing_symbols') == ['000001.SZ']
+    assert r0['status'] == 'partial'
+    assert r0['status'] != 'ok'
+    assert res['status'] == 'partial'
     assert 'text_preview' not in r0
 
 
@@ -350,6 +411,36 @@ def test_pe_request_is_not_routed_to_kline(home, monkeypatch):
     assert 'get_stock_kline' not in seen
     assert r0['tool'] in {'get_stock_fundamentals', 'get_risk_metrics'}
     assert r0['status'] == 'ok'
+
+
+def test_recorded_pe_burst_without_symbol_stays_off_kline(home, monkeypatch):
+    seen = []
+
+    async def fake_invoke(name, query, timeout):
+        seen.append(query['generic_call']['tool'])
+        return _table_raw(['证券代码', '市盈率TTM', '市净率', '市销率', '股息率'],
+                          [['8841431.WI', '12.3', '1.1', '2.2', '3.3']])
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request=RECORDED_PE_BURST, scope='index',
+        start_date='2026-11-01', end_date='2026-12-18',
+        providers=['wind'],
+    )))
+    r0 = res['results'][0]
+    assert 'get_stock_kline' not in seen
+    assert r0['tool'] in {'get_stock_fundamentals', 'get_risk_metrics'}
+    assert seen
+    assert r0['status'] == 'ok'
+
+    seen.clear()
+    res2 = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request='指数代码8841431.WI的' + RECORDED_PE_BURST, scope='index',
+        start_date='2026-11-01', end_date='2026-12-18',
+        providers=['wind'],
+    )))
+    assert 'get_stock_kline' not in seen
+    assert res2['results'][0]['tool'] in {'get_stock_fundamentals', 'get_risk_metrics'}
 
 
 def test_kline_schema_is_not_runnable():

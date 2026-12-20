@@ -39,6 +39,8 @@ from .market_provider import (
     IDENTITY_COLUMNS,
     INDEX_SYMBOL_RE,
     STOCK_SYMBOL_RE,
+    VENDOR_INDEX_BODY_RE,
+    VENDOR_INDEX_SUFFIX_ALT,
     is_cb_symbol,
     is_etf_symbol,
     is_index_symbol,
@@ -77,6 +79,20 @@ _DAILY_PRICE_KLINE_RE = re.compile(
     r'历史行情|每日收盘|每日行情',
     re.I,
 )
+_VALUATION_ONLY_RE = re.compile(r'市盈率|市净率|市销率|PE_?TTM|PB_?LF|PS_?TTM|股息率', re.I)
+_OHLC_OR_VOLUME_RE = re.compile(
+    r'日线|K\s*线|kline|OHLC|ohlc|开高低收|'
+    r'开盘价|收盘价|最高价|最低价|成交量|成交额|成交金额',
+    re.I,
+)
+# Explicit suffixes only — never a bare 6-digit code (that would invent SH/SZ).
+_EXPLICIT_CODE_IN_TEXT_RE = re.compile(
+    r'(?i)(?<![A-Z0-9])('
+    r'\d{6,8}\.WI|'
+    r'\d{6}\.(?:CSI|SH|SZ|BJ)|'
+    rf'{VENDOR_INDEX_BODY_RE}\.(?:{VENDOR_INDEX_SUFFIX_ALT})'
+    r')(?![A-Z0-9])'
+)
 
 
 def _is_fund_like(sym: str) -> bool:
@@ -99,7 +115,27 @@ def _explore_symbol_kind(sym: str) -> Scope:
 
 def is_daily_price_kline_request(text: str) -> bool:
     """True for daily prices / OHLC / volume / kline — not PE/PB/PS or risk metrics."""
-    return bool(_DAILY_PRICE_KLINE_RE.search(str(text or '')))
+    source = str(text or '')
+    if not _DAILY_PRICE_KLINE_RE.search(source):
+        return False
+    if _VALUATION_ONLY_RE.search(source) and not _OHLC_OR_VOLUME_RE.search(source):
+        return False
+    return True
+
+
+def _explicit_codes_in_text(text: str) -> list[str]:
+    """Pull already-suffixed codes out of request text. Never invent a suffix."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _EXPLICIT_CODE_IN_TEXT_RE.finditer(str(text or '')):
+        try:
+            code = _normalize_explore_symbol(match.group(1))
+        except ValueError:
+            continue
+        if code not in seen:
+            seen.add(code)
+            found.append(code)
+    return found
 
 
 def _normalize_explore_symbol(raw: str) -> str:
@@ -361,7 +397,7 @@ def _wind_kline_symbols(req: ExploreFieldRequest) -> list[str]:
         return [req.symbol]
     if req.symbols:
         return list(req.symbols)
-    return []
+    return _explicit_codes_in_text(req.request)
 
 
 def _wind_kline_unsupported_message(override: str | None = None) -> str:
@@ -618,12 +654,28 @@ def _save_choice_cache(tool_name: str, req: ExploreFieldRequest, new_rows: list[
             pass
 
 
+def _explore_identity(raw) -> str | None:
+    """Keep Wind .WI codes that normalize_symbol rejects as unknown suffixes."""
+    if raw in (None, ''):
+        return None
+    ident = choice_identity(raw)
+    if ident:
+        return normalize_symbol(ident) or str(ident).upper()
+    text = str(raw).strip().upper()
+    if _is_wind_index_symbol(text):
+        return text
+    return normalize_symbol(raw)
+
+
 def _symbol_of_row(row: dict) -> str | None:
     for key in IDENTITY_COLUMNS:
         val = row.get(key)
         if val:
-            ident = choice_identity(val) or str(val).upper()
-            return normalize_symbol(ident) or ident
+            ident = _explore_identity(val)
+            if ident:
+                return ident
+            text = str(val).strip().upper()
+            return normalize_symbol(text) or text
     return None
 
 
@@ -632,10 +684,9 @@ def _symbols_in_row(row: dict) -> list[str]:
     seen: set[str] = set()
 
     def add(raw) -> None:
-        ident = choice_identity(raw) or (normalize_symbol(raw) if raw not in (None, '') else None)
-        if not ident:
+        code = _explore_identity(raw)
+        if not code:
             return
-        code = normalize_symbol(ident) or str(ident).upper()
         if code in seen:
             return
         seen.add(code)
@@ -796,10 +847,10 @@ def _missing_symbols(requested: list[str], rows: list[dict]) -> list[str]:
     got.discard(None)
     missing = []
     for s in requested:
-        ns = normalize_symbol(s) or s
+        ns = _explore_identity(s) or s
         if ns in got:
             continue
-        if is_vendor_index_symbol(ns):
+        if is_vendor_index_symbol(ns) or _is_wind_index_symbol(str(ns)):
             missing.append(s)
             continue
         code = _code6(s)
@@ -1102,6 +1153,11 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 missing_symbols = _missing_symbols(req.symbols, rows)
         rows, units, missing_mv = _finalize_explore_rows(rows, units)
         rows, raw, index_hints, identity = _apply_index_row_guards(req, rows, raw)
+        wanted_kline: list[str] = []
+        if provider == 'wind' and tool.get('name') == WIND_KLINE_TOOL:
+            wanted_kline = _wind_kline_symbols(req)
+            if wanted_kline:
+                missing_symbols = _missing_symbols(wanted_kline, rows)
         from .coverage import coverage
         cov = coverage(raw, rows, query=_coverage_query(req, provider))
         if index_hints.get('identity_conflict'):
@@ -1139,6 +1195,8 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 f'（建议每批 {_choice_chunk_size(req)} 只），网关不对未给代码的全市场请求自动拆成上千次调用。'
             )
         status = _probe_status_for_rows(rows, coverage_info, index_hints.get('identity_unresolved'))
+        if rows and missing_symbols and len(wanted_kline) > 1:
+            status = 'partial'
         entry = {
             'provider': provider,
             'kind': 'mcp',
