@@ -16,6 +16,12 @@ WI_PRICE_REQUEST = '万得微盘股指数8841431.WI日线行情：开高低收�
 RECORDED_PRICE_NO_OVERRIDE = WI_PRICE_REQUEST
 RECORDED_PRICE_WITH_OVERRIDE = '指数代码8841431.WI的日线行情：开盘价、收盘价、最高价、最低价、成交量、成交额、换手率'
 RECORDED_PE_BURST = '每日市盈率PE_TTM、市净率PB_LF、市销率PS_TTM、股息率'
+RECORDED_CSI2000 = '中证2000指数 932000.CSI 历史日线收盘价 2013-12-31 至 2026-12-07'
+RECORDED_CSI_DIVIDEND = '中证红利指数 000922.CSI 历史日线收盘价 2004-12-31 至 2026-12-07'
+RECORDED_STAR_CHINEXT = '科创50 000688.SH 与 创业板指 399006.SZ 2020年以来每日收盘点位'
+RECORDED_TWO_WI = '万得微盘股指数8841431.WI与868008.WI的日线行情：开高低收、成交量、成交额、换手率'
+RECORDED_THREE_WI = '仅查询以下三个指数：8841431.WI、868008.WI、881001.WI 的日线行情：开高低收、成交量、成交额、换手率'
+RECORDED_DIVIDEND_NO_CODE = '中证红利指数日线收盘价'
 CSI_CATALOG_COLUMNS = ['指数代码', '指数简称', '指数全称']
 CSI_CATALOG_ROWS = [
     ['000001.CSI', '上证综指', '上证综合指数'],
@@ -135,6 +141,36 @@ def test_explicit_codes_in_text_do_not_invent_suffixes():
     assert explorer._wind_kline_symbols(req) == ['8841431.WI']
     row = {'WINDCODE': '8841431.WI', 'TIME': '2026-11-03', 'MATCH': 2505.4, '证券代码': '8841431.WI'}
     assert explorer._missing_symbols(['8841431.WI'], [row]) == []
+    csi2000 = explorer.ExploreFieldRequest(
+        request=RECORDED_CSI2000, symbol='932000.SH',
+        start_date='2013-12-31', end_date='2026-12-07',
+    )
+    assert explorer._wind_kline_symbols(csi2000) == ['932000.CSI']
+    dividend = explorer.ExploreFieldRequest(
+        request=RECORDED_CSI_DIVIDEND, symbol='000922.SZ',
+        start_date='2004-12-31', end_date='2026-12-07',
+    )
+    assert explorer._wind_kline_symbols(dividend) == ['000922.CSI']
+    pair = explorer.ExploreFieldRequest(
+        request=RECORDED_STAR_CHINEXT, symbol='000688.SH',
+        start_date='2020-01-01', end_date='2026-12-07',
+    )
+    assert explorer._wind_kline_symbols(pair) == ['000688.SH', '399006.SZ']
+    two = explorer.ExploreFieldRequest(
+        request=RECORDED_TWO_WI, scope='index',
+        start_date='2026-11-01', end_date='2026-12-18',
+    )
+    assert explorer._wind_kline_symbols(two) == ['8841431.WI', '868008.WI']
+    three = explorer.ExploreFieldRequest(
+        request=RECORDED_THREE_WI, scope='index',
+        start_date='2026-11-01', end_date='2026-12-18',
+    )
+    assert explorer._wind_kline_symbols(three) == ['8841431.WI', '868008.WI', '881001.WI']
+    no_code = explorer.ExploreFieldRequest(
+        request=RECORDED_DIVIDEND_NO_CODE, symbol='000922.SZ',
+        start_date='2026-11-01', end_date='2026-12-18',
+    )
+    assert explorer._wind_kline_symbols(no_code) == []
 
 
 def test_explore_field_accepts_wind_index_suffix_without_rewriting_csi():
@@ -200,6 +236,136 @@ def test_recorded_no_symbol_price_texts_call_kline(home, monkeypatch, request_te
     assert 'text_preview' not in r0
     blob = json.dumps(r0, ensure_ascii=False)
     assert '上证综指' not in blob
+
+
+def _kline_calls(monkeypatch):
+    seen = []
+
+    async def fake_invoke(name, query, timeout):
+        call = query['generic_call']
+        seen.append((call['tool'], dict(call['arguments'])))
+        if call['tool'] in {'get_risk_metrics', 'get_stock_fundamentals'}:
+            return _csi_catalog_raw()
+        return _kline_raw(call['arguments']['windcode'])
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    return seen
+
+
+def test_recorded_csi2000_prefers_text_csi_over_symbol_sh(home, monkeypatch):
+    seen = _kline_calls(monkeypatch)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request=RECORDED_CSI2000, symbol='932000.SH',
+        start_date='2013-12-31', end_date='2026-12-07',
+        providers=['wind'],
+    )))
+    r0 = res['results'][0]
+    assert seen == [('get_stock_kline', {
+        'windcode': '932000.CSI', 'begin_date': '2013-12-31', 'end_date': '2026-12-07', 'period': '10',
+    })]
+    assert r0['tool'] == 'get_stock_kline'
+    assert r0['status'] == 'ok'
+    assert 'text_preview' not in r0
+
+
+def test_recorded_csi_dividend_prefers_text_csi_over_symbol_sz(home, monkeypatch):
+    seen = _kline_calls(monkeypatch)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request=RECORDED_CSI_DIVIDEND, symbol='000922.SZ',
+        start_date='2004-12-31', end_date='2026-12-07',
+        providers=['wind'],
+    )))
+    r0 = res['results'][0]
+    assert seen == [('get_stock_kline', {
+        'windcode': '000922.CSI', 'begin_date': '2004-12-31', 'end_date': '2026-12-07', 'period': '10',
+    })]
+    assert r0['tool'] == 'get_stock_kline'
+    assert r0['status'] == 'ok'
+    assert 'text_preview' not in r0
+
+
+def test_recorded_star_and_chinext_includes_both_text_codes(home, monkeypatch):
+    seen = _kline_calls(monkeypatch)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request=RECORDED_STAR_CHINEXT, symbol='000688.SH',
+        start_date='2020-01-01', end_date='2026-12-07',
+        providers=['wind'],
+    )))
+    r0 = res['results'][0]
+    assert seen == [
+        ('get_stock_kline', {
+            'windcode': '000688.SH', 'begin_date': '2020-01-01', 'end_date': '2026-12-07', 'period': '10',
+        }),
+        ('get_stock_kline', {
+            'windcode': '399006.SZ', 'begin_date': '2020-01-01', 'end_date': '2026-12-07', 'period': '10',
+        }),
+    ]
+    assert r0['tool'] == 'get_stock_kline'
+    assert r0['status'] == 'ok'
+    assert r0['row_count'] == 2
+    assert 'text_preview' not in r0
+
+
+@pytest.mark.parametrize('request_text,windcodes', [
+    (RECORDED_TWO_WI, ['8841431.WI', '868008.WI']),
+    (RECORDED_THREE_WI, ['8841431.WI', '868008.WI', '881001.WI']),
+])
+def test_recorded_multi_wi_without_symbol_calls_kline_per_code(home, monkeypatch, request_text, windcodes):
+    seen = _kline_calls(monkeypatch)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request=request_text, scope='index',
+        start_date='2026-11-01', end_date='2026-12-18',
+        providers=['wind'],
+    )))
+    r0 = res['results'][0]
+    assert seen == [
+        ('get_stock_kline', {
+            'windcode': code, 'begin_date': '2026-11-01', 'end_date': '2026-12-18', 'period': '10',
+        })
+        for code in windcodes
+    ]
+    assert r0['tool'] == 'get_stock_kline'
+    assert r0['status'] == 'ok'
+    assert r0['row_count'] == len(windcodes)
+    assert 'text_preview' not in r0
+
+
+def test_recorded_two_wi_partial_when_one_code_fails(home, monkeypatch):
+    async def fake_invoke(name, query, timeout):
+        args = query['generic_call']['arguments']
+        if args['windcode'] == '868008.WI':
+            raise TimeoutError('chunk timeout')
+        return _kline_raw(args['windcode'])
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request=RECORDED_TWO_WI, scope='index',
+        start_date='2026-11-01', end_date='2026-12-18',
+        providers=['wind'],
+    )))
+    r0 = res['results'][0]
+    assert r0['tool'] == 'get_stock_kline'
+    assert r0['row_count'] == 1
+    assert r0.get('missing_symbols') == ['868008.WI']
+    assert r0['status'] == 'partial'
+    assert r0['status'] != 'ok'
+    assert res['status'] == 'partial'
+    assert 'text_preview' not in r0
+
+
+def test_recorded_index_name_without_code_is_unsupported_not_exchange_kline(home, monkeypatch):
+    seen = _kline_calls(monkeypatch)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request=RECORDED_DIVIDEND_NO_CODE, symbol='000922.SZ',
+        start_date='2026-11-01', end_date='2026-12-18',
+        providers=['wind'], tool_overrides={'wind': 'get_risk_metrics'},
+    )))
+    r0 = res['results'][0]
+    assert seen == []
+    assert r0['status'] == 'unsupported'
+    assert r0['status'] != 'ok'
+    assert 'get_stock_kline' in (r0.get('error') or '')
+    assert r0.get('row_count') in (None, 0)
 
 
 def test_wi_daily_price_explore_without_override_calls_kline(home, monkeypatch):
@@ -483,6 +649,9 @@ def test_skill_and_tool_reminders_name_kline():
     assert 'get_stock_kline' in skill
     assert 'get_risk_metrics' in skill
     assert '短窗口' in skill
+    assert '估值' in skill
     doc = Path('gateway/app.py').read_text()
     assert 'get_stock_kline' in doc
     assert '不要用 get_risk_metrics 或 get_stock_fundamentals 取历史价格' in doc
+    assert '估值或价格历史' in doc
+    assert '很贵' in doc

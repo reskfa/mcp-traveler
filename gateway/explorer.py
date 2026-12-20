@@ -46,6 +46,7 @@ from .market_provider import (
     is_index_symbol,
     is_vendor_index_symbol,
     normalize_symbol,
+    symbol_body,
 )
 from .panel import PANEL_DEFAULT_ROUTE
 from .parsing import choice_identity, explode_wide_symbol_columns, json_objects, norm_date, normalize_exploration_rows, tables
@@ -85,6 +86,8 @@ _OHLC_OR_VOLUME_RE = re.compile(
     r'开盘价|收盘价|最高价|最低价|成交量|成交额|成交金额',
     re.I,
 )
+# Index-name asks with an SH/SZ/BJ stock code and no explicit suffix in the text.
+_INDEX_HINT_RE = re.compile(r'指数|中证')
 # Explicit suffixes only — never a bare 6-digit code (that would invent SH/SZ).
 _EXPLICIT_CODE_IN_TEXT_RE = re.compile(
     r'(?i)(?<![A-Z0-9])('
@@ -392,12 +395,49 @@ def _wind_kline_window(req: ExploreFieldRequest) -> tuple[str, str] | None:
     return None
 
 
+def _wind_kline_symbol_trusted(sym: str, req: ExploreFieldRequest, text_codes: list[str]) -> bool:
+    """False when an exchange suffix is likely the wrong security and text has no code."""
+    if sym in text_codes:
+        return True
+    if _is_wind_index_symbol(sym) or is_vendor_index_symbol(sym) or is_index_symbol(sym):
+        return True
+    index_ask = bool(_INDEX_HINT_RE.search(req.request or '')) or req.scope == 'index'
+    if index_ask and re.fullmatch(STOCK_SYMBOL_RE, str(sym).upper()):
+        return False
+    return True
+
+
 def _wind_kline_symbols(req: ExploreFieldRequest) -> list[str]:
+    """Kline windcodes: explicit text suffixes win over a disagreeing symbol field."""
+    text_codes = _explicit_codes_in_text(req.request)
     if req.symbol:
-        return [req.symbol]
-    if req.symbols:
-        return list(req.symbols)
-    return _explicit_codes_in_text(req.request)
+        stated = [req.symbol]
+    elif req.symbols:
+        stated = list(req.symbols)
+    else:
+        return text_codes
+    text_by_body: dict[str, list[str]] = {}
+    for code in text_codes:
+        text_by_body.setdefault(symbol_body(code), []).append(code)
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(code: str) -> None:
+        if code and code not in seen:
+            seen.add(code)
+            out.append(code)
+
+    for sym in stated:
+        same_body = text_by_body.get(symbol_body(sym)) or []
+        alt = [code for code in same_body if code != sym]
+        if alt:
+            for code in same_body:
+                add(code)
+        elif _wind_kline_symbol_trusted(sym, req, text_codes):
+            add(sym)
+    for code in text_codes:
+        add(code)
+    return out
 
 
 def _wind_kline_unsupported_message(override: str | None = None) -> str:
