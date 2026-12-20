@@ -182,6 +182,12 @@ def _choice_tool():
     }], None)
 
 
+def test_choice_cell_limit_classifies_as_quota_exceeded():
+    msg = '量化类型数据超出本周单元格限制，当前套餐上限为300000，已不返回该类型数据'
+    assert explorer.classify_upstream_limit_error(msg) == 'quota_exceeded'
+    assert explorer.classify_upstream_limit_error('HTTP error: 400 未找到相关的实体') is None
+
+
 def test_choice_weekly_cell_quota_is_error_not_no_data(home, monkeypatch):
     async def fake_invoke(name, query, timeout):
         return _choice_quota_raw()
