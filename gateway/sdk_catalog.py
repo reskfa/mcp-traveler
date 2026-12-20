@@ -139,6 +139,12 @@ TUSHARE_BASELINE_APIS = [
     {'api_name': 'index_daily', 'title': '指数日线行情', 'category': 'index', 'params': ['ts_code', 'trade_date', 'start_date', 'end_date'],
      'fields': ['ts_code', 'trade_date', 'close', 'open', 'high', 'low', 'pre_close', 'change', 'pct_chg', 'vol', 'amount'],
      'description': '指数日线开高低收涨跌幅成交量成交额'},
+    {'api_name': 'ths_daily', 'title': '同花顺板块指数行情', 'category': 'index', 'params': ['ts_code', 'trade_date', 'start_date', 'end_date'],
+     'fields': ['ts_code', 'trade_date', 'close', 'open', 'high', 'low', 'pre_close', 'avg_price', 'change', 'pct_change', 'vol', 'turnover_rate'],
+     'description': '同花顺板块指数日线，代码后缀 .TI，如 700050.TI'},
+    {'api_name': 'sw_daily', 'title': '申万行业指数行情', 'category': 'index', 'params': ['ts_code', 'trade_date', 'start_date', 'end_date'],
+     'fields': ['ts_code', 'trade_date', 'name', 'open', 'high', 'low', 'close', 'change', 'pct_change', 'vol', 'amount'],
+     'description': '申万行业指数日线，代码后缀 .SI / .SWI，如 801813.SI'},
     {'api_name': 'index_weight', 'title': '指数成分和权重', 'category': 'index', 'params': ['index_code', 'trade_date', 'start_date', 'end_date'],
      'fields': ['index_code', 'con_code', 'trade_date', 'weight'],
      'description': '指数成分股代码与权重，指数代码走 index_code 而非 ts_code'},
@@ -464,7 +470,31 @@ def search_sdk_candidates(provider: str, query: str, scope: str = 'stock', limit
 TUSHARE_INDEX_CODE_APIS = {'index_weight', 'index_member', 'index_classify'}
 TUSHARE_INDEX_TS_CODE_APIS = {
     'index_daily', 'index_weekly', 'index_monthly', 'index_dailybasic', 'index_basic', 'index_global',
+    'ths_daily', 'sw_daily',
 }
+VENDOR_INDEX_TUSHARE_API = {
+    'TI': 'ths_daily',
+    'SI': 'sw_daily',
+    'SWI': 'sw_daily',
+}
+
+
+def tushare_api_for_index_symbols(symbols: list[str] | None) -> str | None:
+    """Prefer ths_daily / sw_daily when every symbol shares one vendor suffix."""
+    from .market_provider import is_vendor_index_symbol
+    apis = set()
+    for raw in symbols or []:
+        text = str(raw or '').strip().upper()
+        if not is_vendor_index_symbol(text):
+            return None
+        suffix = text.rsplit('.', 1)[-1]
+        api = VENDOR_INDEX_TUSHARE_API.get(suffix)
+        if not api:
+            return None
+        apis.add(api)
+    if len(apis) == 1:
+        return next(iter(apis))
+    return None
 
 
 def tushare_override_entry(api_name: str) -> dict:

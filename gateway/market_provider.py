@@ -51,10 +51,18 @@ _EQUITY_MARKETS = {'SH', 'SZ', 'BJ'}
 _INDEX_MARKETS = {'CSI'}
 _KNOWN_MARKETS = _EQUITY_MARKETS | _INDEX_MARKETS | set(_EXCHANGE_ALIASES)
 STOCK_SYMBOL_RE = r'\d{6}\.(?:SH|SZ|BJ)'
-# CSI suffix, SSE 000xxx.SH indexes (not 000xxx.SZ stocks), SZSE 399xxx.SZ indexes.
+# Longer vendor suffixes first so .SWI is not parsed as .SI.
+VENDOR_INDEX_SUFFIXES = frozenset({'TI', 'SI', 'SWI', 'EI', 'CNI'})
+VENDOR_INDEX_SUFFIX_ALT = 'SWI|CNI|TI|SI|EI'
+VENDOR_INDEX_BODY_RE = r'\d{6}[A-Z]?'
+VENDOR_INDEX_SYMBOL_RE = rf'(?:{VENDOR_INDEX_BODY_RE})\.(?:{VENDOR_INDEX_SUFFIX_ALT})'
+# CSI suffix, SSE 000xxx.SH indexes (not 000xxx.SZ stocks), SZSE 399xxx.SZ indexes,
+# plus vendor indexes: Tonghuashun .TI, Shenwan .SI/.SWI, East Money .EI, CNI .CNI.
 # 688xxx.SH are STAR stocks; 000xxx.SZ are Shenzhen main-board stocks.
-INDEX_SYMBOL_RE = r'(?:\d{6}\.CSI|000\d{3}\.SH|399\d{3}\.SZ)'
+INDEX_SYMBOL_RE = rf'(?:\d{{6}}\.CSI|000\d{{3}}\.SH|399\d{{3}}\.SZ|{VENDOR_INDEX_SYMBOL_RE})'
 SECURITY_SYMBOL_RE = r'\d{6}\.(?:SH|SZ|BJ|CSI)'
+_EXPLICIT_SUFFIX_ALT = rf'CSI|SH|SZ|BJ|XSHG|XSHE|XBSE|{VENDOR_INDEX_SUFFIX_ALT}'
+_EXPLICIT_SYMBOL_RE = rf'({VENDOR_INDEX_BODY_RE})\.({_EXPLICIT_SUFFIX_ALT})\b'
 
 
 class MarketUnsupported(RuntimeError):
@@ -65,29 +73,47 @@ def is_index_symbol(symbol):
     return bool(re.fullmatch(INDEX_SYMBOL_RE, str(symbol or '').upper()))
 
 
+def is_vendor_index_symbol(symbol):
+    return bool(re.fullmatch(VENDOR_INDEX_SYMBOL_RE, str(symbol or '').strip().upper()))
+
+
+def symbol_body(symbol):
+    """Code body including an optional letter (700050B.TI → 700050B)."""
+    text = str(symbol or '').strip().upper()
+    if '.' in text:
+        return text.split('.', 1)[0]
+    return text or None
+
+
 def coerce_symbol_to_requested(value, requested_symbols=None):
-    """Honor an explicit suffix; only fill a suffix from the request when the 6-digit code is unique.
+    """Honor an explicit suffix; only fill a suffix from the request when the body is unique.
 
     A CSI request may arrive from vendors as SH000922 / 000922.SH; that is rewritten
     back to the requested .CSI code. 000922.SZ is never treated as the CSI index.
+    Vendor suffixes (.TI/.SI/.SWI/.EI/.CNI) are never rewritten to SH/SZ/CSI, and
+    801813.SI is never treated as 801813.SWI.
     """
     from .index_series import index_vendor_aliases
     text = str(value or '').strip().upper()
-    explicit = re.search(r'(\d{6})\.(CSI|SH|SZ|BJ|XSHG|XSHE|XBSE)\b', text)
-    matches = []
-    code = None
+    explicit = re.search(_EXPLICIT_SYMBOL_RE, text)
+    requested = list(requested_symbols or [])
     if explicit:
-        code = explicit.group(1)
-        matches = [s for s in (requested_symbols or []) if str(s).split('.')[0] == code]
+        body = explicit.group(1)
+        matches = [s for s in requested if symbol_body(s) == body]
         sym = normalize_symbol(explicit.group(0))
         if len(matches) == 1 and is_index_symbol(matches[0]) and sym in index_vendor_aliases(matches[0]):
             return matches[0]
         return sym
+    if re.fullmatch(VENDOR_INDEX_BODY_RE, text) and re.search(r'[A-Z]$', text):
+        matches = [s for s in requested if symbol_body(s) == text]
+        if len(matches) == 1:
+            return normalize_symbol(matches[0]) or matches[0]
+        return None
     code_match = re.search(r'(\d{6})', text)
     if not code_match:
         return normalize_symbol(value)
     code = code_match.group(1)
-    matches = [s for s in (requested_symbols or []) if str(s).split('.')[0] == code]
+    matches = [s for s in requested if symbol_body(s) == code]
     if len(matches) == 1:
         return normalize_symbol(matches[0]) or matches[0]
     return normalize_symbol(value)
@@ -107,18 +133,25 @@ def infer_equity_market(code):
 
 
 def normalize_symbol(value):
-    """Keep an explicit market suffix, including .CSI.
+    """Keep an explicit market suffix, including .CSI and vendor index suffixes.
 
-    `.CSI` is never rewritten to SH/SZ/BJ. Unknown suffixes are not invented into
-    an exchange. Suffix-less 6-digit codes still use the stock/CB/ETF heuristic.
+    `.CSI` is never rewritten to SH/SZ/BJ. Vendor suffixes (.TI/.SI/.SWI/.EI/.CNI)
+    are preserved, including lettered bodies such as 700050B.TI. Unknown suffixes
+    are not invented into an exchange. Suffix-less 6-digit codes still use the
+    stock/CB/ETF heuristic.
     """
     if value is None:
         return None
     text = str(value).strip().upper()
     if re.fullmatch(r'[A-Z]\d{6}\.(?:SH|SZ|BJ)', text):
         return text
+    vendor = re.search(rf'({VENDOR_INDEX_BODY_RE})\.({VENDOR_INDEX_SUFFIX_ALT})\b', text)
+    if vendor:
+        return f'{vendor[1]}.{vendor[2]}'
     unknown = re.search(r'(\d{6})\.([A-Z]{1,5})\b', text)
     if unknown and unknown[2] not in _KNOWN_MARKETS:
+        return None
+    if re.search(r'(\d{6}[A-Z])\.([A-Z]{1,5})\b', text):
         return None
     match = re.search(r'(\d{6})\.(CSI|SH|SZ|BJ|XSHG|XSHE|XBSE)\b', text)
     if match:
