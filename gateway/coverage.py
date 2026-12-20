@@ -214,17 +214,13 @@ def coverage(raw, data, query=None):
         requested=list(query.get('fields') or [])
         empty=[field for field in requested if not data or all(not _row_has_field(row, field) for row in data)]
         result['empty_requested_fields']=empty
-        if empty and data:
-            result['status']='partial'
-            key_empty=sorted({'close','conversion_value','conversion_price','outstanding'} & set(empty))
-            if key_empty:
-                if query.get('dataset')=='cb_daily':
-                    result['note']=(result['note']+' 请求的 '+', '.join(key_empty)+' 仍为空，不能视为已取到日度价格/平价/余额/转股价。').strip()
-                elif 'close' in key_empty:
-                    result['note']=(result['note']+' 请求的 close 仍为空，不能视为已取到日度收盘价。').strip()
-            extras=[field for field in empty if field not in key_empty]
-            if extras:
-                result['note']=(result['note']+' 请求的 '+', '.join(extras)+' 未返回，不能视为完整取数。').strip()
+        key_empty=sorted({'close','conversion_value','conversion_price','outstanding'} & set(empty))
+        if key_empty and data:
+            if query.get('dataset')=='cb_daily':
+                result['note']=(result['note']+' 请求的 '+', '.join(key_empty)+' 仍为空，不能视为已取到日度价格/平价/余额/转股价。').strip()
+            elif 'close' in key_empty:
+                result['note']=(result['note']+' 请求的 close 仍为空，不能视为已取到日度收盘价。').strip()
+                result['status']='partial'
     return result
 
 

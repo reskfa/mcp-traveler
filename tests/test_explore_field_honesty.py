@@ -113,8 +113,14 @@ def test_tdx_wide_table_marks_dropped_amount_and_turnover():
     assert '开盘价' not in cov['empty_requested_fields']
     assert '收盘价' not in cov['empty_requested_fields']
     assert '成交量' not in cov['empty_requested_fields']
-    assert cov['status'] == 'partial'
-    assert '成交金额' in cov['note'] and '换手率' in cov['note']
+    # Shared coverage() must not flip to partial just because extras are empty.
+    assert cov['status'] == 'not_verified'
+    assert '不能视为完整取数' not in (cov.get('note') or '')
+    annotated = explorer._annotate_explore_coverage(cov, rows)
+    assert annotated is not cov
+    assert cov['status'] == 'not_verified'
+    assert annotated['status'] == 'partial'
+    assert '成交金额' in annotated['note'] and '换手率' in annotated['note']
 
 
 def test_tdx_wide_table_amount_turnover_is_complete():
@@ -144,6 +150,8 @@ def test_tdx_multifield_drop_is_partial_not_success(home, monkeypatch):
     missing = r0['coverage']['empty_requested_fields']
     assert '成交金额' in missing and '换手率' in missing
     assert '成交量' not in missing
+    assert r0['coverage']['status'] == 'partial'
+    assert '成交金额' in (r0['coverage'].get('note') or '')
     columns = r0['columns']
     assert any('开盘价' in c for c in columns)
     assert any('成交量' in c for c in columns)
@@ -152,6 +160,51 @@ def test_tdx_multifield_drop_is_partial_not_success(home, monkeypatch):
     assert 'text_preview' not in r0
     assert res.get('ok_providers') == []
     assert res.get('partial_providers') == ['tdx']
+
+
+def test_shared_coverage_empty_open_turnover_keeps_prechange_status():
+    data = [{
+        'symbol': '000001.SZ', 'date': '2026-12-10',
+        'close': 10.5, 'open': None, 'turnover_rate': None,
+    }]
+    q = {
+        'dataset': 'daily_prices', 'symbol': '000001.SZ',
+        'fields': ['open', 'close', 'turnover_rate'],
+        'start_date': '2026-12-10', 'end_date': '2026-12-10', 'frequency': 'daily',
+    }
+    cov = coverage([{'provider': 'tushare'}], data, query=q)
+    assert cov['status'] == 'not_verified'
+    assert cov.get('truncated') is not True
+    assert 'open' in cov['empty_requested_fields']
+    assert 'turnover_rate' in cov['empty_requested_fields']
+    assert 'close' not in cov['empty_requested_fields']
+    assert '不能视为完整取数' not in (cov.get('note') or '')
+    missing = core.missing_fields(q['fields'], data, q['dataset'])
+    complete = not missing and cov['status'] not in {'partial', 'empty'} and not cov.get('truncated')
+    assert missing == ['open', 'turnover_rate']
+    assert complete is False
+
+
+def test_query_data_empty_open_turnover_does_not_mark_coverage_partial(home, monkeypatch):
+    async def fake(name, q, timeout):
+        return {'data': [{
+            'symbol': '000001.SZ', 'date': '2026-12-10',
+            'close': 10.5, 'open': None, 'turnover_rate': None,
+        }], 'raw': {}}
+
+    monkeypatch.setattr(core, 'invoke', fake)
+    r = asyncio.run(core.query(core.Query(
+        dataset='daily_prices', symbol='000001.SZ',
+        start_date='2026-12-10', end_date='2026-12-10',
+        fields=['open', 'close', 'turnover_rate'], provider='tushare',
+    )))
+    assert r['coverage']['status'] == 'not_verified'
+    assert r['coverage']['status'] != 'partial'
+    assert 'open' in r['coverage']['empty_requested_fields']
+    assert 'turnover_rate' in r['coverage']['empty_requested_fields']
+    assert 'close' not in r['coverage']['empty_requested_fields']
+    assert r['complete'] is False
+    assert sorted(r['missing_fields']) == ['open', 'turnover_rate']
 
 
 def test_tdx_split_amount_turnover_stays_success(home, monkeypatch):

@@ -592,6 +592,26 @@ def _limit_error_fields(text: str) -> dict:
     return {'error_code': code} if code else {}
 
 
+def _annotate_explore_coverage(cov: dict, rows: list) -> dict:
+    """Mark explore_field coverage partial when named metrics are missing.
+
+    Shared coverage() only promotes status for empty close (non-cb_daily).
+    explore_field still has to surface dropped 成交金额/换手率 without changing
+    query_data's coverage.status / complete.
+    """
+    empty = list(cov.get('empty_requested_fields') or [])
+    extras = [field for field in empty if field not in {'close', 'conversion_value', 'conversion_price', 'outstanding'}]
+    if not rows or not extras:
+        return cov
+    annotated = dict(cov)
+    annotated['status'] = 'partial'
+    note = annotated.get('note') or ''
+    marker = '未返回，不能视为完整取数'
+    if marker not in note:
+        annotated['note'] = (note + ' 请求的 ' + ', '.join(extras) + ' 未返回，不能视为完整取数。').strip()
+    return annotated
+
+
 def _probe_status_for_rows(rows: list, cov: dict, identity_unresolved: bool = False) -> str:
     if identity_unresolved:
         return 'identity_conflict'
@@ -884,7 +904,7 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         requested_n = len(req.symbols) if req.symbols else None
         returned_n = desc.get('unique_symbols') or 0
         coverage_info = {
-            **cov,
+            **_annotate_explore_coverage(cov, rows),
             'requested_symbols': requested_n,
             'returned_symbols': returned_n,
             'missing_symbols': missing_symbols,
@@ -903,7 +923,7 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 f'东方财富妙想单次约 {CHOICE_OUTPUT_ROW_BUDGET} 行。全市场请用 symbols 分批'
                 f'（建议每批 {_choice_chunk_size(req)} 只），网关不对未给代码的全市场请求自动拆成上千次调用。'
             )
-        status = _probe_status_for_rows(rows, cov, index_hints.get('identity_unresolved'))
+        status = _probe_status_for_rows(rows, coverage_info, index_hints.get('identity_unresolved'))
         entry = {
             'provider': provider,
             'kind': 'mcp',
@@ -1126,6 +1146,7 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             cov['note'] = fetch_meta.get('note') or cov.get('note')
             if fetch_meta.get('upstream_row_limit'):
                 cov['upstream_row_limit'] = fetch_meta['upstream_row_limit']
+        cov = _annotate_explore_coverage(cov, rows)
         core.record(provider, True)
         summary = _summarize_rows(rows, preview_limit=10)
         csv_path = None
