@@ -210,7 +210,7 @@ def search_metrics(query:str='',dataset:str|None=None,limit:int=10)->dict:
 
 @mcp.tool()
 async def explore_field(request:str,symbol:str|None=None,symbols:list[str]|None=None,scope:str|None=None,date:str|None=None,start_date:str|None=None,end_date:str|None=None,period:str|None=None,providers:list[str]|None=None,tool_overrides:dict[str,str]|None=None,stop_on_first:bool=False,per_provider_timeout:int=25)->dict:
-    """统一多源探针：字典未命中或口径不符时，直接按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引），不重查字典、不早停。request 最多 300 字符，批量代码必须放 symbols 数组。时间参数说明：交易日用 date（YYYY-MM-DD），区间用 start_date+end_date，财报报告期（如年报 2024-12-31）用 period。支持单券 symbol、多券 symbols、全市场（均省略）及 tool_overrides={provider: tool_or_api}。Choice 批量资金流内置受控并发分片（约 240 行预算、最多 40 只/批）、已收盘历史单券缓存与异常隔离；金额列统一为元。每源返回前 10 行 preview + describe + 完整本地 csv_path（看 rows_in_csv，勿把 preview 当全量），确认后调 save_explored_field 入库。"""
+    """统一多源探针：字典未命中或口径不符时，直接按路由受控并发探查全部可用来源（4 家 MCP + Tushare Pro 目录 + AKShare 本地索引），不重查字典、不早停。request 最多 300 字符，批量代码必须放 symbols 数组。时间参数说明：交易日用 date（YYYY-MM-DD），区间用 start_date+end_date，财报报告期（如年报 2024-12-31）用 period。支持单券 symbol、多券 symbols、全市场（均省略）及 tool_overrides={provider: tool_or_api}。Wind 日线/OHLC/成交量走 get_stock_kline，不要用 get_risk_metrics 或 get_stock_fundamentals 取历史价格；不要把一段历史拆成多个短窗口并并行重试同一失败窗口。Choice 批量资金流内置受控并发分片（约 240 行预算、最多 40 只/批）、已收盘历史单券缓存与异常隔离；金额列统一为元。每源返回前 10 行 preview + describe + 完整本地 csv_path（看 rows_in_csv，勿把 preview 当全量），确认后调 save_explored_field 入库。"""
     return await run_explore_field(ExploreFieldRequest(request=request,symbol=symbol,symbols=symbols,scope=scope,date=date,start_date=start_date,end_date=end_date,period=period,providers=providers,tool_overrides=tool_overrides,stop_on_first=stop_on_first,per_provider_timeout=per_provider_timeout))
 
 @mcp.tool()
