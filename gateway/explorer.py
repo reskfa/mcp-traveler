@@ -28,6 +28,7 @@ from .generic_data import (
     relevance,
     runnable,
 )
+from .coverage import requested_explore_fields
 from .index_series import (
     align_index_identities,
     drop_cloned_index_base_row,
@@ -369,6 +370,9 @@ def _summarize_rows(rows: list[dict], units_map: dict | None = None, preview_lim
 
 def _coverage_query(req: ExploreFieldRequest, provider: str) -> dict:
     fields = ['close'] if looks_like_price_request(req.request) else []
+    for name in requested_explore_fields(req.request):
+        if name not in fields:
+            fields.append(name)
     return {
         'start_date': req.start_date,
         'end_date': req.end_date,
@@ -563,8 +567,73 @@ def _code6(value) -> str | None:
     return m.group(1) if m else None
 
 
+LIMIT_ERROR_CODES = ('rate_limited', 'quota_exceeded', 'abnormal_call_limited')
+
+
+def classify_upstream_limit_error(text: str) -> str | None:
+    blob = text or ''
+    if re.search(r'短时间内异常调用次数过多|当前请求暂时受限', blob):
+        return 'abnormal_call_limited'
+    if re.search(r'每秒请求频率|QPS.{0,24}超过限制|请求过于频繁', blob, re.I):
+        return 'rate_limited'
+    if re.search(r'账户积分余额不足|积分余额不足|积分已用完|用量已耗尽', blob):
+        return 'quota_exceeded'
+    return None
+
+
 def _quota_error_text(text: str) -> bool:
+    if classify_upstream_limit_error(text):
+        return True
     return bool(re.search(r'HTTP\s*error\s*:\s*[45]\d\d|请求过于频繁|用量已耗尽|积分已用完', text or '', re.I))
+
+
+def _limit_error_fields(text: str) -> dict:
+    code = classify_upstream_limit_error(text)
+    return {'error_code': code} if code else {}
+
+
+def _annotate_explore_coverage(cov: dict, rows: list) -> dict:
+    """Mark explore_field coverage partial when named metrics are missing.
+
+    Shared coverage() only promotes status for empty close (non-cb_daily).
+    explore_field still has to surface dropped 成交金额/换手率 without changing
+    query_data's coverage.status / complete.
+    """
+    empty = list(cov.get('empty_requested_fields') or [])
+    extras = [field for field in empty if field not in {'close', 'conversion_value', 'conversion_price', 'outstanding'}]
+    if not rows or not extras:
+        return cov
+    annotated = dict(cov)
+    annotated['status'] = 'partial'
+    note = annotated.get('note') or ''
+    marker = '未返回，不能视为完整取数'
+    if marker not in note:
+        annotated['note'] = (note + ' 请求的 ' + ', '.join(extras) + ' 未返回，不能视为完整取数。').strip()
+    return annotated
+
+
+def _probe_status_for_rows(rows: list, cov: dict, identity_unresolved: bool = False) -> str:
+    if identity_unresolved:
+        return 'identity_conflict'
+    if not rows:
+        return 'empty'
+    if cov.get('empty_requested_fields'):
+        return 'partial'
+    return 'ok'
+
+
+def _explore_aggregate_status(results: list[dict]) -> tuple[str, list[str], list[str], str | None]:
+    ok_providers = [r['provider'] for r in results if r.get('status') == 'ok']
+    partial_providers = [r['provider'] for r in results if r.get('status') == 'partial']
+    limit_codes = [r.get('error_code') for r in results if r.get('error_code') in LIMIT_ERROR_CODES]
+    if ok_providers:
+        return 'success', ok_providers, partial_providers, None
+    if partial_providers:
+        return 'partial', ok_providers, partial_providers, None
+    if limit_codes:
+        unique = list(dict.fromkeys(limit_codes))
+        return 'error', ok_providers, partial_providers, unique[0]
+    return 'no_data', ok_providers, partial_providers, None
 
 
 def _mcp_text_preview(raw) -> str:
@@ -774,11 +843,13 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 provider, tool, req, timeout)
             raw = {'chunks': raws}
             if status == 'quota' and not rows:
-                core.record(provider, False, (text_preview or 'Choice 额度/频控')[:160])
+                err_text = text_preview or 'Choice 额度/频控'
+                core.record(provider, False, err_text[:160])
                 return ({
                     'provider': provider, 'kind': 'mcp', 'status': 'error',
                     'tool': tool['name'], 'available_tools': available_tools[:10],
-                    'error': (text_preview or 'Choice 额度/频控')[:240],
+                    'error': err_text[:240],
+                    **_limit_error_fields(err_text),
                     'elapsed_seconds': round(time.monotonic() - tick, 2),
                 }, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw})
         else:
@@ -800,12 +871,15 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 args, raw, rows, text_preview = None, {'cache_hit': True}, projected, ''
             else:
                 args, raw, rows, units, text_preview = await _invoke_mcp_tool(provider, tool, req, timeout)
-                if not rows and _quota_error_text(text_preview):
-                    core.record(provider, False, text_preview[:160])
+                limit_blob = text_preview or json.dumps(raw, ensure_ascii=False)
+                if not rows and _quota_error_text(limit_blob):
+                    core.record(provider, False, limit_blob[:160])
                     return ({
                         'provider': provider, 'kind': 'mcp', 'status': 'error',
                         'tool': tool['name'], 'available_tools': available_tools[:10],
-                        'error': text_preview[:240], 'elapsed_seconds': round(time.monotonic() - tick, 2),
+                        'error': limit_blob[:240],
+                        **_limit_error_fields(limit_blob),
+                        'elapsed_seconds': round(time.monotonic() - tick, 2),
                     }, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw})
                 if provider == 'choice' and single_sym and rows:
                     _save_choice_cache(tool['name'], req, rows, units)
@@ -830,7 +904,7 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         requested_n = len(req.symbols) if req.symbols else None
         returned_n = desc.get('unique_symbols') or 0
         coverage_info = {
-            **cov,
+            **_annotate_explore_coverage(cov, rows),
             'requested_symbols': requested_n,
             'returned_symbols': returned_n,
             'missing_symbols': missing_symbols,
@@ -849,9 +923,7 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 f'东方财富妙想单次约 {CHOICE_OUTPUT_ROW_BUDGET} 行。全市场请用 symbols 分批'
                 f'（建议每批 {_choice_chunk_size(req)} 只），网关不对未给代码的全市场请求自动拆成上千次调用。'
             )
-        status = 'ok' if rows else 'empty'
-        if index_hints.get('identity_unresolved'):
-            status = 'identity_conflict'
+        status = _probe_status_for_rows(rows, coverage_info, index_hints.get('identity_unresolved'))
         entry = {
             'provider': provider,
             'kind': 'mcp',
@@ -889,7 +961,8 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         return ({
             'provider': provider, 'kind': 'mcp', 'status': 'error',
             'tool': tool['name'], 'available_tools': available_tools[:10],
-            'error': msg, 'elapsed_seconds': round(time.monotonic() - tick, 2),
+            'error': msg, **_limit_error_fields(msg),
+            'elapsed_seconds': round(time.monotonic() - tick, 2),
         }, {'provider': provider, 'tool': tool['name'], 'error': msg})
 
 
@@ -1073,6 +1146,7 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             cov['note'] = fetch_meta.get('note') or cov.get('note')
             if fetch_meta.get('upstream_row_limit'):
                 cov['upstream_row_limit'] = fetch_meta['upstream_row_limit']
+        cov = _annotate_explore_coverage(cov, rows)
         core.record(provider, True)
         summary = _summarize_rows(rows, preview_limit=10)
         csv_path = None
@@ -1080,9 +1154,10 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         if rows:
             csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/explorations' / f'{exp_id}_{provider}.csv', summary['columns'])
         unfiltered = bool(fetch_meta.get('unfiltered_market_dump'))
-        status = 'ok' if rows and not unfiltered else ('truncated' if unfiltered else ('empty' if not rows else 'ok'))
-        if index_hints.get('identity_unresolved'):
-            status = 'identity_conflict'
+        if unfiltered:
+            status = 'truncated'
+        else:
+            status = _probe_status_for_rows(rows, cov, index_hints.get('identity_unresolved'))
         entry = {
             'provider': provider,
             'kind': 'sdk',
@@ -1122,7 +1197,8 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         return ({
             'provider': provider, 'kind': 'sdk', 'status': 'error',
             'tool': top['api_name'], 'sdk_kwargs': kwargs, 'candidate_apis': compact_candidates,
-            'error': msg, 'elapsed_seconds': round(time.monotonic() - tick, 2),
+            'error': msg, **_limit_error_fields(msg),
+            'elapsed_seconds': round(time.monotonic() - tick, 2),
         }, {'provider': provider, 'api_name': top['api_name'], 'kwargs': kwargs, 'error': msg})
 
 
@@ -1164,14 +1240,14 @@ async def explore_field(request: ExploreFieldRequest) -> dict:
             results.append(entry)
             raws.append(raw)
 
-    ok_providers = [r['provider'] for r in results if r.get('status') == 'ok']
+    top_status, ok_providers, partial_providers, error_code = _explore_aggregate_status(results)
     folder = config.ROOT / 'local/explorations'
     folder.mkdir(parents=True, exist_ok=True)
     raw_path = folder / f'{exp_id}.raw.json'
     data_path = folder / f'{exp_id}.json'
     answer = {
         'exploration_id': exp_id,
-        'status': 'success' if ok_providers else 'no_data',
+        'status': top_status,
         'mode': mode,
         'scope': request.scope,
         'request': request.model_dump(),
@@ -1184,6 +1260,10 @@ async def explore_field(request: ExploreFieldRequest) -> dict:
         'raw_path': str(raw_path),
         'next_step': '请横向比对各来源的列名、单位、口径与数值；确认采纳后调用 save_explored_field 一次将一家或多家来源入库。',
     }
+    if partial_providers:
+        answer['partial_providers'] = partial_providers
+    if error_code:
+        answer['error_code'] = error_code
     config.write_json(raw_path, config.redact(raws))
     config.write_json(data_path, config.redact(answer))
     return answer

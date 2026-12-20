@@ -8,6 +8,90 @@ from .market_provider import is_index_symbol
 from .parsing import choice_identity
 
 
+# Canonical names as they appear in explore_field requests. Longest aliases first
+# so 成交金额 wins over 成交额 and 市盈率-TTM wins over 市盈率.
+_EXPLORE_METRICS = [
+    ('成交金额', ('成交金额', '成交额')),
+    ('成交量', ('成交量',)),
+    ('换手率', ('换手率',)),
+    ('开盘价', ('开盘价',)),
+    ('收盘价', ('收盘价',)),
+    ('最高价', ('最高价',)),
+    ('最低价', ('最低价',)),
+    ('前收盘价', ('前收盘价',)),
+    ('涨跌幅', ('涨跌幅',)),
+    ('市盈率', ('市盈率-TTM', '市盈率TTM', 'PE_TTM', 'PE-TTM', '市盈率')),
+    ('市净率', ('市净率', 'PB_LF')),
+    ('市销率', ('市销率-TTM', '市销率TTM', 'PS_TTM', 'PS-TTM', '市销率')),
+    ('股息率', ('股息率',)),
+]
+
+_CLOSE_TOKENS = ('收盘价', '收盘', 'close', 'CLOSE', 'Close', 'value', '值')
+_FIELD_COLUMN_TOKENS = {
+    'close': _CLOSE_TOKENS,
+    '收盘价': _CLOSE_TOKENS,
+    '收盘': _CLOSE_TOKENS,
+    'open': ('开盘价', '开盘', 'open'),
+    '开盘价': ('开盘价', '开盘', 'open'),
+    'high': ('最高价', 'high'),
+    '最高价': ('最高价', 'high'),
+    'low': ('最低价', 'low'),
+    '最低价': ('最低价', 'low'),
+    'volume': ('成交量', 'volume', 'vol'),
+    '成交量': ('成交量', 'volume', 'vol'),
+    'amount': ('成交金额', '成交额', 'amount'),
+    '成交金额': ('成交金额', '成交额', 'amount'),
+    '成交额': ('成交金额', '成交额', 'amount'),
+    'turnover_rate': ('换手率', 'turnover'),
+    '换手率': ('换手率', 'turnover'),
+    'pre_close': ('前收盘价', 'pre_close'),
+    '前收盘价': ('前收盘价', 'pre_close'),
+    'pct_change': ('涨跌幅', 'pct_change'),
+    '涨跌幅': ('涨跌幅',),
+    '市盈率': ('市盈率', 'PE_TTM', 'PE'),
+    '市净率': ('市净率', 'PB'),
+    '市销率': ('市销率', 'PS'),
+    '股息率': ('股息率',),
+}
+_EXACT_COLUMN_TOKENS = {'收盘', 'close', 'CLOSE', 'Close', 'value', '值'}
+_CLOSE_FIELDS = {'close', '收盘价', '收盘'}
+
+
+def requested_explore_fields(text):
+    """Named metrics actually asked for in an explore_field request string."""
+    source = str(text or '')
+    if not source:
+        return []
+    aliases = []
+    for canonical, names in _EXPLORE_METRICS:
+        for name in names:
+            aliases.append((name, canonical))
+    aliases.sort(key=lambda item: -len(item[0]))
+    found = []
+    seen = set()
+    idx = 0
+    while idx < len(source):
+        matched = False
+        for name, canonical in aliases:
+            if not source.startswith(name, idx):
+                continue
+            end = idx + len(name)
+            if name.isascii() and (
+                (idx > 0 and source[idx - 1].isalnum()) or
+                (end < len(source) and source[end].isalnum())
+            ):
+                continue
+            if canonical not in seen:
+                found.append(canonical)
+                seen.add(canonical)
+            idx = end
+            matched = True
+            break
+        if not matched:
+            idx += 1
+    return found
+
+
 def _walk_hints(raw, hints):
     if isinstance(raw, dict):
         extra=raw.get('_coverage_hints')
@@ -140,19 +224,33 @@ def coverage(raw, data, query=None):
     return result
 
 
+def _column_covers_metric(compact, tokens):
+    for token in tokens:
+        if token in _EXACT_COLUMN_TOKENS:
+            if compact == token:
+                return True
+            continue
+        if token and token in compact:
+            return True
+    return False
+
+
 def _row_has_field(row, field):
     if not isinstance(row, dict):
         return False
     if row.get(field) is not None:
         return True
-    if field != 'close':
+    tokens = _FIELD_COLUMN_TOKENS.get(field)
+    close_group = field in _CLOSE_FIELDS
+    if tokens is None and not close_group:
         return False
+    tokens = tokens or _CLOSE_TOKENS
     for key, val in row.items():
         if val in (None, ''):
             continue
         compact=re.sub(r'\s+', '', str(key))
-        if compact in {'收盘', 'close', 'CLOSE', 'Close', 'value', '值'} or '收盘价' in compact:
+        if _column_covers_metric(compact, tokens):
             return True
-        if choice_identity(key):
+        if close_group and choice_identity(key):
             return True
     return False
