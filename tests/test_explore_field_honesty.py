@@ -65,8 +65,31 @@ def home(tmp_path, monkeypatch):
     (tmp_path / '.env').write_text('')
     schemas_dir = tmp_path / 'local/schemas'
     schemas_dir.mkdir(parents=True, exist_ok=True)
+    wind_tools = [
+        {
+            'name': 'get_risk_metrics',
+            'description': 'A股行情与指标查询',
+            'annotations': {'readOnlyHint': True},
+            'inputSchema': {'type': 'object', 'properties': {'question': {'type': 'string'}}, 'required': ['question']},
+        },
+        {
+            'name': 'get_stock_kline',
+            'description': 'K线行情',
+            'annotations': {'readOnlyHint': True},
+            'inputSchema': {
+                'type': 'object',
+                'properties': {
+                    'windcode': {'type': 'string'},
+                    'begin_date': {'type': 'string'},
+                    'end_date': {'type': 'string'},
+                    'period': {'type': 'string'},
+                },
+                'required': ['windcode', 'begin_date', 'end_date'],
+            },
+        },
+    ]
+    config.write_json(schemas_dir / 'wind.json', {'tools': wind_tools})
     for prov, tool_name, param_key in [
-        ('wind', 'get_risk_metrics', 'question'),
         ('ifind', 'get_security_indicators', 'query'),
         ('tdx', 'tdx_indicator_select', 'query'),
         ('choice', 'mx_ashare_finance_data', 'query'),
@@ -331,6 +354,7 @@ def test_wind_row_cap_truncation_keeps_top_level_success(home, monkeypatch):
         providers=['wind'], tool_overrides={'wind': 'get_risk_metrics'},
     )))
     r0 = res['results'][0]
+    assert r0['tool'] == 'get_stock_kline'
     assert res['status'] == 'success'
     assert r0['status'] == 'ok'
     assert r0['truncated'] is True

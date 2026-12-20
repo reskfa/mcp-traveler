@@ -727,7 +727,13 @@ async def query_data(request):
 def fetch_remote(name,p,key,call):
     from .providers import Remote
     tool=next((t for t in cached_tools(name) if t['name']==call.get('tool')),None)
-    if not tool or not runnable(tool):raise ValueError('只能执行当前能力目录中已确认只读的自然语言工具')
     args=call.get('arguments',{})
+    if name=='wind' and call.get('tool')=='get_stock_kline':
+        if not args.get('windcode') or not args.get('begin_date') or not args.get('end_date'):
+            raise ValueError('get_stock_kline 需要 windcode、begin_date、end_date')
+        props=(tool or {}).get('inputSchema',{}).get('properties') or {}
+        if props and set(args)-set(props):raise ValueError('出现未声明参数')
+        return Remote(name,p,key).call('get_stock_kline',args)
+    if not tool or not runnable(tool):raise ValueError('只能执行当前能力目录中已确认只读的自然语言工具')
     if set(args)-set(tool['inputSchema'].get('properties',{})):raise ValueError('出现未声明参数')
     return Remote(name,p,key).call(tool['name'],args)
