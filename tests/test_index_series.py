@@ -63,6 +63,20 @@ def test_normalize_symbol_keeps_csi_and_does_not_rewrite_to_exchange():
     assert mp.coerce_symbol_to_requested('000922.SH', ['000922.CSI']) == '000922.CSI'
     assert mp.coerce_symbol_to_requested('000922.SZ', ['000922.CSI']) == '000922.SZ'
     assert mp.coerce_symbol_to_requested('000922', ['000922.CSI', '000922.SZ']) == '000922.SZ'
+    assert mp.normalize_symbol('700050.TI') == '700050.TI'
+    assert mp.normalize_symbol('700050B.TI') == '700050B.TI'
+    assert mp.normalize_symbol('801813.SI') == '801813.SI'
+    assert mp.normalize_symbol('801813.SWI') == '801813.SWI'
+    assert mp.normalize_symbol('861520.EI') == '861520.EI'
+    assert mp.normalize_symbol('980202.CNI') == '980202.CNI'
+    assert mp.normalize_symbol('700050.TI') != '700050.SH'
+    assert mp.normalize_symbol('700050.TI') != '700050.CSI'
+    assert mp.is_index_symbol('700050.TI')
+    assert mp.is_index_symbol('700050B.TI')
+    assert mp.is_index_symbol('801813.SWI')
+    assert not mp.is_index_symbol('700050.SZ')
+    assert mp.coerce_symbol_to_requested('801813.SI', ['801813.SWI']) == '801813.SI'
+    assert mp.coerce_symbol_to_requested('700050B.TI', ['700050.TI']) == '700050B.TI'
 
 
 def test_normalize_symbol_stock_etf_cb_unchanged():

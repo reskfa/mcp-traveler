@@ -42,16 +42,18 @@ from .market_provider import (
     is_cb_symbol,
     is_etf_symbol,
     is_index_symbol,
+    is_vendor_index_symbol,
     normalize_symbol,
 )
 from .panel import PANEL_DEFAULT_ROUTE
-from .parsing import choice_identity, explode_wide_symbol_columns, normalize_exploration_rows, tables
+from .parsing import choice_identity, explode_wide_symbol_columns, json_objects, normalize_exploration_rows, tables
 from .sdk_catalog import (
     build_akshare_params,
     build_tushare_params,
     load_akshare_catalog,
     load_tushare_catalog,
     search_sdk_candidates,
+    tushare_api_for_index_symbols,
     tushare_override_entry,
 )
 from .tabular import describe_rows, preview_notice, write_csv_and_describe
@@ -118,6 +120,7 @@ CHOICE_MAX_WIDE_SYMBOL_COLUMNS = 11
 CHOICE_MAX_CONCURRENCY = 5
 CHOICE_MAX_ISOLATION_CALLS = 40
 TUSHARE_PROBE_ROW_CAP = 6000
+TUSHARE_UPSTREAM_ROW_CAPS = (3000, 5000, 6000)
 _CN_TZ = timezone(timedelta(hours=8))
 
 
@@ -230,7 +233,7 @@ def _resolve_route(c: dict, req: ExploreFieldRequest) -> list[str]:
 
 
 def _build_mcp_prompt(req: ExploreFieldRequest, provider: str = '') -> str:
-    market = {'stock': 'A股', 'convertible_bond': '可转债', 'etf': 'ETF基金', 'index': '中证指数'}[req.scope]
+    market = {'stock': 'A股', 'convertible_bond': '可转债', 'etf': 'ETF基金', 'index': '指数'}[req.scope]
     mode = _query_mode(req)
     def fmt_sym(s: str) -> str:
         # TDX NLP tools expect 6-digit codes without .SH/.SZ/.BJ suffix.
@@ -254,8 +257,8 @@ def _build_mcp_prompt(req: ExploreFieldRequest, provider: str = '') -> str:
     else:
         when = '最新可用日期或最新报告期'
     suffix_note = (
-        '证券代码必须保留原始后缀（如 000922.CSI、000688.SH、399006.SZ），'
-        '不要把交易所指数改写成股票、也不要把 000xxx.SZ 普通股票当成指数。'
+        '证券代码必须保留原始后缀（如 000922.CSI、000688.SH、399006.SZ、700050.TI、801813.SI），'
+        '不要改写成 SH/SZ/CSI，也不要把 000xxx.SZ 普通股票当成指数。'
         if req.scope == 'index' else ''
     )
     return (
@@ -547,11 +550,17 @@ def _project_row_to_symbol(row: dict, symbol: str) -> dict | None:
         ident = choice_identity(key)
         if ident:
             code = normalize_symbol(ident) or ident
-            if code != want and _code6(code) != _code6(want):
-                continue
+            if code != want:
+                vendor = is_vendor_index_symbol(want) or is_vendor_index_symbol(code)
+                if vendor or _code6(code) != _code6(want):
+                    continue
         keep[key] = val
     codes = _symbols_in_row(keep) or _symbols_in_row(row)
-    if want not in codes and _code6(want) not in {_code6(c) for c in codes}:
+    if want in codes:
+        pass
+    elif is_vendor_index_symbol(want) or any(is_vendor_index_symbol(c) for c in codes):
+        return None
+    elif _code6(want) not in {_code6(c) for c in codes}:
         return None
     if '证券代码' in keep or _symbol_of_row(keep):
         keep['证券代码'] = want
@@ -576,7 +585,11 @@ def classify_upstream_limit_error(text: str) -> str | None:
         return 'abnormal_call_limited'
     if re.search(r'每秒请求频率|QPS.{0,24}超过限制|请求过于频繁', blob, re.I):
         return 'rate_limited'
-    if re.search(r'账户积分余额不足|积分余额不足|积分已用完|用量已耗尽', blob):
+    if re.search(
+        r'账户积分余额不足|积分余额不足|积分已用完|用量已耗尽|'
+        r'单元格限制|量化类型数据超出|已不返回该类型数据',
+        blob,
+    ):
         return 'quota_exceeded'
     return None
 
@@ -585,6 +598,22 @@ def _quota_error_text(text: str) -> bool:
     if classify_upstream_limit_error(text):
         return True
     return bool(re.search(r'HTTP\s*error\s*:\s*[45]\d\d|请求过于频繁|用量已耗尽|积分已用完', text or '', re.I))
+
+
+def _upstream_quota_message(text: str) -> str:
+    """Prefer a vendor message field over a raw JSON dump."""
+    blob = text or ''
+    for obj in json_objects(blob):
+        if not isinstance(obj, dict):
+            continue
+        for key in ('message', 'msg', 'error', 'errmsg'):
+            val = obj.get(key)
+            if isinstance(val, str) and _quota_error_text(val):
+                return val.strip()
+    for line in blob.splitlines():
+        if _quota_error_text(line):
+            return line.strip()[:240]
+    return blob[:240]
 
 
 def _limit_error_fields(text: str) -> dict:
@@ -624,7 +653,10 @@ def _probe_status_for_rows(rows: list, cov: dict, identity_unresolved: bool = Fa
 
 def _explore_aggregate_status(results: list[dict]) -> tuple[str, list[str], list[str], str | None]:
     ok_providers = [r['provider'] for r in results if r.get('status') == 'ok']
-    partial_providers = [r['provider'] for r in results if r.get('status') == 'partial']
+    partial_providers = [
+        r['provider'] for r in results
+        if r.get('status') in {'partial', 'truncated', 'identity_conflict'}
+    ]
     limit_codes = [r.get('error_code') for r in results if r.get('error_code') in LIMIT_ERROR_CODES]
     if ok_providers:
         return 'success', ok_providers, partial_providers, None
@@ -661,6 +693,9 @@ def _missing_symbols(requested: list[str], rows: list[dict]) -> list[str]:
     for s in requested:
         ns = normalize_symbol(s) or s
         if ns in got:
+            continue
+        if is_vendor_index_symbol(ns):
+            missing.append(s)
             continue
         code = _code6(s)
         if code and code in got:
@@ -843,13 +878,13 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 provider, tool, req, timeout)
             raw = {'chunks': raws}
             if status == 'quota' and not rows:
-                err_text = text_preview or 'Choice 额度/频控'
-                core.record(provider, False, err_text[:160])
+                quota_msg = _upstream_quota_message(text_preview) or 'Choice 额度/频控'
+                core.record(provider, False, quota_msg[:160])
                 return ({
                     'provider': provider, 'kind': 'mcp', 'status': 'error',
                     'tool': tool['name'], 'available_tools': available_tools[:10],
-                    'error': err_text[:240],
-                    **_limit_error_fields(err_text),
+                    'error': quota_msg[:240],
+                    **_limit_error_fields(text_preview or quota_msg),
                     'elapsed_seconds': round(time.monotonic() - tick, 2),
                 }, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw})
         else:
@@ -873,11 +908,12 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 args, raw, rows, units, text_preview = await _invoke_mcp_tool(provider, tool, req, timeout)
                 limit_blob = text_preview or json.dumps(raw, ensure_ascii=False)
                 if not rows and _quota_error_text(limit_blob):
-                    core.record(provider, False, limit_blob[:160])
+                    quota_msg = _upstream_quota_message(limit_blob)
+                    core.record(provider, False, quota_msg[:160])
                     return ({
                         'provider': provider, 'kind': 'mcp', 'status': 'error',
                         'tool': tool['name'], 'available_tools': available_tools[:10],
-                        'error': limit_blob[:240],
+                        'error': quota_msg[:240],
                         **_limit_error_fields(limit_blob),
                         'elapsed_seconds': round(time.monotonic() - tick, 2),
                     }, {'provider': provider, 'tool': tool['name'], 'arguments': args, 'raw': raw})
@@ -974,6 +1010,18 @@ def _sdk_row_code(row: dict) -> str | None:
     return None
 
 
+def _tushare_market_row_cap(rows: list[dict], kwargs: dict) -> int | None:
+    """Exact/page-cap size on a market-wide Tushare call (no ts_code / index_code)."""
+    if kwargs.get('ts_code') or kwargs.get('index_code'):
+        return None
+    n = len(rows)
+    if n >= TUSHARE_PROBE_ROW_CAP:
+        return TUSHARE_PROBE_ROW_CAP
+    if n in TUSHARE_UPSTREAM_ROW_CAPS:
+        return n
+    return None
+
+
 def _sdk_looks_unfiltered(req: ExploreFieldRequest, rows: list[dict], kwargs: dict) -> bool:
     wanted = [normalize_symbol(s) or s for s in (req.symbols or ([req.symbol] if req.symbol else []))]
     if not wanted or not rows:
@@ -1066,11 +1114,33 @@ async def _sdk_fetch_rows(provider: str, top: dict, req: ExploreFieldRequest, kw
         })
     elif _sdk_date_incomplete(req, rows) and wanted:
         meta.update({'truncated': True, 'note': '返回日期未覆盖请求区间，结果不完整。'})
+    if provider == 'tushare' and not wanted:
+        cap = _tushare_market_row_cap(rows, kwargs)
+        if cap:
+            meta.update({
+                'truncated': True,
+                'upstream_row_limit': cap,
+                'note': (
+                    f'上游 {top["api_name"]} 单次约 {cap} 行上限，'
+                    '全市场区间查询结果不完整，不能当作完整样本。'
+                ),
+            })
     if wanted and rows and not meta.get('unfiltered_market_dump'):
         filtered = _filter_sdk_rows_to_symbols(req, rows)
         if filtered:
             rows = filtered
     return rows, kwargs, meta
+
+
+def _force_tushare_candidate(api_name: str, candidates: list[dict]) -> list[dict]:
+    forced = tushare_override_entry(api_name)
+    catalog_hit = next((c for c in load_tushare_catalog() if c['api_name'] == api_name), None)
+    if catalog_hit:
+        if catalog_hit.get('fields') and not forced.get('fields'):
+            forced = {**forced, 'fields': catalog_hit['fields']}
+        if catalog_hit.get('title'):
+            forced['title'] = catalog_hit['title']
+    return [forced, *[c for c in candidates if c['api_name'] != api_name]]
 
 
 async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, timeout: int, exp_id: str) -> tuple[dict, dict]:
@@ -1079,14 +1149,7 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
     candidates = search_sdk_candidates(provider, req.request, scope=req.scope or 'stock', limit=5)
     if override:
         if provider == 'tushare':
-            forced = tushare_override_entry(override)
-            catalog_hit = next((c for c in load_tushare_catalog() if c['api_name'] == override), None)
-            if catalog_hit:
-                if catalog_hit.get('fields') and not forced.get('fields'):
-                    forced = {**forced, 'fields': catalog_hit['fields']}
-                if catalog_hit.get('title'):
-                    forced['title'] = catalog_hit['title']
-            candidates = [forced, *[c for c in candidates if c['api_name'] != override]]
+            candidates = _force_tushare_candidate(override, candidates)
         else:
             catalog_all = load_akshare_catalog()
             forced = next((c for c in catalog_all if c['api_name'] == override), None)
@@ -1094,6 +1157,12 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 candidates = [{**forced, 'score': 999.0}, *[c for c in candidates if c['api_name'] != override]]
             else:
                 candidates = [{'api_name': override, 'title': override, 'params': ['symbol', 'start_date', 'end_date'], 'fields': [], 'score': 999.0}, *candidates]
+    elif provider == 'tushare':
+        preferred = tushare_api_for_index_symbols(
+            [req.symbol] if req.symbol else list(req.symbols or [])
+        )
+        if preferred:
+            candidates = _force_tushare_candidate(preferred, candidates)
     compact_candidates = [
         {
             'api_name': c['api_name'],
@@ -1154,7 +1223,8 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         if rows:
             csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/explorations' / f'{exp_id}_{provider}.csv', summary['columns'])
         unfiltered = bool(fetch_meta.get('unfiltered_market_dump'))
-        if unfiltered:
+        row_cap = bool(fetch_meta.get('upstream_row_limit'))
+        if unfiltered or row_cap:
             status = 'truncated'
         else:
             status = _probe_status_for_rows(rows, cov, index_hints.get('identity_unresolved'))
@@ -1186,7 +1256,7 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
             entry['note'] = (
                 f'{provider} {top["api_name"]} 返回 0 行（status=empty），不视为成功取数。'
             )
-        elif unfiltered:
+        elif unfiltered or row_cap:
             entry['note'] = fetch_meta.get('note') or (
                 f'{provider} {top["api_name"]} 未按请求的 symbols 过滤且疑似触达单次行数上限，不能当作本次请求的成功结果。'
             )

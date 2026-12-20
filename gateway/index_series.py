@@ -4,7 +4,14 @@ from __future__ import annotations
 import re
 from datetime import date
 
-from .market_provider import IDENTITY_COLUMNS, coerce_symbol_to_requested, is_index_symbol, normalize_symbol
+from .market_provider import (
+    IDENTITY_COLUMNS,
+    VENDOR_INDEX_SUFFIXES,
+    coerce_symbol_to_requested,
+    is_index_symbol,
+    is_vendor_index_symbol,
+    normalize_symbol,
+)
 from .parsing import norm_date, number
 
 NAME_COLUMNS = (
@@ -38,7 +45,8 @@ def row_identity_symbols(row, requested=None):
         if raw in (None, ''):
             continue
         text = str(raw).strip().upper()
-        if re.search(r'\d{6}\.(CSI|SH|SZ|BJ|XSHG|XSHE|XBSE)\b', text) or re.search(r'(SH|SZ|BJ)\d{6}', text):
+        if (re.search(r'\d{6}[A-Z]?\.(CSI|SH|SZ|BJ|XSHG|XSHE|XBSE|SWI|CNI|TI|SI|EI)\b', text)
+                or re.search(r'(SH|SZ|BJ)\d{6}', text)):
             symbol = coerce_symbol_to_requested(raw, wanted) if wanted else normalize_symbol(raw)
             if symbol:
                 explicit.append(symbol)
@@ -70,10 +78,17 @@ def identities_in_rows(rows, requested=None):
 
 
 def index_vendor_aliases(symbol):
-    """CSI indexes are often listed as SH000922 / 000922.SH; that is not 000922.SZ."""
+    """CSI indexes are often listed as SH000922 / 000922.SH; that is not 000922.SZ.
+
+    Tonghuashun/Shenwan/East Money/CNI suffixes are identities, not CSI/SH aliases.
+    801813.SI is not 801813.SWI; 700050.TI is not 700050B.TI.
+    """
     req = normalize_symbol(symbol) or str(symbol or '').strip().upper()
     if not is_index_symbol(req):
         return {req} if req else set()
+    suffix = req.rsplit('.', 1)[-1]
+    if suffix in VENDOR_INDEX_SUFFIXES or is_vendor_index_symbol(req):
+        return {req}
     code = req.split('.')[0]
     aliases = {req, f'{code}.CSI'}
     if code.startswith('399'):

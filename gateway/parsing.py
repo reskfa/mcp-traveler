@@ -95,7 +95,7 @@ def markdown_rows(text):
     return result
 
 def choice_identity(text):
-    m=re.search(r'(\d{6}\.(?:SH|SZ|BJ|CSI))',str(text or ''),re.I)
+    m=re.search(r'(\d{6}[A-Z]?\.(?:SWI|CNI|CSI|SH|SZ|BJ|TI|SI|EI))',str(text or ''),re.I)
     return m.group(1).upper() if m else None
 
 def choice_date(header):
