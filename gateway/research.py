@@ -30,7 +30,13 @@ from pydantic import BaseModel, Field, model_validator
 
 from . import config, core
 from .generic_data import cached_tools, ensure_tools
-from .market_provider import normalize_symbol
+from .market_provider import (
+    VENDOR_INDEX_BODY_RE,
+    VENDOR_INDEX_SUFFIX_ALT,
+    is_index_symbol,
+    is_vendor_index_symbol,
+    normalize_symbol,
+)
 from .parsing import tables
 from .tabular import preview_notice, preview_rows_within_budget, write_csv_and_describe
 
@@ -118,6 +124,34 @@ _MUTATING_TOOL_RE = re.compile(
 _VALID_TOOL_NAME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9_.:-]{0,99}$')
 _TDX_UI_NOISE_RE = re.compile(r'\[MCP App候选元数据\].*$', re.S)
 _SYMBOL_IN_TEXT_RE = re.compile(r'\b(\d{6}\.(?:SH|SZ|BJ|OF|CSI))\b', re.I)
+_WIND_INDEX_CODE_RE = re.compile(r'^\d{6,8}\.WI$')
+_EXPLICIT_CODE_RE = re.compile(
+    r'(?i)(?<![A-Z0-9])('
+    r'\d{6,8}\.WI|'
+    r'\d{6}\.(?:CSI|SH|SZ|BJ|OF)|'
+    rf'{VENDOR_INDEX_BODY_RE}\.(?:{VENDOR_INDEX_SUFFIX_ALT})'
+    r')(?![A-Z0-9])'
+)
+_INDEX_NAME_RE = re.compile(
+    r'万得微盘股(?:指数)?|微盘股指数|中证(?:全指|红利|\d+)|'
+    r'沪深300|上证50|上证指数|上证综指|深证成指|创业板指|科创50|科创板50|国证\d+|恒生指数'
+)
+_STOCK_CONTEXT_RE = re.compile(r'成分股|个股|(?<![A-Z])A股|股票|上市公司')
+_NAME_CODE_RE = re.compile(
+    r'([\u4e00-\u9fffA-Za-z0-9]{2,30})\s*[(（](\d{6,8}\.[A-Za-z]+)[)）]'
+)
+_DATE_RANGE_RE = re.compile(r'(\d{4}-\d{2}-\d{2})\s*至\s*(\d{4}-\d{2}-\d{2})')
+_ISO_DATE_RE = re.compile(r'\d{4}-\d{2}-\d{2}')
+_PERCENTILE_RE = re.compile(r'百分位|分位数')
+_METRIC_NAME_RE = re.compile(r'市盈率|市净率|市销率|股息率|\bPE\b|\bPB\b|\bPS\b', re.I)
+_FUND_CLASS_HEADER_RE = re.compile(r'基金(?:类型|分类|类别|品种)')
+_COMPUTED_DATA_TOOL_RE = re.compile(
+    r'mx_(?:ashare|index_block|comprehensive|bond|fund|hk|us)_finance_data|'
+    r'get_financial_data|general_query_data|get_security_indicators|'
+    r'tdx_indicator_select|get_index_fundamentals|get_stock_fundamentals'
+)
+_EMPTY_VENDOR_PHRASES = frozenset({'没找到数据', '查询结果为空'})
+_NULLISH_VALUES = frozenset({'', 'null', 'none', 'nan', 'n/a', 'na', '-', '--', '—', '无'})
 
 _NARRATIVE_TOPICS = {'market_narratives', 'narratives', '市场叙事', '市场主线', '主线', '叙事'}
 _ASSET_TOPICS = {'asset_performance', 'assets', '大类资产', '资产表现', '宏观复盘', '大类资产复盘'}
@@ -171,7 +205,7 @@ def _norm_symbol_loose(raw: str | None) -> str | None:
     if not raw:
         return None
     s = str(raw).strip().upper()
-    if re.fullmatch(r'\d{6}\.(?:SH|SZ|BJ|OF|CSI)', s):
+    if re.fullmatch(r'\d{6,8}\.WI', s) or re.fullmatch(r'\d{6}\.(?:SH|SZ|BJ|OF|CSI)', s):
         return s
     norm = normalize_symbol(s)
     if norm:
@@ -273,6 +307,10 @@ def _render_readable_text(provider: str, tool: str, text: str, parsed: Any) -> s
                 return _format_news_list(inner_parsed)
             return inner.strip()
         if isinstance(inner, dict):
+            if isinstance(inner.get('answer'), str):
+                return inner['answer'].strip()
+            if isinstance(inner.get('正文'), str) and str(inner.get('正文')).strip():
+                return str(inner['正文']).strip()
             if isinstance(inner.get('answer'), dict):
                 parts = [str(v) for v in inner['answer'].values() if v]
                 return '\n\n'.join(parts)
@@ -359,11 +397,69 @@ def _preview_text(text: str, limit: int = MAX_PREVIEW_CHARS) -> tuple[str, bool]
     return s[:limit].rstrip() + '\n...（已截断，完整内容请读取本地文件）', True
 
 
+def _is_exact_empty_phrase(value: Any) -> bool:
+    return isinstance(value, str) and value.strip() in _EMPTY_VENDOR_PHRASES
+
+
+def _json_textual_payloads(parsed: Any) -> list[str]:
+    """Whole-payload strings from JSON wrappers: top-level or data.answer / data.正文."""
+    out: list[str] = []
+    if not isinstance(parsed, dict):
+        return out
+    for key in ('answer', '正文'):
+        val = parsed.get(key)
+        if isinstance(val, str):
+            out.append(val)
+    data = parsed.get('data')
+    if isinstance(data, str):
+        out.append(data)
+        inner = _try_parse_json(data)
+        if inner is not None:
+            out.extend(_json_textual_payloads(inner))
+    elif isinstance(data, dict):
+        for key in ('answer', '正文'):
+            val = data.get(key)
+            if isinstance(val, str):
+                out.append(val)
+    return out
+
+
+def _has_nonempty_data_payload(parsed: Any) -> bool:
+    """True when JSON still carries a table/list besides an empty answer phrase."""
+    if isinstance(parsed, list):
+        return bool(parsed)
+    if not isinstance(parsed, dict):
+        return False
+    data = parsed.get('data')
+    if isinstance(data, list) and data:
+        return True
+    if isinstance(data, dict):
+        for key in ('items', 'rows', 'result', 'records', 'list'):
+            val = data.get(key)
+            if isinstance(val, list) and val:
+                return True
+        for key in ('content', '正文', 'text'):
+            val = data.get(key)
+            if isinstance(val, str) and val.strip() and not _is_exact_empty_phrase(val):
+                return True
+        answer = data.get('answer')
+        if isinstance(answer, dict) and any(
+            str(v).strip() and not _is_exact_empty_phrase(str(v)) for v in answer.values()
+        ):
+            return True
+    return False
+
+
 def _is_empty_vendor_text(text: str, parsed: Any) -> bool:
     s = (text or '').strip()
     if not s or s in ('{}', '[]', 'null'):
         return True
+    if _is_exact_empty_phrase(s):
+        return True
     if '暂无该品种的资讯数据' in s or '未找到相关' in s:
+        return True
+    payloads = _json_textual_payloads(parsed)
+    if any(_is_exact_empty_phrase(p) for p in payloads) and not _has_nonempty_data_payload(parsed):
         return True
     if isinstance(parsed, dict):
         if 'data' in parsed and parsed.get('data') in ([], {}, None, '') and not parsed.get('content'):
@@ -375,6 +471,413 @@ def _is_empty_vendor_text(text: str, parsed: Any) -> bool:
     if isinstance(parsed, list) and not parsed:
         return True
     return False
+
+
+def _is_index_code(code: str | None) -> bool:
+    s = str(code or '').strip().upper()
+    if not s:
+        return False
+    if _WIND_INDEX_CODE_RE.fullmatch(s):
+        return True
+    return bool(is_index_symbol(s) or is_vendor_index_symbol(s))
+
+
+def _is_equity_code(code: str | None) -> bool:
+    s = str(code or '').strip().upper()
+    return bool(re.fullmatch(r'\d{6}\.(?:SH|SZ|BJ)', s)) and not is_index_symbol(s)
+
+
+def _explicit_codes_in_text(text: str | None) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _EXPLICIT_CODE_RE.finditer(str(text or '')):
+        code = match.group(1).upper()
+        if code not in seen:
+            seen.add(code)
+            found.append(code)
+    return found
+
+
+def _is_explicit_index_query(question: str | None, symbol: str | None) -> bool:
+    """True when the asker named an index code/suffix or a specific index, not a stock."""
+    if _is_index_code(symbol):
+        return True
+    q = question or ''
+    codes = _explicit_codes_in_text(q)
+    if any(_is_index_code(c) for c in codes):
+        return True
+    if _is_equity_code(symbol):
+        return False
+    if codes and not any(_is_index_code(c) for c in codes):
+        return False
+    if _INDEX_NAME_RE.search(q) and not _STOCK_CONTEXT_RE.search(q):
+        return True
+    return False
+
+
+def _is_nullish(value: Any) -> bool:
+    if value is None:
+        return True
+    s = str(value).strip()
+    return not s or s.casefold() in _NULLISH_VALUES
+
+
+def _code_mentioned(text: str, code: str) -> bool:
+    if not text or not code:
+        return False
+    upper = text.upper()
+    wanted = code.upper()
+    if wanted in upper:
+        return True
+    body = wanted.split('.')[0]
+    return bool(re.search(rf'(?<![A-Z0-9]){re.escape(body)}(?![A-Z0-9])', upper))
+
+
+def _requested_codes(question: str | None, symbol: str | None, arguments: dict[str, Any] | None = None) -> list[str]:
+    parts = [question or '', symbol or '']
+    if arguments:
+        for key in ('query', 'question', 'message', 'windCode', 'windcode', 'symbol'):
+            val = arguments.get(key)
+            if val:
+                parts.append(str(val))
+    codes = _explicit_codes_in_text(' '.join(parts))
+    if symbol:
+        s = str(symbol).strip().upper()
+        if s and s not in codes:
+            codes.insert(0, s)
+    return list(dict.fromkeys(codes))
+
+
+def _object_mismatch_note(request_codes: list[str], text: str, question: str | None) -> dict[str, Any] | None:
+    wanted = [c for c in request_codes if _is_index_code(c) or _EXPLICIT_CODE_RE.fullmatch(c)]
+    if not wanted or any(_code_mentioned(text, c) for c in wanted):
+        return None
+    wanted_set = {c.upper() for c in wanted}
+    wanted_bodies = {c.split('.')[0] for c in wanted_set}
+    pairs = [
+        (name.strip(), code.upper())
+        for name, code in _NAME_CODE_RE.findall(text or '')
+        if code.upper() not in wanted_set and code.split('.')[0].upper() not in wanted_bodies
+    ]
+    other_codes = _explicit_codes_in_text(text)
+    other_codes = [
+        c for c in other_codes
+        if c.upper() not in wanted_set and c.split('.')[0] not in wanted_bodies
+    ]
+    requested_names = {m.group(0) for m in _INDEX_NAME_RE.finditer(question or '')}
+    pair_names = {n for n, _ in pairs}
+    other_names = [n for n, _ in pairs]
+    for match in _INDEX_NAME_RE.finditer(text or ''):
+        name = match.group(0)
+        if name not in requested_names and name not in pair_names and name not in other_names:
+            other_names.append(name)
+    if not other_codes and not other_names:
+        return None
+    if pairs:
+        actual = '、'.join(f'{name}（{code}）' for name, code in pairs)
+    else:
+        bits = []
+        if other_names:
+            bits.append('、'.join(other_names))
+        if other_codes:
+            bits.append('、'.join(other_codes))
+        actual = '、'.join(bits)
+    req_s = '、'.join(wanted)
+    return {
+        'requested': wanted,
+        'returned_codes': other_codes,
+        'returned_names': other_names,
+        'note': f'对象不一致：请求代码 {req_s} 未出现在返回中，实际返回 {actual}。',
+    }
+
+
+def _iter_choice_blocks(parsed: Any) -> list[dict[str, Any]]:
+    if isinstance(parsed, dict) and isinstance(parsed.get('data'), list):
+        return [blk for blk in parsed['data'] if isinstance(blk, dict)]
+    return []
+
+
+def _markdown_tables(text: str) -> list[tuple[list[str], list[list[str]]]]:
+    lines = [ln.strip() for ln in (text or '').splitlines()]
+    tables: list[tuple[list[str], list[list[str]]]] = []
+    i = 0
+    while i + 1 < len(lines):
+        if lines[i].startswith('|') and re.fullmatch(r'\|?[\s:\-|]+\|?', lines[i + 1] or ''):
+            headers = [h.strip() for h in lines[i].strip('|').split('|')]
+            rows: list[list[str]] = []
+            j = i + 2
+            while j < len(lines) and lines[j].startswith('|'):
+                rows.append([v.strip() for v in lines[j].strip('|').split('|')])
+                j += 1
+            if headers and rows:
+                tables.append((headers, rows))
+            i = j
+            continue
+        i += 1
+    return tables
+
+
+def _iter_table_blocks(parsed: Any, text: str) -> list[tuple[list[str], list[list[Any]]]]:
+    out: list[tuple[list[str], list[list[Any]]]] = []
+    for blk in _iter_choice_blocks(parsed):
+        cols = [str(c) for c in (blk.get('columns') or [])]
+        items = blk.get('items') or blk.get('rows') or []
+        if cols and isinstance(items, list) and items:
+            rows = [list(row) if isinstance(row, list) else [row] for row in items]
+            out.append((cols, rows))
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get('columnNames'), list) and isinstance(parsed.get('rows'), list):
+            out.append(([str(c) for c in parsed['columnNames']], list(parsed['rows'])))
+        data = parsed.get('data')
+        if isinstance(data, dict) and isinstance(data.get('data'), list):
+            for blk in data['data']:
+                if not isinstance(blk, dict) or not isinstance(blk.get('columns'), list):
+                    continue
+                cols = [str(c.get('name') if isinstance(c, dict) else c) for c in blk['columns']]
+                rows = blk.get('rows') or blk.get('items') or []
+                if cols and isinstance(rows, list) and rows:
+                    out.append((cols, [list(r) if isinstance(r, list) else [r] for r in rows]))
+    for headers, rows in _markdown_tables(text):
+        out.append((headers, rows))
+    return out
+
+
+def _percentile_windows_from_blocks(blocks: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
+    windows: list[dict[str, Any]] = []
+    for blk in blocks:
+        cols = [str(c) for c in (blk.get('columns') or [])]
+        items = blk.get('items') or []
+        range_cols = [m.group(0) for c in cols if (m := _DATE_RANGE_RE.search(c))]
+        if not range_cols:
+            continue
+        for row in items:
+            if not isinstance(row, list):
+                continue
+            metric = next((str(cell).strip() for cell in row if _PERCENTILE_RE.search(str(cell))), None)
+            if metric is None:
+                metric = next((c for c in cols if _PERCENTILE_RE.search(c)), None)
+            if metric is None:
+                continue
+            for window in range_cols:
+                windows.append({'metric': metric, 'window': window})
+    if not windows:
+        for match in _DATE_RANGE_RE.finditer(text or ''):
+            start = max(0, match.start() - 80)
+            end = min(len(text or ''), match.end() + 80)
+            ctx = (text or '')[start:end]
+            if not _PERCENTILE_RE.search(ctx):
+                continue
+            metric_m = re.search(r'[^\s|]{0,20}(?:百分位|分位数)[^\s|]{0,20}', ctx)
+            windows.append({
+                'metric': metric_m.group(0).strip() if metric_m else '百分位',
+                'window': match.group(0),
+            })
+    has_sample = bool(re.search(r'样本数|样本量|观测数|N\s*[=＝]', text or ''))
+    has_algo = bool(re.search(r'算法|计算方法', text or ''))
+    uniq: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in windows:
+        key = (item['metric'], item['window'])
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append({
+            'metric': item['metric'],
+            'window': item['window'],
+            'sample_size': '见上游原文' if has_sample else '未提供',
+            'algorithm': '见上游原文' if has_algo else '未提供',
+        })
+    return uniq
+
+
+def _unrelated_fund_tables(
+    blocks: list[dict[str, Any]], question: str | None, symbol: str | None,
+) -> list[dict[str, Any]]:
+    blob = f'{question or ""} {symbol or ""}'
+    if re.search(r'基金|ETF', blob, re.I):
+        return []
+    if len(blocks) < 2:
+        return []
+    out: list[dict[str, Any]] = []
+    for blk in blocks:
+        cols = [str(c) for c in (blk.get('columns') or [])]
+        sheet = str(blk.get('sheetName') or '')
+        header_blob = ' '.join(cols) + ' ' + sheet
+        if not _FUND_CLASS_HEADER_RE.search(header_blob):
+            continue
+        out.append({
+            'kind': 'fund_classification',
+            'sheet_name': sheet or None,
+            'note': '检测到与请求无关的基金分类汇总（上游夹带），原文已保留，未删除。',
+        })
+    return out
+
+
+def _metric_family(name: str) -> str | None:
+    s = str(name or '')
+    if re.search(r'市盈率|\bPE\b', s, re.I):
+        return 'pe'
+    if re.search(r'市净率|\bPB\b', s, re.I):
+        return 'pb'
+    if re.search(r'市销率|\bPS\b', s, re.I):
+        return 'ps'
+    if re.search(r'股息率|dividend', s, re.I):
+        return 'dv'
+    stripped = s.strip()
+    return stripped or None
+
+
+def _dates_from_args(arguments: dict[str, Any] | None, question: str | None) -> list[str]:
+    parts = [question or '']
+    if arguments:
+        for key, val in arguments.items():
+            if val is None:
+                continue
+            if re.search(r'date|Date', str(key)) or isinstance(val, str):
+                parts.append(str(val))
+    return list(dict.fromkeys(_ISO_DATE_RE.findall(' '.join(parts))))
+
+
+def _percentile_mismatch_notes(
+    parsed: Any,
+    text: str,
+    arguments: dict[str, Any] | None,
+    question: str | None,
+) -> list[dict[str, Any]]:
+    current: list[dict[str, Any]] = []
+    percentiles: list[dict[str, Any]] = []
+    request_dates = _dates_from_args(arguments, question)
+    for headers, rows in _iter_table_blocks(parsed, text):
+        pct_in_headers = any(_PERCENTILE_RE.search(h) for h in headers)
+        date_col = next((i for i, h in enumerate(headers) if h in ('日期', 'date', '交易日期', '数据日期')), None)
+        header_date = None
+        for header in headers:
+            if _DATE_RANGE_RE.search(header):
+                continue
+            match = _ISO_DATE_RE.search(header)
+            if match:
+                header_date = match.group(0)
+                break
+        wide_metric_headers = [
+            (i, h) for i, h in enumerate(headers) if _METRIC_NAME_RE.search(h) and not _PERCENTILE_RE.search(h)
+        ]
+        for row in rows:
+            if not isinstance(row, list) or not row:
+                continue
+            row_s = ' '.join(str(c) for c in row)
+            row_date = None
+            if date_col is not None and date_col < len(row):
+                match = _ISO_DATE_RE.search(str(row[date_col]))
+                if match:
+                    row_date = match.group(0)
+            if not row_date:
+                found = _ISO_DATE_RE.findall(row_s)
+                if found:
+                    row_date = found[0]
+            if pct_in_headers or _PERCENTILE_RE.search(row_s):
+                metric = next((str(c).strip() for c in row if _PERCENTILE_RE.search(str(c))), None)
+                if metric is None:
+                    metric = next((h for h in headers if _PERCENTILE_RE.search(h)), '分位')
+                percentiles.append({'name': metric, 'date': row_date})
+                continue
+            name = str(row[0]).strip()
+            if _METRIC_NAME_RE.search(name) and not _PERCENTILE_RE.search(name):
+                value = row[1] if len(row) > 1 else None
+                current.append({'name': name, 'value': value, 'date': header_date or row_date})
+            for idx, header in wide_metric_headers:
+                if idx < len(row):
+                    current.append({'name': header, 'value': row[idx], 'date': header_date or row_date})
+    empty_currents = [m for m in current if _is_nullish(m.get('value'))]
+    if not empty_currents or not percentiles:
+        return []
+    notes: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for metric in empty_currents:
+        current_date = metric.get('date') or (request_dates[-1] if request_dates else None)
+        for row in percentiles:
+            pdate = row.get('date')
+            different_date = bool(pdate and current_date and pdate != current_date)
+            different_metric = (
+                _metric_family(metric['name']) != _metric_family(row['name'])
+                if _metric_family(row['name']) and _metric_family(metric['name'])
+                else False
+            )
+            if not different_date and not different_metric:
+                continue
+            key = (metric['name'], str(pdate or ''), row['name'])
+            if key in seen:
+                continue
+            seen.add(key)
+            notes.append({
+                'current_metric': metric['name'],
+                'current_value': metric.get('value'),
+                'current_date': current_date,
+                'percentile_metric': row['name'],
+                'percentile_date': pdate,
+                'note': (
+                    f'当前{metric["name"]}为空，附带分位不是该请求日该指标的分位'
+                    f'（分位行日期 {pdate or "未标注"}，指标 {row["name"]}）。'
+                ),
+            })
+    return notes
+
+
+def _annotate_payload(
+    *,
+    tool: str,
+    raw_text: str,
+    parsed: Any,
+    readable: str,
+    question: str | None = None,
+    symbol: str | None = None,
+    arguments: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    notes: list[str] = []
+    blob = '\n'.join(part for part in (readable, raw_text) if part)
+    computed = bool(_COMPUTED_DATA_TOOL_RE.search(tool or ''))
+    if computed:
+        mismatch = _object_mismatch_note(_requested_codes(question, symbol, arguments), blob, question)
+        if mismatch:
+            extra['object_mismatch'] = mismatch
+            notes.append(mismatch['note'])
+    blocks = _iter_choice_blocks(parsed)
+    windows = _percentile_windows_from_blocks(blocks, blob)
+    if windows:
+        extra['percentile_windows'] = windows
+        for item in windows:
+            notes.append(
+                f'{item["metric"]}的窗口为 {item["window"]}；'
+                f'样本数{item["sample_size"]}，算法{item["algorithm"]}。'
+            )
+    funds = _unrelated_fund_tables(blocks, question, symbol)
+    if funds:
+        extra['unrelated_content'] = funds
+        for item in funds:
+            notes.append(item['note'])
+    if computed:
+        mismatches = _percentile_mismatch_notes(parsed, blob, arguments, question)
+        if mismatches:
+            extra['percentile_mismatch'] = mismatches
+            for item in mismatches:
+                notes.append(item['note'])
+    if notes:
+        extra['notes'] = notes
+    return extra
+
+
+def _merge_annotation_fields(target: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
+    for key in ('notes', 'object_mismatch', 'percentile_windows', 'unrelated_content', 'percentile_mismatch'):
+        if extra.get(key):
+            target[key] = extra[key]
+    return target
+
+
+def _preview_with_notes(text: str, notes: list[str] | None, limit: int) -> tuple[str, bool]:
+    body = text or ''
+    if notes:
+        body = '\n'.join(f'【标注】{n}' for n in notes) + ('\n\n' + body if body else '')
+    return _preview_text(body, limit)
 
 
 async def _call_native(provider: str, tool_name: str, arguments: dict[str, Any], timeout: float) -> Any:
@@ -635,6 +1138,11 @@ def _plan_fallback_qa(req: AskResearchRequest, providers: list[str]) -> list[dic
             'general': ('mx_comprehensive_finance_data', 'computed_query'),
         }
         ctool, ckind = choice_map[intent]
+        if (
+            ctool in ('mx_ashare_finance_data', 'mx_comprehensive_finance_data')
+            and _is_explicit_index_query(q, req.symbol)
+        ):
+            ctool = 'mx_index_block_finance_data'
         cargs: dict[str, Any] = {'query': q_with_sym}
         if ctool in ('mx_finance_search_news', 'mx_finance_search_notice'):
             cargs['size'] = 5
@@ -667,17 +1175,28 @@ def _plan_fallback_qa(req: AskResearchRequest, providers: list[str]) -> list[dic
         elif intent in ('news', 'authoritative_news'):
             tasks.append({'provider': 'tdx', 'module': 'tdx_news', 'tool': 'wenda_news_query', 'arguments': {'query': q_with_sym, 'bdate': sd, 'edate': ed, 'top_k': 5}, 'evidence_kind': 'document_snippet', 'wind_tools': False})
         elif intent not in ('macro',):
-            rang = {'fund': 'JJ', 'hk': 'HK-GP'}.get(intent, 'AG')
+            if intent == 'fund':
+                rang = 'JJ'
+            elif intent == 'hk':
+                rang = 'HK-GP'
+            elif _is_explicit_index_query(q, req.symbol):
+                rang = 'ZS'
+            else:
+                rang = 'AG'
             tasks.append({'provider': 'tdx', 'module': 'tdx_qa', 'tool': 'tdx_indicator_select', 'arguments': {'message': q_with_sym, 'rang': rang}, 'evidence_kind': 'computed_query', 'wind_tools': False})
 
     return tasks
 
 
-async def _run_research_task(c: dict[str, Any], task: dict[str, Any], timeout: float) -> tuple[dict[str, Any], dict[str, Any]]:
+async def _run_research_task(
+    c: dict[str, Any], task: dict[str, Any], timeout: float, req: AskResearchRequest | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     provider = task['provider']
     tool = task['tool']
     module = task['module']
     evidence_kind = task['evidence_kind']
+    question = req.question if req else None
+    symbol = req.symbol if req else None
     ok, reason = _provider_available(c, provider, require_wind_tools=bool(task.get('wind_tools')))
     if not ok:
         meta = {
@@ -693,17 +1212,23 @@ async def _run_research_task(c: dict[str, Any], task: dict[str, Any], timeout: f
         elapsed = round(time.monotonic() - tick, 2)
         raw_text = _extract_raw_text(raw)
         parsed = _try_parse_json(raw_text)
+        readable = _render_readable_text(provider, tool, raw_text, parsed)
         if _is_empty_vendor_text(raw_text, parsed):
+            shown = (readable or '').strip() or raw_text
+            preview, truncated = _preview_text(shown, MAX_PREVIEW_CHARS)
             core.record(provider, True)
             meta = {
                 'provider': provider, 'module': module, 'tool': tool,
                 'evidence_kind': evidence_kind, 'status': 'empty',
-                'elapsed_seconds': elapsed, 'full_chars': len(raw_text),
-                'truncated': False, 'preview': '',
+                'elapsed_seconds': elapsed, 'full_chars': len(shown),
+                'truncated': truncated, 'preview': preview,
             }
-            return meta, {**meta, 'full_text': raw_text}
-        readable = _render_readable_text(provider, tool, raw_text, parsed)
-        preview, truncated = _preview_text(readable, MAX_PREVIEW_CHARS)
+            return meta, {**meta, 'full_text': shown, 'raw_text': raw_text}
+        extra = _annotate_payload(
+            tool=tool, raw_text=raw_text, parsed=parsed, readable=readable,
+            question=question, symbol=symbol, arguments=task.get('arguments'),
+        )
+        preview, truncated = _preview_with_notes(readable, extra.get('notes'), MAX_PREVIEW_CHARS)
         core.record(provider, True)
         meta = {
             'provider': provider, 'module': module, 'tool': tool,
@@ -711,6 +1236,7 @@ async def _run_research_task(c: dict[str, Any], task: dict[str, Any], timeout: f
             'elapsed_seconds': elapsed, 'full_chars': len(readable),
             'truncated': truncated, 'preview': preview,
         }
+        _merge_annotation_fields(meta, extra)
         return meta, {**meta, 'full_text': readable, 'raw_text': raw_text}
     except Exception as exc:
         elapsed = round(time.monotonic() - tick, 2)
@@ -742,8 +1268,15 @@ def _write_research_artifacts(rid: str, header: dict[str, Any], full_items: list
         title = f'## [{item["provider"]}] {item["module"]} ({item["tool"]}) — {item["status"]} | {item["evidence_kind"]}'
         md_parts.append(title)
         md_parts.append('')
+        for note in item.get('notes') or []:
+            md_parts.append(f'> {note}')
+        if item.get('notes'):
+            md_parts.append('')
         if item.get('status') == 'ok':
             md_parts.append(str(item.get('full_text') or ''))
+        elif item.get('status') == 'empty':
+            body = item.get('full_text') or item.get('raw_text') or ''
+            md_parts.append(body if body else '> 无返回内容')
         elif item.get('error'):
             md_parts.append(f'> 错误：{item["error"]}')
         elif item.get('reason'):
@@ -767,7 +1300,7 @@ async def run_ask_research(req: AskResearchRequest) -> dict[str, Any]:
     else:
         tasks = _plan_fallback_qa(req, providers)
 
-    pairs = await asyncio.gather(*(_run_research_task(c, t, float(req.per_provider_timeout)) for t in tasks))
+    pairs = await asyncio.gather(*(_run_research_task(c, t, float(req.per_provider_timeout), req) for t in tasks))
     previews = [p[0] for p in pairs]
     full_items = [p[1] for p in pairs]
 
@@ -1274,13 +1807,24 @@ async def run_mcp_native_invoke(req: NativeInvokeRequest) -> dict[str, Any]:
     raw_text = _extract_raw_text(raw)
     parsed = _try_parse_json(raw_text)
     readable = _render_readable_text(prov, tool_name, raw_text, parsed)
-    preview, truncated = _preview_text(readable, MAX_NATIVE_PREVIEW_CHARS)
+    empty = _is_empty_vendor_text(raw_text, parsed)
+    extra: dict[str, Any] = {}
+    if empty:
+        shown = (readable or '').strip() or raw_text
+        preview, truncated = _preview_text(shown, MAX_NATIVE_PREVIEW_CHARS)
+    else:
+        extra = _annotate_payload(
+            tool=tool_name, raw_text=raw_text, parsed=parsed, readable=readable,
+            arguments=req.arguments,
+        )
+        shown = readable
+        preview, truncated = _preview_with_notes(readable, extra.get('notes'), MAX_NATIVE_PREVIEW_CHARS)
 
     rid = uuid.uuid4().hex
     folder = config.ROOT / 'local/results'
     folder.mkdir(parents=True, exist_ok=True)
     result_path = folder / f'{rid}.native.json'
-    config.write_json(result_path, config.redact({
+    persisted = {
         'provider': prov,
         'tool_name': tool_name,
         'arguments': req.arguments or {},
@@ -1288,22 +1832,27 @@ async def run_mcp_native_invoke(req: NativeInvokeRequest) -> dict[str, Any]:
         'parsed': parsed,
         'readable_text': readable,
         'raw_text': raw_text,
-    }))
+    }
+    _merge_annotation_fields(persisted, extra)
+    config.write_json(result_path, config.redact(persisted))
     markdown_path = None
-    if len(readable) > MAX_NATIVE_PREVIEW_CHARS:
+    persist_body = readable
+    if extra.get('notes'):
+        persist_body = '\n'.join(f'> {n}' for n in extra['notes']) + '\n\n' + (readable or '')
+    if len(persist_body) > MAX_NATIVE_PREVIEW_CHARS:
         md_file = folder / f'{rid}.native.md'
-        config.atomic(md_file, config.redact(readable))
+        config.atomic(md_file, config.redact(persist_body))
         markdown_path = str(md_file)
 
-    return config.redact({
+    payload = {
         'id': rid,
         'provider': prov,
         'action': 'invoke',
         'tool_name': tool_name,
         'evidence_kind': 'native_raw',
-        'status': 'empty' if _is_empty_vendor_text(raw_text, parsed) else 'success',
+        'status': 'empty' if empty else 'success',
         'elapsed_seconds': elapsed,
-        'full_chars': len(readable),
+        'full_chars': len(shown if empty else readable),
         'truncated': truncated,
         'result_path': str(result_path),
         'markdown_path': markdown_path,
@@ -1312,7 +1861,9 @@ async def run_mcp_native_invoke(req: NativeInvokeRequest) -> dict[str, Any]:
             f'返回超过 {MAX_NATIVE_PREVIEW_CHARS} 字已截断，完整内容见 markdown_path / result_path。'
             if truncated else '完整内容已展示并落盘至 result_path。'
         ),
-    })
+    }
+    _merge_annotation_fields(payload, extra)
+    return config.redact(payload)
 
 
 async def mcp_native_invoke(
