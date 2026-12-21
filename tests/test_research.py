@@ -237,3 +237,355 @@ def test_research_http_endpoints(home, monkeypatch):
     assert r2.status_code == 200 and r2.json()['scope'] == 'stock'
     r3 = client.post('/api/research/native', json={'provider': 'wind', 'action': 'catalog'})
     assert r3.status_code == 200 and r3.json()['action'] == 'catalog'
+
+
+SAVED_WIND_EMPTY = '没找到数据'
+SAVED_IFIND_EMPTY = {
+    'code': 1,
+    'msg': 'success',
+    'data': {'answer': '查询结果为空'},
+}
+SAVED_TDX_ENTITY_ERROR = 'HTTP error 400\nResponse: {"detail":"未找到相关的实体"}'
+SAVED_CHOICE_CSI2000_SUBSTITUTE = {
+    'data': [
+        {
+            'columns': ['中证2000(932000.CSI)', '2026-12-18'],
+            'items': [
+                ['市净率PB(LF)', '1.85'],
+                ['市销率PS(TTM)', '1.42'],
+                ['市盈率PE(TTM)', '28.6'],
+            ],
+            'sheetName': '中证2000估值',
+        },
+        {
+            'columns': ['指标', '2026-11-23至2026-12-21'],
+            'items': [['市净率PB(LF)百分位', '42.1%']],
+            'sheetName': '估值分位',
+        },
+        {
+            'columns': ['基金类型', '数量', '占比'],
+            'items': [['股票型', '1234', '12%'], ['混合型', '2345', '23%']],
+            'sheetName': '基金分类汇总',
+        },
+    ],
+}
+SAVED_WIND_INDEX_FUNDAMENTALS = {
+    'data': [
+        {
+            'columns': ['指标', '2026-12-18'],
+            'items': [
+                ['市净率PB', '1.7928'],
+                ['市销率PS', '1.6082'],
+                ['股息率', '0.7291%'],
+                ['市盈率PE', None],
+            ],
+        },
+        {
+            'columns': ['日期', '指标', '分位数', '市盈率', '序号', '最大序号', '发布日'],
+            'items': [[
+                '2022-04-14', '最新市盈率在发布以来的分位数', '55.5556%',
+                '1963.0184', 16, 28, '2021-03-08',
+            ]],
+        },
+    ],
+}
+# Saved Choice ask_research payload b7639d605c5d41bc92a6109c0eee0547:
+# nine identical identity columns plus a fund-classification sidecar.
+SAVED_CHOICE_CSI2000_NINE_COLS = {
+    'data': [
+        {
+            'columns': ['中证2000(932000.CSI)(指数)'] * 9,
+            'items': [
+                ['市净率PB(LF)', '1.85', '', '', '', '', '', '', ''],
+                ['市销率PS(TTM)', '1.42', '', '', '', '', '', '', ''],
+                ['市盈率PE(TTM)', '28.6', '', '', '', '', '', '', ''],
+            ],
+            'sheetName': '中证2000估值',
+        },
+        {
+            'columns': ['指标', '2026-11-23至2026-12-21'],
+            'items': [['市净率PB(LF)百分位', '42.1%']],
+            'sheetName': '估值分位',
+        },
+        {
+            'columns': ['东财一级分类', '基金分类只数'],
+            'items': [['股票型', '1203'], ['混合型', '3456']],
+            'sheetName': '基金分类',
+        },
+    ],
+}
+# Saved Wind get_index_fundamentals wide table: current metrics in dated column
+# names, PE null, listing date 2021-03-08; percentile table dated 2022-04-14.
+SAVED_WIND_INDEX_FUNDAMENTALS_WIDE = {
+    'data': [
+        {
+            'columns': [
+                '2026年12月18日市盈率',
+                '2026年12月18日市净率',
+                '2026年12月18日市销率',
+                '2026年12月18日股息率',
+                '发布日期',
+            ],
+            'items': [[None, '1.7928', '1.6082', '0.7291%', '2021-03-08']],
+        },
+        {
+            'columns': ['日期', '最新市盈率在发布以来的分位数', '市盈率', '序号', '最大序号'],
+            'items': [['2022-04-14', '55.5556%', '1963.0184', 16, 28]],
+        },
+    ],
+}
+INDEX_QA = '万得微盘股指数868008.WI的PE、PB、PS、股息率及上市以来近5年近3年分位，加权方式'
+
+
+def test_empty_vendor_phrases_are_exact_not_substring():
+    assert research._is_empty_vendor_text('没找到数据', None) is True
+    assert research._is_empty_vendor_text('  查询结果为空  ', None) is True
+    ifind = json.dumps(SAVED_IFIND_EMPTY, ensure_ascii=False)
+    assert research._is_empty_vendor_text(ifind, SAVED_IFIND_EMPTY) is True
+    mixed = '指数估值如下：\n| 市净率 | 1.79 |\n部分字段没找到数据，其余见上表。'
+    assert research._is_empty_vendor_text(mixed, None) is False
+    news = json.dumps({
+        'code': 1,
+        'data': json.dumps([{
+            '资讯标题': '监管提示今日没有找到更多公告',
+            '新闻来源': '证券时报',
+            '日期': '2026-12-18',
+            '资讯内容': '交易所说明查询结果为空是误读，实际已披露。',
+        }], ensure_ascii=False),
+    }, ensure_ascii=False)
+    parsed = json.loads(news)
+    inner = json.loads(parsed['data'])
+    parsed['data'] = json.dumps(inner, ensure_ascii=False)
+    assert research._is_empty_vendor_text(news, parsed) is False
+    assert research._is_empty_vendor_text(SAVED_TDX_ENTITY_ERROR, None) is True
+
+
+def test_ask_research_marks_saved_empty_phrases_not_success(home, monkeypatch):
+    async def fake_invoke(provider, query, timeout):
+        if provider == 'wind':
+            return {'content': [{'type': 'text', 'text': SAVED_WIND_EMPTY}]}
+        if provider == 'ifind':
+            return {'content': [{'type': 'text', 'text': json.dumps(SAVED_IFIND_EMPTY, ensure_ascii=False)}]}
+        raise RuntimeError('unexpected')
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(research.ask_research(
+        question=INDEX_QA, symbol='868008.WI', mode='fallback_qa', providers=['wind', 'ifind'],
+    ))
+    assert res['status'] == 'empty'
+    assert res['succeeded_count'] == 0
+    by_p = {s['provider']: s for s in res['sources']}
+    assert by_p['wind']['status'] == 'empty'
+    assert '没找到数据' in by_p['wind']['preview']
+    assert by_p['ifind']['status'] == 'empty'
+    assert '查询结果为空' in by_p['ifind']['preview']
+    md = Path(res['markdown_path']).read_text()
+    assert '没找到数据' in md and '查询结果为空' in md
+    assert md.count('无返回内容') == 0
+    assert 'text_preview' not in res
+
+
+def test_mcp_native_invoke_saved_empty_followup_is_empty(home, monkeypatch):
+    async def fake_invoke(provider, query, timeout):
+        return {'content': [{'type': 'text', 'text': SAVED_WIND_EMPTY}]}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    inv = asyncio.run(research.mcp_native_invoke(
+        provider='wind', action='invoke', tool_name='get_financial_data',
+        arguments={'question': INDEX_QA},
+    ))
+    assert inv['status'] == 'empty'
+    assert inv['preview'] == SAVED_WIND_EMPTY
+    assert 'text_preview' not in inv
+
+
+def test_index_qa_routes_choice_index_tool_and_tdx_zs_not_stock():
+    index_req = research.AskResearchRequest(
+        question=INDEX_QA, symbol='868008.WI', providers=['choice', 'tdx'], mode='fallback_qa',
+    )
+    assert index_req.symbol == '868008.WI'
+    assert research._classify_question(INDEX_QA, '868008.WI') == 'analytics'
+    tasks = research._plan_fallback_qa(index_req, ['choice', 'tdx'])
+    choice = next(t for t in tasks if t['provider'] == 'choice')
+    tdx = next(t for t in tasks if t['provider'] == 'tdx')
+    assert choice['tool'] == 'mx_index_block_finance_data'
+    assert tdx['tool'] == 'tdx_indicator_select'
+    assert tdx['arguments']['rang'] == 'ZS'
+
+    stock_q = '贵州茅台加权ROE对比五粮液，近三年平均'
+    stock_req = research.AskResearchRequest(
+        question=stock_q, symbol='600519.SH', providers=['choice', 'tdx'], mode='fallback_qa',
+    )
+    assert research._classify_question(stock_q, '600519.SH') == 'analytics'
+    stock_tasks = research._plan_fallback_qa(stock_req, ['choice', 'tdx'])
+    assert next(t for t in stock_tasks if t['provider'] == 'choice')['tool'] == 'mx_ashare_finance_data'
+    assert next(t for t in stock_tasks if t['provider'] == 'tdx')['arguments']['rang'] == 'AG'
+
+    named = research.AskResearchRequest(
+        question='中证2000市净率百分位', providers=['choice'], mode='fallback_qa',
+    )
+    assert next(t['tool'] for t in research._plan_fallback_qa(named, ['choice'])) == 'mx_index_block_finance_data'
+    constituents = research.AskResearchRequest(
+        question='中证2000成分股估值加权平均', providers=['choice'], mode='fallback_qa',
+    )
+    assert next(t['tool'] for t in research._plan_fallback_qa(constituents, ['choice'])) == 'mx_ashare_finance_data'
+
+
+def test_choice_index_substitute_is_marked_not_dropped(home, monkeypatch):
+    async def fake_invoke(provider, query, timeout):
+        assert query['native_call']['tool'] == 'mx_index_block_finance_data'
+        return {'content': [{'type': 'text', 'text': json.dumps(SAVED_CHOICE_CSI2000_SUBSTITUTE, ensure_ascii=False)}]}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(research.ask_research(
+        question=INDEX_QA, symbol='868008.WI', mode='fallback_qa', providers=['choice'],
+    ))
+    assert res['status'] == 'success'
+    src = res['sources'][0]
+    assert src['status'] == 'ok'
+    assert src['object_mismatch']['requested'] == ['868008.WI']
+    assert src['object_mismatch']['returned_codes'] == ['932000.CSI']
+    assert src['object_mismatch']['returned_names'].count('中证2000') == 1
+    assert src['object_mismatch']['note'].count('中证2000（932000.CSI）') == 1
+    assert '对象不一致' in src['preview']
+    windows = src['percentile_windows']
+    assert any(w['window'] == '2026-11-23至2026-12-21' and '市净率PB(LF)百分位' in w['metric'] for w in windows)
+    assert all(w['sample_size'] == '未提供' and w['algorithm'] == '未提供' for w in windows)
+    assert src['unrelated_content'][0]['kind'] == 'fund_classification'
+    persisted = json.loads(Path(res['result_path']).read_text())
+    full = persisted['sources'][0]['full_text']
+    assert '中证2000' in full and '932000.CSI' in full
+    assert '基金类型' in full
+    md = Path(res['markdown_path']).read_text()
+    assert '对象不一致' in md and '基金分类' in md
+    assert 'text_preview' not in res
+    assert 'text_preview' not in src
+
+
+def test_choice_real_nine_col_identity_is_deduped_in_object_mismatch(home, monkeypatch):
+    async def fake_invoke(provider, query, timeout):
+        return {'content': [{'type': 'text', 'text': json.dumps(SAVED_CHOICE_CSI2000_NINE_COLS, ensure_ascii=False)}]}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(research.ask_research(
+        question=INDEX_QA, symbol='868008.WI', mode='fallback_qa', providers=['choice'],
+    ))
+    src = res['sources'][0]
+    assert src['status'] == 'ok'
+    mismatch = src['object_mismatch']
+    assert mismatch['requested'] == ['868008.WI']
+    assert mismatch['returned_codes'] == ['932000.CSI']
+    assert mismatch['returned_names'] == ['中证2000']
+    assert mismatch['note'].count('中证2000（932000.CSI）') == 1
+    assert mismatch['note'].count('932000.CSI') == 1
+    persisted = json.loads(Path(res['result_path']).read_text())
+    full = persisted['sources'][0]['full_text']
+    assert '中证2000(932000.CSI)(指数)' in full
+    assert '东财一级分类' in full and '基金分类只数' in full
+    assert src['unrelated_content'][0]['kind'] == 'fund_classification'
+
+
+def test_tdx_empty_keeps_upstream_error_in_preview_and_markdown(home, monkeypatch):
+    seen = []
+
+    async def fake_invoke(provider, query, timeout):
+        seen.append(query['native_call']['arguments'])
+        return {'content': [{'type': 'text', 'text': SAVED_TDX_ENTITY_ERROR}]}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(research.ask_research(
+        question=INDEX_QA, symbol='868008.WI', mode='fallback_qa', providers=['tdx'],
+    ))
+    assert seen[0]['rang'] == 'ZS'
+    src = res['sources'][0]
+    assert src['status'] == 'empty'
+    assert '未找到相关的实体' in src['preview']
+    assert src['preview'] != ''
+    md = Path(res['markdown_path']).read_text()
+    assert '未找到相关的实体' in md
+    assert '无返回内容' not in md
+
+
+def test_wind_index_fundamentals_percentile_mismatch_keeps_values(home, monkeypatch):
+    async def fake_invoke(provider, query, timeout):
+        inner = query['native_call']['arguments']
+        assert inner['toolName'] == 'get_index_fundamentals'
+        return {'content': [{'type': 'text', 'text': json.dumps(SAVED_WIND_INDEX_FUNDAMENTALS, ensure_ascii=False)}]}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    inv = asyncio.run(research.mcp_native_invoke(
+        provider='wind', action='invoke', tool_name='get_index_fundamentals',
+        arguments={'windCode': '868008.WI', 'date': '2026-12-18'},
+    ))
+    assert inv['status'] == 'success'
+    assert '1.7928' in inv['preview']
+    assert '1.6082' in inv['preview']
+    assert '0.7291%' in inv['preview']
+    assert '55.5556%' in inv['preview']
+    notes = inv['percentile_mismatch']
+    assert notes
+    assert any('2022-04-14' in n['note'] and '最新市盈率在发布以来的分位数' in n['note'] for n in notes)
+    assert any('为空' in n['note'] for n in notes)
+    persisted = json.loads(Path(inv['result_path']).read_text())
+    assert persisted['parsed']['data'][0]['items'][3][1] is None
+    assert persisted['parsed']['data'][0]['items'][0][1] == '1.7928'
+    assert 'text_preview' not in inv
+
+
+def test_wind_index_fundamentals_wide_table_percentile_mismatch(home, monkeypatch):
+    async def fake_invoke(provider, query, timeout):
+        inner = query['native_call']['arguments']
+        assert inner['toolName'] == 'get_index_fundamentals'
+        return {'content': [{'type': 'text', 'text': json.dumps(SAVED_WIND_INDEX_FUNDAMENTALS_WIDE, ensure_ascii=False)}]}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    inv = asyncio.run(research.mcp_native_invoke(
+        provider='wind', action='invoke', tool_name='get_index_fundamentals',
+        arguments={'windCode': '868008.WI', 'date': '2026-12-18'},
+    ))
+    assert inv['status'] == 'success'
+    assert '1.7928' in inv['preview']
+    assert '1.6082' in inv['preview']
+    assert '0.7291%' in inv['preview']
+    assert '55.5556%' in inv['preview']
+    notes = inv['percentile_mismatch']
+    assert notes
+    assert any('2022-04-14' in n['note'] and '最新市盈率在发布以来的分位数' in n['note'] for n in notes)
+    assert any('为空' in n['note'] for n in notes)
+    persisted = json.loads(Path(inv['result_path']).read_text())
+    first_row = persisted['parsed']['data'][0]['items'][0]
+    assert first_row[0] is None
+    assert first_row[1:] == ['1.7928', '1.6082', '0.7291%', '2021-03-08']
+    assert persisted['parsed']['data'][0]['columns'][0] == '2026年12月18日市盈率'
+    assert 'text_preview' not in inv
+
+
+def test_partial_success_and_time_header_preserved(home, monkeypatch):
+    payload = {
+        'data': [{
+            'columns': ['时间', '市净率PB(LF)'],
+            'items': [['2026-12-18', '1.79']],
+            'sheetName': '估值',
+        }],
+    }
+
+    async def fake_invoke(provider, query, timeout):
+        if provider == 'wind':
+            return {'content': [{'type': 'text', 'text': SAVED_WIND_EMPTY}]}
+        if provider == 'choice':
+            return {'content': [{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False)}]}
+        raise RuntimeError('unexpected')
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(research.ask_research(
+        question='600519.SH 市净率', symbol='600519.SH', mode='fallback_qa', providers=['wind', 'choice'],
+    ))
+    assert res['status'] == 'success'
+    assert res['succeeded_count'] == 1
+    by_p = {s['provider']: s for s in res['sources']}
+    assert by_p['wind']['status'] == 'empty'
+    assert by_p['choice']['status'] == 'ok'
+    readable = research._format_choice_table(payload['data'])
+    assert '| 时间 |' in readable
+    assert '时间' in Path(res['markdown_path']).read_text()
+    assert 'text_preview' not in res
