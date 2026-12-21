@@ -130,6 +130,54 @@ def test_explicit_batch_not_marked_truncated():
     assert truncated is True and warn
 
 
+RECORDED_TEXT_ONLY_WI = (
+    '指数代码8841431.WI（万得微盘股日频等权指数）日线行情：开盘价、收盘价、最高价、最低价、成交量、成交额、换手率'
+)
+
+
+def test_text_named_security_is_not_all_market_truncation():
+    desc = {'row_count': 4, 'unique_symbols': 1}
+    text_only = explorer.ExploreFieldRequest(
+        request=RECORDED_TEXT_ONLY_WI, start_date='2026-12-15', end_date='2026-12-18',
+        providers=['wind'],
+    )
+    assert text_only.symbol is None and text_only.symbols is None
+    assert explorer._query_mode(text_only) == 'market'
+    truncated, warn = explorer._detect_market_truncation(
+        text_only, desc, 'not_verified', queried_symbols=['8841431.WI'])
+    assert truncated is False and warn is None
+
+    with_symbol = explorer.ExploreFieldRequest(
+        request=RECORDED_TEXT_ONLY_WI, symbol='8841431.WI',
+        start_date='2026-12-15', end_date='2026-12-18', providers=['wind'],
+    )
+    truncated, warn = explorer._detect_market_truncation(with_symbol, desc, 'not_verified')
+    assert truncated is False and warn is None
+
+    market = explorer.ExploreFieldRequest(
+        request='A股日线行情：开盘价、收盘价、最高价、最低价、成交量、成交额、换手率',
+        start_date='2026-12-15', end_date='2026-12-18',
+    )
+    truncated, warn = explorer._detect_market_truncation(market, desc, 'not_verified')
+    assert truncated is True
+    assert warn and '全市场请求仅返回 1 只证券（4 行）' in warn
+
+    two = explorer.ExploreFieldRequest(
+        request='万得微盘股指数8841431.WI与868008.WI的日线行情：开高低收',
+        start_date='2026-12-15', end_date='2026-12-18',
+    )
+    truncated, warn = explorer._detect_market_truncation(
+        two, {'row_count': 8, 'unique_symbols': 2}, 'not_verified',
+        queried_symbols=['8841431.WI', '868008.WI'])
+    assert truncated is False and warn is None
+    dump = explorer.ExploreFieldRequest(
+        request='含 600519.SH 的市场截面收盘价', start_date='2026-12-15', end_date='2026-12-18',
+    )
+    truncated, warn = explorer._detect_market_truncation(
+        dump, {'row_count': 50, 'unique_symbols': 50}, 'not_verified')
+    assert truncated is True and warn and '全市场请求' in warn
+
+
 def test_choice_batch_isolates_invalid_symbol(monkeypatch, tmp_path):
     from gateway import config
     monkeypatch.setattr(config, 'ROOT', tmp_path)
