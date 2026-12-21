@@ -548,33 +548,44 @@ def _requested_codes(question: str | None, symbol: str | None, arguments: dict[s
     return list(dict.fromkeys(codes))
 
 
+def _unique_keep_order(items: list[Any]) -> list[Any]:
+    seen: set[Any] = set()
+    out: list[Any] = []
+    for item in items:
+        if item in seen:
+            continue
+        seen.add(item)
+        out.append(item)
+    return out
+
+
 def _object_mismatch_note(request_codes: list[str], text: str, question: str | None) -> dict[str, Any] | None:
     wanted = [c for c in request_codes if _is_index_code(c) or _EXPLICIT_CODE_RE.fullmatch(c)]
     if not wanted or any(_code_mentioned(text, c) for c in wanted):
         return None
     wanted_set = {c.upper() for c in wanted}
     wanted_bodies = {c.split('.')[0] for c in wanted_set}
-    pairs = [
+    pairs = _unique_keep_order([
         (name.strip(), code.upper())
         for name, code in _NAME_CODE_RE.findall(text or '')
         if code.upper() not in wanted_set and code.split('.')[0].upper() not in wanted_bodies
-    ]
-    other_codes = _explicit_codes_in_text(text)
-    other_codes = [
-        c for c in other_codes
+    ])
+    other_codes = _unique_keep_order([
+        c for c in _explicit_codes_in_text(text)
         if c.upper() not in wanted_set and c.split('.')[0] not in wanted_bodies
-    ]
+    ])
     requested_names = {m.group(0) for m in _INDEX_NAME_RE.finditer(question or '')}
     pair_names = {n for n, _ in pairs}
-    other_names = [n for n, _ in pairs]
+    other_names = _unique_keep_order([n for n, _ in pairs])
     for match in _INDEX_NAME_RE.finditer(text or ''):
         name = match.group(0)
         if name not in requested_names and name not in pair_names and name not in other_names:
             other_names.append(name)
     if not other_codes and not other_names:
         return None
-    if pairs:
-        actual = '、'.join(f'{name}（{code}）' for name, code in pairs)
+    pair_labels = _unique_keep_order([f'{name}（{code}）' for name, code in pairs])
+    if pair_labels:
+        actual = '、'.join(pair_labels)
     else:
         bits = []
         if other_names:

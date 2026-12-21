@@ -289,6 +289,51 @@ SAVED_WIND_INDEX_FUNDAMENTALS = {
         },
     ],
 }
+# Saved Choice ask_research payload b7639d605c5d41bc92a6109c0eee0547:
+# nine identical identity columns plus a fund-classification sidecar.
+SAVED_CHOICE_CSI2000_NINE_COLS = {
+    'data': [
+        {
+            'columns': ['中证2000(932000.CSI)(指数)'] * 9,
+            'items': [
+                ['市净率PB(LF)', '1.85', '', '', '', '', '', '', ''],
+                ['市销率PS(TTM)', '1.42', '', '', '', '', '', '', ''],
+                ['市盈率PE(TTM)', '28.6', '', '', '', '', '', '', ''],
+            ],
+            'sheetName': '中证2000估值',
+        },
+        {
+            'columns': ['指标', '2026-11-23至2026-12-21'],
+            'items': [['市净率PB(LF)百分位', '42.1%']],
+            'sheetName': '估值分位',
+        },
+        {
+            'columns': ['东财一级分类', '基金分类只数'],
+            'items': [['股票型', '1203'], ['混合型', '3456']],
+            'sheetName': '基金分类',
+        },
+    ],
+}
+# Saved Wind get_index_fundamentals wide table: current metrics in dated column
+# names, PE null, listing date 2021-03-08; percentile table dated 2022-04-14.
+SAVED_WIND_INDEX_FUNDAMENTALS_WIDE = {
+    'data': [
+        {
+            'columns': [
+                '2026年12月18日市盈率',
+                '2026年12月18日市净率',
+                '2026年12月18日市销率',
+                '2026年12月18日股息率',
+                '发布日期',
+            ],
+            'items': [[None, '1.7928', '1.6082', '0.7291%', '2021-03-08']],
+        },
+        {
+            'columns': ['日期', '最新市盈率在发布以来的分位数', '市盈率', '序号', '最大序号'],
+            'items': [['2022-04-14', '55.5556%', '1963.0184', 16, 28]],
+        },
+    ],
+}
 INDEX_QA = '万得微盘股指数868008.WI的PE、PB、PS、股息率及上市以来近5年近3年分位，加权方式'
 
 
@@ -399,8 +444,9 @@ def test_choice_index_substitute_is_marked_not_dropped(home, monkeypatch):
     src = res['sources'][0]
     assert src['status'] == 'ok'
     assert src['object_mismatch']['requested'] == ['868008.WI']
-    assert '932000.CSI' in src['object_mismatch']['returned_codes']
-    assert any('中证2000' in n for n in src['object_mismatch']['returned_names'])
+    assert src['object_mismatch']['returned_codes'] == ['932000.CSI']
+    assert src['object_mismatch']['returned_names'].count('中证2000') == 1
+    assert src['object_mismatch']['note'].count('中证2000（932000.CSI）') == 1
     assert '对象不一致' in src['preview']
     windows = src['percentile_windows']
     assert any(w['window'] == '2026-11-23至2026-12-21' and '市净率PB(LF)百分位' in w['metric'] for w in windows)
@@ -414,6 +460,29 @@ def test_choice_index_substitute_is_marked_not_dropped(home, monkeypatch):
     assert '对象不一致' in md and '基金分类' in md
     assert 'text_preview' not in res
     assert 'text_preview' not in src
+
+
+def test_choice_real_nine_col_identity_is_deduped_in_object_mismatch(home, monkeypatch):
+    async def fake_invoke(provider, query, timeout):
+        return {'content': [{'type': 'text', 'text': json.dumps(SAVED_CHOICE_CSI2000_NINE_COLS, ensure_ascii=False)}]}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(research.ask_research(
+        question=INDEX_QA, symbol='868008.WI', mode='fallback_qa', providers=['choice'],
+    ))
+    src = res['sources'][0]
+    assert src['status'] == 'ok'
+    mismatch = src['object_mismatch']
+    assert mismatch['requested'] == ['868008.WI']
+    assert mismatch['returned_codes'] == ['932000.CSI']
+    assert mismatch['returned_names'] == ['中证2000']
+    assert mismatch['note'].count('中证2000（932000.CSI）') == 1
+    assert mismatch['note'].count('932000.CSI') == 1
+    persisted = json.loads(Path(res['result_path']).read_text())
+    full = persisted['sources'][0]['full_text']
+    assert '中证2000(932000.CSI)(指数)' in full
+    assert '东财一级分类' in full and '基金分类只数' in full
+    assert src['unrelated_content'][0]['kind'] == 'fund_classification'
 
 
 def test_tdx_empty_keeps_upstream_error_in_preview_and_markdown(home, monkeypatch):
@@ -460,6 +529,34 @@ def test_wind_index_fundamentals_percentile_mismatch_keeps_values(home, monkeypa
     persisted = json.loads(Path(inv['result_path']).read_text())
     assert persisted['parsed']['data'][0]['items'][3][1] is None
     assert persisted['parsed']['data'][0]['items'][0][1] == '1.7928'
+    assert 'text_preview' not in inv
+
+
+def test_wind_index_fundamentals_wide_table_percentile_mismatch(home, monkeypatch):
+    async def fake_invoke(provider, query, timeout):
+        inner = query['native_call']['arguments']
+        assert inner['toolName'] == 'get_index_fundamentals'
+        return {'content': [{'type': 'text', 'text': json.dumps(SAVED_WIND_INDEX_FUNDAMENTALS_WIDE, ensure_ascii=False)}]}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    inv = asyncio.run(research.mcp_native_invoke(
+        provider='wind', action='invoke', tool_name='get_index_fundamentals',
+        arguments={'windCode': '868008.WI', 'date': '2026-12-18'},
+    ))
+    assert inv['status'] == 'success'
+    assert '1.7928' in inv['preview']
+    assert '1.6082' in inv['preview']
+    assert '0.7291%' in inv['preview']
+    assert '55.5556%' in inv['preview']
+    notes = inv['percentile_mismatch']
+    assert notes
+    assert any('2022-04-14' in n['note'] and '最新市盈率在发布以来的分位数' in n['note'] for n in notes)
+    assert any('为空' in n['note'] for n in notes)
+    persisted = json.loads(Path(inv['result_path']).read_text())
+    first_row = persisted['parsed']['data'][0]['items'][0]
+    assert first_row[0] is None
+    assert first_row[1:] == ['1.7928', '1.6082', '0.7291%', '2021-03-08']
+    assert persisted['parsed']['data'][0]['columns'][0] == '2026年12月18日市盈率'
     assert 'text_preview' not in inv
 
 
