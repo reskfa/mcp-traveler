@@ -101,6 +101,50 @@ def test_market_daily_cb_valuation_fields_map_from_tushare():
     assert row['amount'] == 20000  # market daily still converts 万元 → 元
 
 
+def test_cb_day_cache_misses_when_valuation_columns_needed(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, 'ROOT', tmp_path)
+    day = '2021-01-04'
+    cache_dir = tmp_path / 'local/cache/tushare_daily'
+    cache_dir.mkdir(parents=True)
+    old_row = {
+        'ts_code': '113052.SH', 'trade_date': '20210104',
+        'open': 110, 'high': 111, 'low': 109, 'close': 110.5,
+        'pre_close': 110, 'pct_chg': 0.45, 'vol': 10, 'amount': 2,
+    }
+    cache_path = cache_dir / f'convertible_bond_daily_{day}.json'
+    cache_path.write_text(json.dumps([old_row]), encoding='utf-8')
+    calls = []
+
+    class SDK:
+        _enable_daily_cache = True
+
+        def cb_daily(self, **kwargs):
+            calls.append(kwargs)
+            assert 'cb_value' in kwargs['fields']
+            return pd.DataFrame([{
+                **old_row,
+                'cb_value': 85.2, 'cb_over_rate': 25.3,
+                'bond_value': 70.1, 'bond_over_rate': 14.2,
+            }])
+
+    close_call = {
+        'scope': 'convertible_bond', 'start_date': day, 'end_date': day,
+        'trade_dates': [day], 'symbols': ['113052.SH'],
+        'fields': ['close'], 'adjust': 'none',
+    }
+    close_res = mp._tushare_daily(SDK(), 'convertible_bond', close_call)
+    assert close_res['data'][0]['close'] == 110.5
+    assert calls == []
+    assert 'cb_value' not in json.loads(cache_path.read_text(encoding='utf-8'))[0]
+
+    val_call = {**close_call, 'fields': ['close', 'conversion_value']}
+    val_res = mp._tushare_daily(SDK(), 'convertible_bond', val_call)
+    assert val_res['data'][0]['conversion_value'] == 85.2
+    assert val_res['data'][0]['close'] == 110.5
+    assert len(calls) == 1
+    assert json.loads(cache_path.read_text(encoding='utf-8'))[0]['cb_value'] == 85.2
+
+
 def test_stock_and_etf_reject_cb_valuation_fields_and_list_allowed():
     with pytest.raises(ValueError, match='当前 scope=stock 允许') as stock_err:
         m.MarketDailyRequest(

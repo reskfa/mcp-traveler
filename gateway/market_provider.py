@@ -496,14 +496,27 @@ def _tushare_daily_cache_enabled(sdk):
     return bool(getattr(sdk, '_enable_daily_cache', False)) or type(sdk).__module__.startswith('tushare')
 
 
-def _tushare_cached_day(sdk, cache_kind, day, method, args, limit):
+def _cached_day_missing_required_columns(cache_kind, cached, required_columns):
+    """True when a convertible-bond day cache lacks a column this request needs.
+
+    Stock/ETF caches are never treated as incomplete here. A close-only CB
+    request still hits an old file that already has close.
+    """
+    if cache_kind != 'convertible_bond_daily' or not required_columns:
+        return False
+    present = set(cached[0] if cached and isinstance(cached[0], dict) else {})
+    return any(column not in present for column in required_columns)
+
+
+def _tushare_cached_day(sdk, cache_kind, day, method, args, limit, required_columns=None):
     """Fetch a single Tushare trade_date with immutable disk cache for past dates."""
     use_cache = _tushare_daily_cache_enabled(sdk) and day < date.today().isoformat()
     cache_path = config.ROOT / 'local/cache/tushare_daily' / f'{cache_kind}_{day}.json'
     if use_cache and cache_path.exists():
         try:
             cached = json.loads(cache_path.read_text(encoding='utf-8'))
-            if isinstance(cached, list) and cached:
+            if isinstance(cached, list) and cached and not _cached_day_missing_required_columns(
+                    cache_kind, cached, required_columns):
                 return cached, {'cached': True, 'row_count': len(cached), 'trade_date': day}, False
         except Exception:
             pass
@@ -667,7 +680,10 @@ def _tushare_daily(sdk, scope, call):
 
     def _fetch_one_day(day):
         args = {'trade_date': day.replace('-', ''), 'fields': req_fields_str}
-        part, evidence, hit_l1 = _tushare_cached_day(sdk, f'{scope}_daily', day, method, args, limit)
+        part, evidence, hit_l1 = _tushare_cached_day(
+            sdk, f'{scope}_daily', day, method, args, limit,
+            required_columns=source_fields if scope == 'convertible_bond' else None,
+        )
         f_rows, f_ev, hit_l2 = [], None, False
         if adjust != 'none' and supports_adj and adj_method is not None:
             f_rows, f_ev, hit_l2 = _tushare_cached_day(
