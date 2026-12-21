@@ -40,11 +40,19 @@ def tushare_prefers_symbol_range(symbols, trade_dates):
     return 0 < n_symbols <= TUSHARE_SYMBOL_RANGE_LIMIT and n_days >= TUSHARE_SYMBOL_RANGE_MIN_DAYS
 
 MARKET_FIELDS = ('open', 'high', 'low', 'close', 'volume', 'amount', 'turnover_rate', 'pre_close', 'pct_change')
+# Tushare cb_daily has these four; ytm / conversion_price / outstanding / turnover_rate
+# are empty on that daily endpoint and must not be advertised as supported.
+CB_VALUATION_FIELDS = ('conversion_value', 'conversion_premium', 'bond_floor', 'bond_floor_premium')
+CB_PLACEHOLDER_PRICE_FIELDS = ('open', 'high', 'low', 'close', 'pre_close', 'pct_change')
+CB_PLACEHOLDER_FLAG = 'suspend_or_placeholder'
+OPTIONAL_UNRETURNED_FIELDS = frozenset({'turnover_rate'})
 IDENTITY_COLUMNS = ('symbol', 'ts_code', 'code', 'security_code', '证券代码', '股票代码', '债券代码', '基金代码', '指数代码', '代码', 'Wind代码')
 DATE_COLUMNS = ('date', 'trade_date', '日期', '交易日期', '数据日期')
 SOURCE_COLUMNS = {
     'open': ('open',), 'high': ('high',), 'low': ('low',), 'close': ('close',),
     'pre_close': ('pre_close',), 'pct_change': ('pct_chg',), 'volume': ('vol',), 'amount': ('amount',),
+    'conversion_value': ('cb_value',), 'conversion_premium': ('cb_over_rate',),
+    'bond_floor': ('bond_value',), 'bond_floor_premium': ('bond_over_rate',),
 }
 _EXCHANGE_ALIASES = {'XSHG': 'SH', 'XSHE': 'SZ', 'XBSE': 'BJ'}
 _EQUITY_MARKETS = {'SH', 'SZ', 'BJ'}
@@ -67,6 +75,35 @@ _EXPLICIT_SYMBOL_RE = rf'({VENDOR_INDEX_BODY_RE})\.({_EXPLICIT_SUFFIX_ALT})\b'
 
 class MarketUnsupported(RuntimeError):
     pass
+
+
+def market_fields_for(scope):
+    if scope == 'convertible_bond':
+        return MARKET_FIELDS + CB_VALUATION_FIELDS
+    return MARKET_FIELDS
+
+
+def is_cb_halt_placeholder(item):
+    """Tushare cb_daily halt/pre-list placeholders: close<=0 and volume==0."""
+    close = number(item.get('close'))
+    vol = number(item.get('volume') if 'volume' in item else item.get('vol'))
+    return close is not None and close <= 0 and vol is not None and vol == 0
+
+
+def apply_cb_halt_placeholder(row, *, source=None):
+    """Null placeholder prices on CB daily rows; keep the row and flag it.
+
+    Zero volume with a non-zero price is left unchanged. Stock/ETF units are
+    not touched here.
+    """
+    src = source if source is not None else row
+    if not is_cb_halt_placeholder(src):
+        return row
+    for field in CB_PLACEHOLDER_PRICE_FIELDS:
+        if field in row:
+            row[field] = None
+    row[CB_PLACEHOLDER_FLAG] = True
+    return row
 
 
 def is_index_symbol(symbol):
@@ -493,6 +530,8 @@ def _tushare_price_row(item, fields, scope):
         if value is not None and field == 'amount':
             value *= 1000 if scope in {'stock', 'etf'} else 10000
         row[field] = value
+    if scope == 'convertible_bond':
+        apply_cb_halt_placeholder(row, source=item)
     return row
 
 
@@ -610,6 +649,8 @@ def _tushare_daily(sdk, scope, call):
         SOURCE_COLUMNS[field][0] for field in fields if field in SOURCE_COLUMNS))
     # Cache with full standard columns when caching is enabled so any field subset hits the same cache.
     all_std_cols = ['ts_code', 'trade_date', 'open', 'high', 'low', 'close', 'pre_close', 'pct_chg', 'vol', 'amount']
+    if scope == 'convertible_bond':
+        all_std_cols += ['bond_value', 'bond_over_rate', 'cb_value', 'cb_over_rate']
     req_fields_str = ','.join(all_std_cols) if _tushare_daily_cache_enabled(sdk) and set(source_fields) <= set(all_std_cols) else ','.join(source_fields)
     symbols = set(call.get('symbols') or [])
     selected = set(fields)
@@ -934,6 +975,10 @@ FIELD_CN_ALIASES = {
     'turnover_rate': ('turnover_rate', '换手率'),
     'pre_close': ('pre_close', '前收盘价', '昨收', '昨收盘价'),
     'pct_change': ('pct_change', 'pct_chg', '涨跌幅', '日涨跌幅'),
+    'conversion_value': ('conversion_value', 'cb_value', '转股价值', '转换价值'),
+    'conversion_premium': ('conversion_premium', 'cb_over_rate', '转股溢价率'),
+    'bond_floor': ('bond_floor', 'bond_value', '纯债价值', '债底'),
+    'bond_floor_premium': ('bond_floor_premium', 'bond_over_rate', '纯债溢价率'),
 }
 
 

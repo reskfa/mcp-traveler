@@ -35,6 +35,9 @@ def fetch(recipe,bindings,q,sdk=None,remote=None):
             row={'symbol':q['symbol'],'date':day}
             if q['dataset']=='cb_clauses':row['event_id']=hashlib.sha256(json.dumps(item,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:20]
             for f,b in bindings.items():row[f]=typed(pick(item,b['columns']),fields(q['dataset'])[f].get('data_type','number'),b)
+            if q['dataset']=='cb_daily':
+                from .market_provider import apply_cb_halt_placeholder
+                apply_cb_halt_placeholder(row, source=item)
             out.append(row)
         if not recipe.get('limit') or len(rows)<recipe['limit']:break
         if not days:raise RuntimeError('转债分页缺少日期')
