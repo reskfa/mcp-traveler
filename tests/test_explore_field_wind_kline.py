@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,9 @@ from gateway.app import app
 WI_PRICE_REQUEST = '万得微盘股指数8841431.WI日线行情：开高低收、成交量、成交额、换手率'
 RECORDED_PRICE_NO_OVERRIDE = WI_PRICE_REQUEST
 RECORDED_PRICE_WITH_OVERRIDE = '指数代码8841431.WI的日线行情：开盘价、收盘价、最高价、最低价、成交量、成交额、换手率'
+RECORDED_TEXT_ONLY_WI_PRICE = (
+    '指数代码8841431.WI（万得微盘股日频等权指数）日线行情：开盘价、收盘价、最高价、最低价、成交量、成交额、换手率'
+)
 RECORDED_PE_BURST = '每日市盈率PE_TTM、市净率PB_LF、市销率PS_TTM、股息率'
 RECORDED_CSI2000 = '中证2000指数 932000.CSI 历史日线收盘价 2013-12-31 至 2026-12-07'
 RECORDED_CSI_DIVIDEND = '中证红利指数 000922.CSI 历史日线收盘价 2004-12-31 至 2026-12-07'
@@ -67,9 +71,13 @@ def _table_raw(columns, rows):
 
 
 def _kline_raw(windcode='8841431.WI', day='2026-11-03'):
+    return _kline_raw_days(windcode, [day])
+
+
+def _kline_raw_days(windcode, days):
     return _table_raw(
         ['WINDCODE', 'TIME', 'OPEN', 'HIGH', 'LOW', 'MATCH', 'VOLUME', 'TURNOVER', 'CHANGEHANDRATE'],
-        [[windcode, day, 2500.1, 2510.2, 2490.3, 2505.4, 12345, 67890, 1.2]],
+        [[windcode, day, 2500.1, 2510.2, 2490.3, 2505.4, 12345, 67890, 1.2] for day in days],
     )
 
 
@@ -236,6 +244,77 @@ def test_recorded_no_symbol_price_texts_call_kline(home, monkeypatch, request_te
     assert 'text_preview' not in r0
     blob = json.dumps(r0, ensure_ascii=False)
     assert '上证综指' not in blob
+
+
+def test_recorded_text_only_wi_price_is_not_all_market_truncated(home, monkeypatch):
+    days = ['2026-12-15', '2026-12-16', '2026-12-17', '2026-12-18']
+    seen = []
+
+    async def fake_invoke(name, query, timeout):
+        call = query['generic_call']
+        seen.append((call['tool'], dict(call['arguments'])))
+        return _kline_raw_days(call['arguments']['windcode'], days)
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    kwargs = dict(
+        request=RECORDED_TEXT_ONLY_WI_PRICE,
+        start_date='2026-12-15', end_date='2026-12-18',
+        providers=['wind'],
+    )
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(**kwargs)))
+    r0 = res['results'][0]
+    assert seen == [('get_stock_kline', {
+        'windcode': '8841431.WI', 'begin_date': '2026-12-15', 'end_date': '2026-12-18', 'period': '10',
+    })]
+    assert explorer._query_mode(explorer.ExploreFieldRequest(**kwargs)) == 'market'
+    assert r0['tool'] == 'get_stock_kline'
+    assert r0['status'] == 'ok'
+    assert r0['row_count'] == 4
+    assert r0.get('truncated') is not True
+    warn = r0.get('truncation_warning') or ''
+    assert '全市场请求' not in warn
+    assert '疑似被上游静默截断' not in warn
+    assert 'text_preview' not in r0
+
+    seen.clear()
+    res_sym = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        **kwargs, symbol='8841431.WI',
+    )))
+    s0 = res_sym['results'][0]
+    assert seen == [('get_stock_kline', {
+        'windcode': '8841431.WI', 'begin_date': '2026-12-15', 'end_date': '2026-12-18', 'period': '10',
+    })]
+    assert res_sym['mode'] == 'single'
+    assert s0['tool'] == 'get_stock_kline'
+    assert s0['status'] == 'ok'
+    assert s0['row_count'] == 4
+    assert s0.get('truncated') is not True
+    assert '全市场请求' not in (s0.get('truncation_warning') or '')
+    assert 'text_preview' not in s0
+
+
+def test_recorded_two_wi_text_only_is_not_all_market_truncated(home, monkeypatch):
+    days = ['2026-12-15', '2026-12-16']
+    seen = []
+
+    async def fake_invoke(name, query, timeout):
+        call = query['generic_call']
+        seen.append(call['arguments']['windcode'])
+        return _kline_raw_days(call['arguments']['windcode'], days)
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request=RECORDED_TWO_WI, start_date='2026-12-15', end_date='2026-12-18',
+        providers=['wind'],
+    )))
+    r0 = res['results'][0]
+    assert seen == ['8841431.WI', '868008.WI']
+    assert r0['status'] == 'ok'
+    assert r0['row_count'] == 4
+    assert r0.get('truncated') is not True
+    assert '全市场请求' not in (r0.get('truncation_warning') or '')
+    assert r0.get('missing_symbols') in (None, [])
+    assert 'text_preview' not in r0
 
 
 def _kline_calls(monkeypatch):
@@ -557,6 +636,40 @@ def test_genuine_fundamentals_still_calls_fundamentals(home, monkeypatch):
     assert seen == ['get_stock_fundamentals']
     assert r0['tool'] == 'get_stock_fundamentals'
     assert r0['status'] == 'ok'
+
+
+def test_fundamentals_row_cap_warning_names_range_start(home, monkeypatch):
+    days = []
+    day = date(2000, 1, 4)
+    while len(days) < 100:
+        if day.weekday() < 5:
+            days.append(day.isoformat())
+        day += timedelta(days=1)
+    days[-1] = '2000-06-12'
+
+    async def fake_invoke(name, query, timeout):
+        return _table_raw(
+            ['证券代码', '日期', '市盈率TTM'],
+            [['868008.WI', d, 12.3] for d in days],
+        )
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request='指数代码868008.WI的每日市盈率PE_TTM',
+        symbol='868008.WI', scope='index',
+        start_date='2000-01-01', end_date='2026-12-18',
+        providers=['wind'], tool_overrides={'wind': 'get_stock_fundamentals'},
+    )))
+    r0 = res['results'][0]
+    assert r0['tool'] == 'get_stock_fundamentals'
+    assert r0['row_count'] == 100
+    assert r0.get('truncated') is True
+    assert r0['coverage'].get('upstream_row_limit') == 100
+    warn = r0.get('truncation_warning') or r0['coverage'].get('note') or ''
+    assert '起始端' in warn
+    assert '不是区间末尾' in warn
+    assert '全市场请求' not in warn
+    assert 'text_preview' not in r0
 
 
 def test_pe_request_is_not_routed_to_kline(home, monkeypatch):

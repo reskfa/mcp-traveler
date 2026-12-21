@@ -130,6 +130,18 @@ def _looks_like_row_cap(n):
     return n in (100, 200)
 
 
+def _returned_window_is_range_start(start, end, first_date, last_date):
+    """True when returned dates sit at the beginning of the requested range (no extra fetch)."""
+    if not (start and end and first_date and last_date):
+        return False
+    try:
+        start_gap=(date.fromisoformat(first_date)-date.fromisoformat(start)).days
+        end_gap=(date.fromisoformat(end)-date.fromisoformat(last_date)).days
+    except ValueError:
+        return False
+    return start_gap <= 14 and end_gap > 30
+
+
 def coverage(raw, data, query=None):
     text=json.dumps(raw,ensure_ascii=False)
     partial=bool(re.search(r'以下为部分数据|仅[展示返回]+前\s*\d+|部分数据展示|数据已截断',text))
@@ -197,6 +209,8 @@ def coverage(raw, data, query=None):
             result['note']='部分拆分窗口取数失败，已保留其余结果；当前结果不是完整时间序列。'
         else:
             result['note']='上游结果被截断或只展示部分数据；当前结果不是完整时间序列。'
+            if _returned_window_is_range_start(start, end, result.get('first_date'), result.get('last_date')):
+                result['note']+=' 返回行是请求区间起始端，不是区间末尾。'
         if start and end:
             result.setdefault('requested_range', {'start_date':start,'end_date':end})
             result.setdefault('actual_range', {'start_date':result['first_date'],'end_date':result['last_date']})

@@ -192,6 +192,21 @@ def test_identity_conflict_does_not_mix_csi_and_stock():
     assert conflict is None and aligned[0]['证券代码'] == '000922.CSI'
 
 
+def test_row_cap_warning_says_returned_rows_are_range_start():
+    data = [{'symbol': '868008.WI', 'date': (date(2000, 1, 4) + timedelta(days=i)).isoformat(),
+             'pe_ttm': 20 + i * 0.01} for i in range(100)]
+    data[-1]['date'] = '2000-06-12'
+    q = {'dataset': 'valuations', 'provider': 'wind', 'symbol': '868008.WI',
+         'start_date': '2000-01-01', 'end_date': '2026-12-18', 'fields': ['pe_ttm'], 'frequency': 'daily'}
+    cov = coverage([{'provider': 'wind'}], data, query=q)
+    assert cov.get('truncated') is True
+    assert cov.get('upstream_row_limit') == 100
+    assert cov['actual_range']['start_date'] == '2000-01-04'
+    assert cov['actual_range']['end_date'] == '2000-06-12'
+    assert '起始端' in cov['note']
+    assert '不是区间末尾' in cov['note']
+
+
 def test_wind_index_window_marked_truncated_without_swallowing_failed_chunk():
     data = [{'symbol': '932000.CSI', 'date': (date(2013, 12, 31) + timedelta(days=i)).isoformat(),
              'close': 1000 + i} for i in range(100)]

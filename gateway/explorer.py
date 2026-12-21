@@ -271,11 +271,42 @@ class SaveExploredFieldRequest(BaseModel):
 
 
 def _query_mode(req: ExploreFieldRequest) -> Literal['single', 'batch', 'market']:
+    """Routing mode: omitted symbol/symbols is still all-market (do not infer from request text)."""
     if req.symbol:
         return 'single'
     if req.symbols:
         return 'batch'
     return 'market'
+
+
+def _truncation_query_mode(
+    req: ExploreFieldRequest,
+    desc: dict | None = None,
+    queried_symbols: list[str] | None = None,
+) -> Literal['single', 'batch', 'market']:
+    """Mode for silent all-market truncation detection only.
+
+    Routing still uses `_query_mode`. If the caller omitted symbol/symbols but the
+    request text names explicit securities and the gateway actually queried them,
+    treat one name as single and several as a batch.
+    """
+    if req.symbol:
+        return 'single'
+    if req.symbols:
+        return 'batch'
+    named = _explicit_codes_in_text(req.request)
+    if not named:
+        return 'market'
+    queried = [s for s in (queried_symbols or []) if s]
+    if queried:
+        hit = [s for s in named if s in set(queried)]
+        if not hit:
+            return 'market'
+        return 'single' if len(hit) == 1 else 'batch'
+    uniq = (desc or {}).get('unique_symbols') or 0
+    if uniq <= 0 or uniq > len(named):
+        return 'market'
+    return 'single' if len(named) == 1 else 'batch'
 
 
 def _resolve_route(c: dict, req: ExploreFieldRequest) -> list[str]:
@@ -592,10 +623,16 @@ def _apply_index_row_guards(req: ExploreFieldRequest, rows: list[dict], raw):
     return rows, raw, hints, identity
 
 
-def _detect_market_truncation(req: ExploreFieldRequest, desc: dict, cov_status: str) -> tuple[bool, str | None]:
+def _detect_market_truncation(
+    req: ExploreFieldRequest,
+    desc: dict,
+    cov_status: str,
+    queried_symbols: list[str] | None = None,
+) -> tuple[bool, str | None]:
     # Explicit symbol batches are never "all-market truncated"; Choice "部分数据" banners
-    # on a 5-name request used to false-alarm here.
-    if _query_mode(req) != 'market' or desc['row_count'] == 0:
+    # on a 5-name request used to false-alarm here. Text-named codes that the gateway
+    # actually queried are single/batch for this check, even when symbol/symbols were omitted.
+    if _truncation_query_mode(req, desc, queried_symbols) != 'market' or desc['row_count'] == 0:
         return False, None
     if cov_status == 'partial':
         return True, '【警告】上游明确提示数据已截断，切勿当作完整样本。'
@@ -1208,7 +1245,8 @@ async def _probe_mcp_provider(provider: str, req: ExploreFieldRequest, p: dict, 
         desc = describe_rows(rows, summary['columns'])
         if rows:
             csv_path, desc = write_csv_and_describe(rows, config.ROOT / 'local/explorations' / f'{exp_id}_{provider}.csv', summary['columns'])
-        truncated, trunc_warn = _detect_market_truncation(req, desc, cov.get('status', ''))
+        truncated, trunc_warn = _detect_market_truncation(
+            req, desc, cov.get('status', ''), queried_symbols=wanted_kline or None)
         if cov.get('truncated'):
             truncated = True
             trunc_warn = trunc_warn or cov.get('note')
