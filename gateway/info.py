@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from . import config, core
 from .generic_data import cached_tools, ensure_tools
-from .market_provider import normalize_symbol
+from .market_provider import is_cb_symbol, normalize_symbol
 from .parsing import json_objects, norm_date
 from .tabular import (
     MAX_MCP_PREVIEW_BYTES,
@@ -374,7 +374,133 @@ def _parse_tdx_rows(raw) -> list[dict]:
     return []
 
 
-def _normalize_row(raw_row: dict, *, kind: str, provider: str, tool: str, symbol: str | None) -> dict | None:
+def _codes_in_text(text: str | None) -> list[str]:
+    return re.findall(r'\d{6}', text or '')
+
+
+def _accepted_code6(accepted: list[str] | None) -> set[str]:
+    out = set()
+    for item in accepted or []:
+        code = _code6(item)
+        if code:
+            out.add(code)
+    return out
+
+
+def _row_symbol_from_upstream(raw_symbol, title: str, *, kind: str, request_symbol: str | None,
+                              accepted: list[str] | None) -> str | None:
+    """Keep upstream identity. Never stamp the request code onto a mismatched item."""
+    extracted = None
+    if raw_symbol and _CODE6_RE.fullmatch(str(raw_symbol).strip()):
+        extracted = normalize_symbol(raw_symbol) or str(raw_symbol).strip().upper()
+    accepted6 = _accepted_code6(accepted or ([request_symbol] if request_symbol else []))
+    title_codes = _codes_in_text(title)
+    foreign = [code for code in title_codes if code not in accepted6]
+    extracted6 = _code6(extracted)
+    if extracted and accepted6 and extracted6 not in accepted6:
+        return extracted
+    if kind == 'announcement' and foreign:
+        return normalize_symbol(foreign[0]) or foreign[0]
+    if extracted:
+        return extracted
+    return request_symbol
+
+
+def _announcement_matches(row: dict, accepted: list[str]) -> bool:
+    if not accepted:
+        return True
+    accepted6 = _accepted_code6(accepted)
+    row6 = _code6(row.get('symbol'))
+    if row6 and row6 in accepted6:
+        return True
+    blob = f"{row.get('title') or ''} {row.get('summary') or ''}"
+    return bool(set(_codes_in_text(blob)) & accepted6)
+
+
+async def _lookup_cb_underlying(symbol: str) -> str | None:
+    if not is_cb_symbol(symbol):
+        return None
+    try:
+        c = config.load()
+        tushare = c.get('providers', {}).get('tushare') or {}
+        if not core.available('tushare', tushare):
+            return None
+        raw = await core.invoke(
+            'tushare',
+            {'sdk_probe': {'api_name': 'cb_basic', 'kwargs': {
+                'ts_code': symbol, 'fields': 'ts_code,stk_code,stk_short_name'}}},
+            15,
+        )
+        rows = raw.get('rows') if isinstance(raw, dict) else []
+        for row in rows or []:
+            ns = normalize_symbol(row.get('stk_code'))
+            if ns and ns != symbol:
+                return ns
+    except Exception:
+        return None
+    return None
+
+
+async def _announcement_plan(req: InfoSearchRequest) -> dict:
+    searched = [req.symbol] if req.symbol else []
+    accepted = list(searched)
+    underlying = None
+    if req.kind == 'announcement' and req.symbol and is_cb_symbol(req.symbol):
+        underlying = await _lookup_cb_underlying(req.symbol)
+        if underlying:
+            searched.append(underlying)
+            accepted.append(underlying)
+    return {'searched': searched, 'accepted': accepted, 'underlying': underlying}
+
+
+def _mismatch_reason(req: InfoSearchRequest, mismatched: list[dict], plan: dict | None) -> str:
+    codes = []
+    for row in mismatched:
+        code = _code6(row.get('symbol'))
+        if code and code not in codes:
+            codes.append(code)
+        for extra in _codes_in_text(row.get('title') or ''):
+            if extra not in codes:
+                codes.append(extra)
+    shown = '、'.join(codes[:6])
+    reason = (
+        f'上游返回了 {len(mismatched)} 条公告，但证券代码与请求 {req.symbol} 不一致'
+        + (f'（如 {shown}）' if shown else '')
+        + '，没有匹配结果。'
+    )
+    if plan and plan.get('underlying'):
+        reason += f' 已按转债 {req.symbol} 及正股 {plan["underlying"]} 检索。'
+    return reason
+
+
+def _finish_announcements(provider: str, tool: str, parsed: list[dict | None], req: InfoSearchRequest, *,
+                          elapsed: float, extra_truncated: bool = False, raw_n: int | None = None,
+                          plan: dict | None = None) -> dict:
+    rows = _filter_rows([r for r in parsed if r], req)
+    accepted = (plan or {}).get('accepted') or ([req.symbol] if req.symbol else [])
+    mismatched: list[dict] = []
+    if req.symbol:
+        matched = [r for r in rows if _announcement_matches(r, accepted)]
+        mismatched = [r for r in rows if r not in matched]
+        if not matched:
+            return _source_result(
+                provider, status='empty', tool=tool, rows=[], truncated=False, elapsed=elapsed,
+                reason=_mismatch_reason(req, mismatched, plan),
+            )
+        rows = matched
+    kept, truncated = _clip(rows, req.limit, extra_truncated=extra_truncated or (
+        raw_n is not None and raw_n >= CHOICE_DOC_SIZE_MAX
+    ))
+    result = _source_result(provider, status='ok' if kept else 'empty', tool=tool,
+                            rows=kept, truncated=truncated, elapsed=elapsed)
+    if plan:
+        result['searched_symbols'] = plan.get('searched')
+        result['underlying_symbol'] = plan.get('underlying')
+    return result
+
+
+def _normalize_row(raw_row: dict, *, kind: str, provider: str, tool: str, symbol: str | None,
+                   accepted: list[str] | None = None) -> dict | None:
     title = _plain(_pick(raw_row, TITLE_KEYS), 160)
     if not title:
         return None
@@ -383,9 +509,9 @@ def _normalize_row(raw_row: dict, *, kind: str, provider: str, tool: str, symbol
     if published is not None:
         published_at = norm_date(published) or _plain(published, 32)
     raw_symbol = _pick(raw_row, ('symbol', '证券代码', '股票代码', '代码'))
-    row_symbol = symbol
-    if raw_symbol and _CODE6_RE.fullmatch(str(raw_symbol).strip()):
-        row_symbol = normalize_symbol(raw_symbol) or row_symbol
+    row_symbol = _row_symbol_from_upstream(
+        raw_symbol, title, kind=kind, request_symbol=symbol, accepted=accepted,
+    )
     source = _plain(_pick(raw_row, SOURCE_KEYS), 40) or provider
     url = _plain(_pick(raw_row, URL_KEYS), 300)
     body_raw = _pick(raw_row, BODY_KEYS)
@@ -875,7 +1001,10 @@ async def _choice_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
         topic = '券商研报观点评级目标价'
     elif kind == 'news':
         topic = '财经新闻媒体报道，只要新闻不要研报评级公告或附件'
+    plan = await _announcement_plan(req) if kind == 'announcement' else None
     entity = _search_entity(kind, req)
+    if plan and plan.get('underlying') and req.symbol:
+        entity = f'{req.symbol} {plan["underlying"]}'
     query = f'查询{entity} {when}的{topic}'.strip()
     t0 = time.monotonic()
     if kind != 'news':
@@ -901,9 +1030,17 @@ async def _choice_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
             'choice', tool_name, {'query': query, 'size': size, 'chunkType': 'chunk'}, 45,
         )
         raw_rows = _parse_choice_rows(raw)
-        parsed = [_normalize_row(r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol)
-                  for r in raw_rows]
+        parsed = [_normalize_row(
+            r, kind=kind, provider='choice', tool=tool_name, symbol=req.symbol,
+            accepted=(plan or {}).get('accepted'),
+        ) for r in raw_rows]
         elapsed = time.monotonic() - t0
+        if kind == 'announcement':
+            return _finish_announcements(
+                'choice', tool_name, parsed, req, elapsed=elapsed,
+                extra_truncated=len(raw_rows) >= CHOICE_DOC_SIZE_MAX,
+                raw_n=len(raw_rows), plan=plan,
+            )
         rows = _select_research(_filter_rows([r for r in parsed if r], req), req)
         kept, truncated = _clip(rows, req.limit, extra_truncated=len(raw_rows) >= CHOICE_DOC_SIZE_MAX)
         return _source_result('choice', status='ok' if kept else 'empty', tool=tool_name,
@@ -947,8 +1084,12 @@ async def _tdx_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     else:
         start, end = None, None
     asked = min(req.limit, 50)
+    plan = await _announcement_plan(req) if kind == 'announcement' else None
+    entity = _search_entity(kind, req)
+    if plan and plan.get('underlying') and req.symbol:
+        entity = f'{req.symbol} {plan["underlying"]}'
     args = {
-        'query': f'{_search_entity(kind, req)} {KIND_LABELS[kind]}'.strip(),
+        'query': f'{entity} {KIND_LABELS[kind]}'.strip(),
         'top_k': asked,
     }
     if start and end:
@@ -961,13 +1102,18 @@ async def _tdx_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
         args['keywords'] = keywords
     t0 = time.monotonic()
     raw = await _invoke_document('tdx', tool_name, args, 45)
-    parsed = [_normalize_row(r, kind=kind, provider='tdx', tool=tool_name, symbol=req.symbol) for r in _parse_tdx_rows(raw)]
+    parsed = [_normalize_row(
+        r, kind=kind, provider='tdx', tool=tool_name, symbol=req.symbol,
+        accepted=(plan or {}).get('accepted'),
+    ) for r in _parse_tdx_rows(raw)]
     elapsed = time.monotonic() - t0
     if kind == 'news':
         # top_k is not forwarded by 通达信; a full page cannot be continued.
         return _finish_news(
             'tdx', tool_name, parsed, req, elapsed=elapsed, requested_n=asked, fetched_n=len(parsed),
         )
+    if kind == 'announcement':
+        return _finish_announcements('tdx', tool_name, parsed, req, elapsed=elapsed, plan=plan)
     rows = _select_research(_filter_rows([r for r in parsed if r], req), req)
     unique = _dedupe_news(rows, research=bool(req.topic))
     kept, truncated = _clip(unique, req.limit)
@@ -1014,7 +1160,11 @@ async def _akshare_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
         return _source_result('akshare', status='unavailable',
                               reason=f'AKShare {api} 需要证券代码，关键词检索请改用 Choice / 通达信 / 盈米',
                               tool=api)
-    code = _code6(req.symbol)
+    plan = await _announcement_plan(req) if kind == 'announcement' else None
+    search_symbol = req.symbol
+    if plan and plan.get('underlying'):
+        search_symbol = plan['underlying']
+    code = _code6(search_symbol)
     kwargs: dict[str, Any]
     if kind == 'news':
         kwargs = {'symbol': code}
@@ -1026,8 +1176,10 @@ async def _akshare_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
     t0 = time.monotonic()
     raw = await core.invoke('akshare', {'sdk_probe': {'api_name': api, 'kwargs': kwargs}}, 60)
     src_rows = raw.get('rows') if isinstance(raw, dict) else []
-    parsed = [_normalize_row(r, kind=kind, provider='akshare', tool=api, symbol=req.symbol)
-              for r in (src_rows or []) if isinstance(r, dict)]
+    parsed = [_normalize_row(
+        r, kind=kind, provider='akshare', tool=api, symbol=req.symbol,
+        accepted=(plan or {}).get('accepted'),
+    ) for r in (src_rows or []) if isinstance(r, dict)]
     elapsed = time.monotonic() - t0
     source_n = len(src_rows or [])
     extra = source_n >= 100
@@ -1035,6 +1187,11 @@ async def _akshare_fetch(kind: Kind, req: InfoSearchRequest) -> dict:
         return _finish_news(
             'akshare', api, parsed, req, elapsed=elapsed, extra_truncated=extra, requested_n=None,
             fetched_n=source_n,
+        )
+    if kind == 'announcement':
+        return _finish_announcements(
+            'akshare', api, parsed, req, elapsed=elapsed, extra_truncated=extra,
+            raw_n=source_n, plan=plan,
         )
     rows = _filter_rows([r for r in parsed if r], req)
     kept, truncated = _clip(rows, req.limit, extra_truncated=extra)
@@ -1230,6 +1387,9 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
         notes.append('已丢弃研报片段、附件或网页收录，不当作成功新闻。')
     if status == 'empty':
         notes.append('来源已成功检索，当前条件下没有匹配的可用新闻/公告/研报；这不是源不可用。')
+        for attempt in attempts:
+            if attempt.get('status') == 'empty' and attempt.get('reason'):
+                notes.append(attempt['reason'])
     if status == 'unavailable':
         notes.append('所选来源没有可用的新闻/公告/研报检索能力，或未配置；不是空结果。')
     if any(a.get('environment_error') for a in attempts):
@@ -1275,6 +1435,11 @@ def _package(req: InfoSearchRequest, attempts: list[dict], start: float) -> dict
         'data_path': str(folder / f'{rid}.json'),
         'download_url': f'/api/results/{rid}/csv',
     }
+    for attempt in attempts:
+        if attempt.get('searched_symbols') and 'searched_symbols' not in answer:
+            answer['searched_symbols'] = attempt['searched_symbols']
+        if attempt.get('underlying_symbol') and 'underlying_symbol' not in answer:
+            answer['underlying_symbol'] = attempt['underlying_symbol']
     if preview_omitted:
         answer['preview_notice'] = preview_notice(
             len(trimmed), len(rows), csv_path,

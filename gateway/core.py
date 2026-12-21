@@ -163,7 +163,7 @@ async def query(request:Query):
             notes.extend(name+'：'+note for note in result.get('notes',[]))
             record(name,True);filled=0
             if data is None or (not data and q['dataset'].startswith('cb_')):
-                data=[{'symbol':r['symbol'],'date':r.get('date'),**({'event_id':r['event_id']} if 'event_id' in r else {}),**{f:r.get(f) for f in request.fields}} for r in rows]
+                data=[{'symbol':r['symbol'],'date':r.get('date'),**({'event_id':r['event_id']} if 'event_id' in r else {}),**{f:r.get(f) for f in request.fields},**({'suspend_or_placeholder':True} if r.get('suspend_or_placeholder') else {})} for r in rows]
                 provenance=[{f:name for f in request.fields if r.get(f) is not None} for r in data]
                 filled=sum(len(p) for p in provenance)
             else:
@@ -175,6 +175,10 @@ async def query(request:Query):
                         if q['dataset'] in ['daily_prices','etf_daily'] and q['adjust']!='none' and f in ['open','high','low','close','pre_close']:continue
                         if row.get(f) is None and extra.get(f) is not None:
                             row[f]=extra[f];provenance[i][f]=name;filled+=1
+                    if extra.get('suspend_or_placeholder') and row.get('close') is None:
+                        row['suspend_or_placeholder']=True
+                    elif row.get('close') is not None:
+                        row.pop('suspend_or_placeholder', None)
             if filled or not contributors:
                 contributors.append(name);upstreams.append(result.get('upstream',name))
             missing=[f for f in request.fields if (not data and q['dataset'].startswith('cb_')) or any(r.get(f) is None for r in data)]
@@ -214,12 +218,17 @@ async def query(request:Query):
         if queried_meta.get('queried_symbol'):
             notes.append('实际查询代码 '+queried_meta['queried_symbol']+(('（'+queried_meta['actual_name']+'）') if queried_meta.get('actual_name') else ''))
     csv_cols=['symbol','date']+list(request.fields) if data else None
+    if data and any(r.get('suspend_or_placeholder') for r in data):
+        csv_cols=list(csv_cols)+['suspend_or_placeholder']
     csv_path,desc=write_csv_and_describe(data,folder/f'{rid}.csv',csv_cols)
     index_empty=bool(is_index_symbol(q.get('symbol')) and q.get('dataset')=='daily_prices' and not data)
+    cb_empty=bool(not data and str(q.get('dataset') or '').startswith('cb_'))
     if index_empty:
         notes.append('上游未返回该指数日线，不能视为取数成功或完整。')
-    complete=not missing and data_coverage['status'] not in {'partial','empty'} and not index_empty and not data_coverage.get('truncated')
-    status=('unsupported' if unsupported else ('empty' if index_empty else 'success'))
+    if cb_empty:
+        notes.append('该区间没有返回行情。' if q['dataset']=='cb_daily' else '当前查询没有返回记录。')
+    complete=not missing and data_coverage['status'] not in {'partial','empty'} and not index_empty and not cb_empty and not data_coverage.get('truncated')
+    status=('unsupported' if unsupported else ('empty' if index_empty or cb_empty else 'success'))
     answer={'status':status,'requested_provider':request.provider,'alternatives':[{'dataset':'cb_basic','fields':['call_clause','put_clause','reset_clause'],'description':'当前合同条款原文（非历史公告）','provider':'auto'}] if unsupported else [],'coverage':data_coverage,'id':rid,'dataset':q['dataset'],'provider':contributors[0] if len(contributors)==1 else ('mixed' if contributors else None),'providers':contributors,'upstream':' + '.join(upstreams),'query':q,'fetched_at':now(),'elapsed_seconds':round(time.monotonic()-start,2),'row_count':len(data),'csv_path':csv_path,'data':data[:100],'field_sources':provenance[:100],'missing_fields':missing,'complete':complete,'fields':{f:{'label':FIELDS[q['dataset']][f],'unit':UNITS[q['dataset']][f],'source_definitions':source_definitions(q['dataset'],f,contributors),**{k:v for k,v in dictionary_fields(q['dataset'])[f].items() if k in ['data_type','group','record_schema']}} for f in request.fields},'notes':notes,'attempts':attempts,'raw_path':str(folder/f'{rid}.raw.json'),'data_path':str(folder/f'{rid}.json'),'download_url':f'/api/results/{rid}/csv','raw_url':f'/api/results/{rid}/raw',**{k:v for k,v in queried_meta.items() if v}}
     config.write_json(folder/f'{rid}.json',config.redact({**answer,'data':data,'field_sources':provenance}))
     redacted=config.redact(answer)

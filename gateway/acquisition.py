@@ -240,6 +240,7 @@ def fixed_technical(recipe,bindings,q,sdk):
 
 
 def acquire(provider,q,sdk=None,remote=None):
+    from .market_provider import CB_PLACEHOLDER_FLAG
     steps=plan(provider,q['dataset'],q['fields'])
     if not steps:raise RuntimeError('字典中当前来源没有所请求字段的取数方案')
     merged={};raw=[];notes=[];upstreams=[]
@@ -271,5 +272,9 @@ def acquire(provider,q,sdk=None,remote=None):
             target=merged.setdefault((row['symbol'],row['date'],row.get('event_id')),{'symbol':row['symbol'],'date':row['date'],**({'event_id':row['event_id']} if 'event_id' in row else {}),**{f:None for f in q['fields']}})
             for f in bindings:
                 if target.get(f) is None and row.get(f) is not None:target[f]=row[f]
+            if row.get(CB_PLACEHOLDER_FLAG) and target.get('close') is None:
+                target[CB_PLACEHOLDER_FLAG]=True
+            elif target.get('close') is not None:
+                target.pop(CB_PLACEHOLDER_FLAG, None)
     if q['dataset']=='basic_info' and not merged:raise RuntimeError('基本信息取数方案均失败：'+'；'.join(notes))
     return {'data':list(merged.values()),'raw':raw,'notes':list(dict.fromkeys(notes)),'upstream':' + '.join(dict.fromkeys(upstreams))}

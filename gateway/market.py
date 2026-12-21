@@ -14,9 +14,10 @@ from pydantic import BaseModel, Field, model_validator
 
 from . import config, core
 from .market_provider import (
-    CAPABILITIES, INDEX_SYMBOL_RE, MARKET_FIELDS, STOCK_SYMBOL_RE,
-    is_cb_symbol, is_etf_symbol, is_index_symbol, normalize_symbol,
-    tushare_prefers_symbol_range,
+    CAPABILITIES, CB_PLACEHOLDER_FLAG, INDEX_SYMBOL_RE,
+    OPTIONAL_UNRETURNED_FIELDS, STOCK_SYMBOL_RE,
+    is_cb_symbol, is_etf_symbol, is_index_symbol, market_fields_for,
+    normalize_symbol, tushare_prefers_symbol_range,
 )
 
 
@@ -27,11 +28,16 @@ FIELD_META = {
     'open': ('开盘价', '元'), 'high': ('最高价', '元'), 'low': ('最低价', '元'), 'close': ('收盘价', '元'),
     'volume': ('成交量', '股/手'), 'amount': ('成交额', '元'), 'turnover_rate': ('换手率', '%'),
     'pre_close': ('前收盘价', '元'), 'pct_change': ('涨跌幅', '%'),
+    'conversion_value': ('转股价值（平价）', '元/100元面值'),
+    'conversion_premium': ('转股溢价率', '%'),
+    'bond_floor': ('纯债价值（债底）', '元/100元面值'),
+    'bond_floor_premium': ('纯债溢价率', '%'),
     'name': ('证券简称', ''), 'list_date': ('上市日期', ''), 'delist_date': ('退市/摘牌日期', ''),
     'return_pct': ('区间价格收益率', '%'), 'return_method': ('收益计算方式', ''),
     'window_start': ('窗口开始日', ''), 'window_end': ('窗口结束日', ''), 'baseline_date': ('基准日', ''),
     'close_baseline': ('基准日复权收盘价', '元'), 'close_end': ('结束日复权收盘价', '元'),
     'provider': ('收益序列来源', ''), 'rank': ('排名', ''),
+    CB_PLACEHOLDER_FLAG: ('停牌或占位', ''),
 }
 
 MARKET_DEFAULTS = {
@@ -127,8 +133,13 @@ class MarketDailyRequest(BaseModel):
         if self.scope == 'convertible_bond' and self.adjust != 'none':
             raise ValueError('转债不接受复权参数')
         self.fields = list(dict.fromkeys(self.fields or ['close', 'pct_change']))
-        if set(self.fields) - set(MARKET_FIELDS):
-            raise ValueError('包含不支持的市场日线字段')
+        allowed = market_fields_for(self.scope)
+        bad = sorted(set(self.fields) - set(allowed))
+        if bad:
+            raise ValueError(
+                f'包含不支持的市场日线字段：{", ".join(bad)}；'
+                f'当前 scope={self.scope} 允许：{", ".join(allowed)}'
+            )
         if self.sort_by == 'pct_change' and self.start_date != self.end_date:
             raise ValueError('按单日涨跌幅排序时start_date必须等于end_date')
         return self
@@ -322,6 +333,34 @@ async def _calendar(start_date, end_date, provider, c, deadline, settings):
     raise ValueError(f'市场查询需要可用的交易日历（{detail}）')
 
 
+def _symbol_expected_dates(calendar, listing):
+    """Narrow the calendar to a security's list_date/delist_date when known."""
+    if not listing:
+        return list(calendar)
+    start = listing.get('list_date')
+    end = listing.get('delist_date')
+    if not start and not end:
+        return list(calendar)
+    out = []
+    for day in calendar:
+        if start and day < start:
+            continue
+        if end and day > end:
+            continue
+        out.append(day)
+    return out
+
+
+def _never_returned_optional_fields(fields, rows):
+    if not rows:
+        return set()
+    empty = set()
+    for field in fields:
+        if field in OPTIONAL_UNRETURNED_FIELDS and all(row.get(field) is None for row in rows):
+            empty.add(field)
+    return empty
+
+
 def _filter_universe(data, start_date, end_date):
     selected = []
     unknown = []
@@ -498,6 +537,10 @@ def _merge_result(rows, provenance, result, provider, request, allowed_symbols):
             if target.get(field) is None:
                 target[field] = value
                 sources[field] = provider
+        if item.get(CB_PLACEHOLDER_FLAG) and target.get('close') is None:
+            target[CB_PLACEHOLDER_FLAG] = True
+        elif target.get('close') is not None:
+            target.pop(CB_PLACEHOLDER_FLAG, None)
 
 
 def _sort_daily(rows, provenance, request):
@@ -550,14 +593,24 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
     universe_info = {'requested_count': len(request.symbols or []), 'resolved_count': len(request.symbols or []),
                      'complete': request.symbols is not None, 'unknown': [], 'conflicts': []}
     symbols = request.symbols
+    listing_by_symbol = {}
     if symbols is None:
         directory_provider = request.provider if CAPABILITIES.get(request.provider, {}).get('universe') else 'auto'
         directory = await _load_universe(MarketUniverseRequest(scope=request.scope, provider=directory_provider), c, deadline, settings)
         symbols, unknown = _filter_universe(directory['data'], request.start_date, request.end_date)
+        listing_by_symbol = {row['symbol']: row for row in directory['data']}
         universe_info = {**directory['universe'], 'requested_count': len(symbols), 'resolved_count': len(symbols), 'unknown': unknown}
         attempts.extend(directory['attempts']); raws.extend(directory['raws']); notes.extend(directory['notes'])
         if not symbols:
             raise core.QueryFailure(attempts)
+    elif request.scope == 'convertible_bond':
+        directory_provider = request.provider if CAPABILITIES.get(request.provider, {}).get('universe') else 'auto'
+        try:
+            directory = await _load_universe(MarketUniverseRequest(scope=request.scope, provider=directory_provider), c, deadline, settings)
+            listing_by_symbol = {row['symbol']: row for row in directory['data'] if row['symbol'] in set(symbols)}
+            attempts.extend(directory['attempts']); raws.extend(directory['raws'])
+        except Exception:
+            listing_by_symbol = {}
     if only_dates is not None:
         selected_dates = set(only_dates)
         calendar = [day for day in calendar if day in selected_dates]
@@ -620,11 +673,15 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
     data = [row for row, sources in pairs]
     data_sources = [sources for row, sources in pairs]
     per_symbol = {}
+    never_returned = _never_returned_optional_fields(request.fields, list(rows.values()))
+    expected_total = 0
     for symbol in symbols:
-        expected_dates = set(calendar)
+        expected_dates = set(_symbol_expected_dates(calendar, listing_by_symbol.get(symbol)))
+        expected_total += len(expected_dates)
         actual_dates = {day for sym, day in rows if sym == symbol}
         symbol_rows = [row for (sym, day), row in rows.items() if sym == symbol]
         missing_fields = sorted({field for row in symbol_rows for field in request.fields if row.get(field) is None})
+        status_missing = [field for field in missing_fields if field not in never_returned]
         errors = [outcome.get('error') for outcome in task_outcomes
                   if outcome['status'] in {'error', 'timeout'} and symbol in (outcome['task']['call'].get('symbols') or [])]
         not_attempted = any(outcome['status'] == 'not_attempted' and symbol in (outcome['task']['call'].get('symbols') or []) for outcome in task_outcomes)
@@ -635,7 +692,7 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
             status = 'failed'
         elif not symbol_rows:
             status = 'missing'
-        elif errors or missing_dates or missing_fields or not_attempted:
+        elif errors or missing_dates or status_missing or not_attempted:
             status = 'partial'
         else:
             status = 'success'
@@ -643,7 +700,9 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
                               'missing_dates': missing_dates, 'missing_fields': missing_fields, 'errors': list(dict.fromkeys(filter(None, errors)))}
     failed_tasks = any(outcome['status'] != 'success' or not outcome['result'].get('complete', True) for outcome in task_outcomes)
     truncated = any(outcome['status'] == 'success' and outcome['result'].get('truncated') for outcome in task_outcomes)
-    missing_cells = any(row.get(field) is None for row in rows.values() for field in request.fields)
+    missing_cells = any(
+        row.get(field) is None for row in rows.values()
+        for field in request.fields if field not in never_returned)
     timed_out = any(outcome['status'] in {'timeout', 'not_attempted'} for outcome in task_outcomes)
     if timed_out:
         notes.append('部分请求因时限中止，已保留已成功的数据；complete=false，不能当作完整结果')
@@ -651,7 +710,7 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
         item['status'] == 'success' for item in per_symbol.values()) and bool(data) and not timed_out
     actual_dates = sorted({row['date'] for row in data})
     coverage = {'status': 'complete' if complete else 'partial' if data else 'empty',
-                'expected_rows': len(symbols) * len(calendar), 'returned_rows': len(data), 'returned_symbols': len({row['symbol'] for row in data}),
+                'expected_rows': expected_total, 'returned_rows': len(data), 'returned_symbols': len({row['symbol'] for row in data}),
                 'symbols': per_symbol, 'ranking_complete': False}
     return {'status': 'success' if complete else 'empty' if not data else 'partial', 'complete': complete,
             'scope': request.scope, 'universe': universe_info,

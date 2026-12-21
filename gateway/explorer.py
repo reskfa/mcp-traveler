@@ -180,7 +180,11 @@ CHOICE_MAX_WIDE_SYMBOL_COLUMNS = 11
 CHOICE_MAX_CONCURRENCY = 5
 CHOICE_MAX_ISOLATION_CALLS = 40
 TUSHARE_PROBE_ROW_CAP = 6000
-TUSHARE_UPSTREAM_ROW_CAPS = (3000, 5000, 6000)
+TUSHARE_UPSTREAM_ROW_CAPS = (2000, 3000, 5000, 6000)
+TUSHARE_NATIVE_UNITS = {
+    'cb_daily': {'amount': '万元'},
+    'daily_basic': {'total_mv': '万元', 'circ_mv': '万元'},
+}
 _CN_TZ = timezone(timedelta(hours=8))
 
 
@@ -1337,16 +1341,40 @@ def _tushare_market_row_cap(rows: list[dict], kwargs: dict) -> int | None:
     return None
 
 
+def _tushare_explore_units(api_name: str, rows: list[dict]) -> dict:
+    spec = TUSHARE_NATIVE_UNITS.get(api_name) or {}
+    if not spec:
+        return {}
+    if not rows:
+        return dict(spec)
+    present = set()
+    for row in rows[:80]:
+        present.update(row)
+    return {key: unit for key, unit in spec.items() if key in present}
+
+
+def _sdk_row_dates(rows: list[dict]) -> list[str]:
+    from .parsing import norm_date
+    return sorted({d for row in rows if (d := norm_date(row.get('trade_date') or row.get('date') or row.get('日期')))})
+
+
 def _sdk_looks_unfiltered(req: ExploreFieldRequest, rows: list[dict], kwargs: dict) -> bool:
     wanted = [normalize_symbol(s) or s for s in (req.symbols or ([req.symbol] if req.symbol else []))]
     if not wanted or not rows:
         return False
     got = {code for row in rows if (code := _sdk_row_code(row))}
-    if len(rows) >= TUSHARE_PROBE_ROW_CAP:
+    wanted_set = set(wanted)
+    identity = bool(kwargs.get('ts_code') or kwargs.get('index_code'))
+    # Do not treat row_count >= 6000 as unfiltered when the requested codes are present.
+    if wanted_set <= got:
+        if identity:
+            return False
+        if len(got) <= max(len(wanted) * 5, 30):
+            return False
         return True
-    if not kwargs.get('ts_code') and not kwargs.get('index_code') and len(got) > max(len(wanted) * 5, 30):
+    if not identity and len(got) > max(len(wanted) * 5, 30):
         return True
-    if len(got) > max(len(wanted) * 5, 30) and not set(wanted) <= got:
+    if len(got) > max(len(wanted) * 5, 30) and not wanted_set <= got:
         return True
     return False
 
@@ -1431,13 +1459,19 @@ async def _sdk_fetch_rows(provider: str, top: dict, req: ExploreFieldRequest, kw
         meta.update({'truncated': True, 'note': '返回日期未覆盖请求区间，结果不完整。'})
     if provider == 'tushare' and not wanted:
         cap = _tushare_market_row_cap(rows, kwargs)
-        if cap:
+        days = _sdk_row_dates(rows)
+        first, last = (days[0], days[-1]) if days else (None, None)
+        lost_start = bool(req.start_date and first and first > req.start_date)
+        if cap and (lost_start or not req.start_date):
+            actual = f'实际 {first} 至 {last}' if first else f'返回 {len(rows)} 行'
+            requested = f'请求 {req.start_date} 至 {req.end_date}' if req.start_date else ''
+            window = f'（{requested}，{actual}）' if requested and first else f'（{actual}）'
             meta.update({
                 'truncated': True,
                 'upstream_row_limit': cap,
                 'note': (
                     f'上游 {top["api_name"]} 单次约 {cap} 行上限，'
-                    '全市场区间查询结果不完整，不能当作完整样本。'
+                    f'全市场区间查询结果不完整{window}，不能当作完整样本。'
                 ),
             })
     if wanted and rows and not meta.get('unfiltered_market_dump'):
@@ -1532,7 +1566,8 @@ async def _probe_sdk_provider(provider: str, req: ExploreFieldRequest, p: dict, 
                 cov['upstream_row_limit'] = fetch_meta['upstream_row_limit']
         cov = _annotate_explore_coverage(cov, rows)
         core.record(provider, True)
-        summary = _summarize_rows(rows, preview_limit=10)
+        units_map = _tushare_explore_units(top['api_name'], rows) if provider == 'tushare' else {}
+        summary = _summarize_rows(rows, units_map, preview_limit=10)
         csv_path = None
         desc = describe_rows(rows, summary['columns'])
         if rows:
