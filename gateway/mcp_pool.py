@@ -197,12 +197,15 @@ async def invoke_mcp_fast(name: str, query: dict[str, Any], timeout: float) -> A
         raise ValueError('尚未配置 MCP 地址')
 
     async def _run():
-        call = query.get('generic_call') or query.get('document_call')
+        call = query.get('generic_call') or query.get('document_call') or query.get('native_call')
         if call:
             if query.get('document_call'):
                 from .info import is_document_tool
                 if not is_document_tool(call.get('tool')):
                     raise ValueError('只能执行已发现的资讯/公告/研报只读工具')
+            if query.get('native_call'):
+                from .research import assert_native_tool_allowed
+                assert_native_tool_allowed(name, call.get('tool'), call.get('arguments'))
             server, tool, args = resolve_mcp_call(name, servers, call.get('tool'), call.get('arguments'))
             remote = _get_remote(name, server, key, p.get('timeout_seconds', 60))
             return await remote.rpc('tools/call', {'name': tool, 'arguments': args}, timeout=timeout)

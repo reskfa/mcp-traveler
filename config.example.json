@@ -19,6 +19,11 @@
           "url": "https://mcp.wind.com.cn/vserver_stock_data/mcp/",
           "auth_header": "Authorization",
           "auth_prefix": "Bearer "
+        },
+        "wind_tools": {
+          "url": "https://mcp.wind.com.cn/vserver_wind_tools/mcp/",
+          "auth_header": "Authorization",
+          "auth_prefix": "Bearer "
         }
       }
     },
@@ -44,6 +49,16 @@
         },
         "index_data": {
           "url": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-index-mcp",
+          "auth_header": "Authorization",
+          "auth_prefix": ""
+        },
+        "news_data": {
+          "url": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-news-mcp",
+          "auth_header": "Authorization",
+          "auth_prefix": ""
+        },
+        "edb_data": {
+          "url": "https://api-mcp.51ifind.com:8643/ds-mcp-servers/hexin-ifind-ds-edb-mcp",
           "auth_header": "Authorization",
           "auth_prefix": ""
         }

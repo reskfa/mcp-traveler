@@ -35,6 +35,10 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
   - **华泰柏瑞**：最新/历史 PCF 申赎清单（`etf_pcf_data`）、单只/全市场 ETF 资金流与资金报表（`etf_capital_flow`）、ETF 融资融券（`etf_margin_data`）、基金多周期收益风险与同类排名（`fund_return_risk`）。
   - **盈米（且慢 MCP）**：市场温度计（`market_temperature`）、单只基金诊断与 Brinson/Campisi 归因（`fund_diagnosis`）、基金组合全面诊断/回测/相关性（`portfolio_diagnosis`）、财经资讯/基金经理观点/实时 AI 解读/热点榜（`fund_research_content`）。
   - **通用逃生舱**：`fund_skill_invoke` 可直调三家全部 180+ 接口（`provider="htbr"|"efund"|"yingmi"`，`action="catalog"` 查目录）。
+- **投研直答、独立研究口径与核心 MCP 只读逃生舱**：当需要定性/综合研究简报、市场主线叙事、大类资产复盘、跨源自然语言选股，或结构化接口数据不全/跨实体加工兜底时——
+  - **`ask_research`**：并发获取 Wind 全域投研简报（`stock_get_company_updates`、`stock_get_industry_research`、`stock_get_market_narratives`、`stock_get_asset_market_performance`、`stock_get_company_earnings_estimate`、`get_financial_data`）、iFinD（`get_stock_summary`、`get_security_sections`、含 `data_source="中国证监会"` 权威信源过滤的 `search_news`、`fetch_edb`）、东方财富妙想与通达信研报摘要。返回按来源标明 `evidence_kind` 的预览，完整未截断正文落盘至 `markdown_path` / `result_path`；引用上游合成简报（`synthesized_brief`）中的关键财务/行情数值做定量结论前，仍应核对结构化数据工具。
+  - **`screen_securities`**：把多维自然语言选股/选基/选转债条件并发交给 Wind / 妙想 / iFinD / 通达信，返回各源结果、至少两家共同命中的 `consensus_symbols` 及本地 `csv_path`。
+  - **`mcp_native_invoke`**：核心四家 MCP（`wind`/`choice`/`ifind`/`tdx`）只读逃生舱。`action="catalog"` 查目录，`action="search"` 搜索工具与精确参数 schema（Wind 走全域 `vserver_wind_tools` 60+ 工具），`action="invoke"` 直接调用任意只读工具（Wind 全域子工具自动包装为 `market_call_tool`，如 `general_get_document` 读研报正文、`company_traverse_equity` 查股权穿透、`bond_get_convertible_analytics` 查转债股债性）。禁止写操作与宿主 UI 卡片工具。
 
 ## 工具
 
@@ -76,6 +80,9 @@ description: 通过羊毛伞 MCP 查询 A 股、可转债与 ETF 数据；字典
 | `search_news` | 财经新闻：个股用证券/关键词；市场用 `topic`（A股/可转债/固收+，不必给代码）；短摘要 + 本地 CSV；auto 个股先 AKShare；Choice 研报/附件不当作新闻；预览缩短不等于 truncated |
 | `search_announcements` | 上市公司公告与官方披露；正文只在 CSV |
 | `search_research_reports` | 券商研报目录（标题/评级/PDF）；个股用证券/关键词；主题用 `topic`（策略/转债/金工）；不含研报全文 |
+| `ask_research` | 投研直答/独立口径/缺数兜底：`company_brief`（个股动态综述/一致预期/摘要/研报）、`topic_brief`（行业研究/市场叙事 `market_narratives`/大类资产 `asset_performance`/权威信源新闻 `data_source`）、`fallback_qa`（开放问题直交上游语义计算/检索）；完整正文在 `markdown_path` |
+| `screen_securities` | 跨源自然语言选股/选基/选转债（Wind/妙想/iFinD/通达信并发筛选 + `consensus_symbols` 交叉验证 + `csv_path`） |
+| `mcp_native_invoke` | 核心四家 MCP（`wind`/`choice`/`ifind`/`tdx`）只读逃生舱（`action='catalog'|'search'|'invoke'`；Wind 自动支持 `vserver_wind_tools` 60+ 全域子工具） |
 | `fund_skill_invoke` | 扩展源通用调用入口（华泰柏瑞 67 / 易方达 46 / 盈米 71 接口，`action='catalog'` 查目录） |
 | `query_basic_info` | 公司档案、名称历史、行业与板块 |
 | `query_daily_prices` | 日期区间内的日线与复权 |

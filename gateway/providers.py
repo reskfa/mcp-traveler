@@ -2,6 +2,7 @@ import json
 import requests
 from . import config
 
+WIND_TOOLS_META = {'market_search_tools', 'market_call_tool'}
 IFIND_MARKET_SERVER = {
     'A股': 'stock_data', '股票': 'stock_data', '债券': 'bond_data',
     '基金': 'fund_data', '指数': 'index_data',
@@ -11,12 +12,15 @@ IFIND_TOOL_SERVER = {
     'get_stock_info': 'stock_data', 'get_stock_shareholders': 'stock_data', 'get_stock_financials': 'stock_data',
     'get_risk_indicators': 'stock_data', 'get_stock_events': 'stock_data', 'get_esg_data': 'stock_data',
     'stock_highfreq_quotes': 'stock_data', 'get_stock_sections': 'stock_data',
+    'get_security_sections': 'stock_data', 'get_help_info': 'stock_data', 'security_market_judge': 'stock_data',
     'bond_basic_info': 'bond_data', 'bond_market_data': 'bond_data', 'bond_financial_data': 'bond_data',
     'bond_special_data': 'bond_data', 'bond_highfreq_quotes': 'bond_data', 'market_statistics': 'bond_data',
     'search_funds': 'fund_data', 'get_fund_profile': 'fund_data', 'get_fund_market_performance': 'fund_data',
     'get_fund_ownership': 'fund_data', 'get_fund_portfolio': 'fund_data', 'get_fund_financials': 'fund_data',
     'get_fund_company_info': 'fund_data', 'fund_highfreq_quotes': 'fund_data', 'get_fund_sections': 'fund_data',
     'index_data': 'index_data', 'sector_data': 'index_data', 'index_highfreq_quotes': 'index_data',
+    'search_news': 'news_data', 'search_notice': 'news_data', 'search_trending_news': 'news_data',
+    'search_edb': 'edb_data', 'fetch_edb': 'edb_data', 'get_edb_data': 'edb_data',
 }
 IFIND_COMPAT_TOOLS = {
     'get_security_indicators': {
@@ -34,19 +38,35 @@ IFIND_COMPAT_TOOLS = {
     'market_statistics': {
         'bond_data': 'bond_basic_info',
     },
+    # Split edb host names the tool get_edb_data while the aggregated host calls it fetch_edb.
+    'fetch_edb': {
+        'edb_data': 'get_edb_data',
+    },
 }
 
 
 def resolve_mcp_call(name, servers, tool, args):
     """Pick the MCP server and compatibility tool for this provider call.
 
-    iFinD is split across stock/bond/fund/index hosts. Gateway recipes still
-    call get_security_indicators / search_securities / market_statistics with a
-    market argument; those names are rewritten to the live tool on the matching
-    host. Non-empty custom single-server configs keep the first entry.
+    Wind routes meta tools (market_search_tools / market_call_tool) to the
+    unified `wind_tools` server while keeping legacy stock tools on `stock_data`.
+    iFinD is split across stock/bond/fund/index/news/edb hosts. Gateway recipes
+    still call get_security_indicators / search_securities / market_statistics
+    with a market argument; those names are rewritten to the live tool on the
+    matching host. Non-empty custom single-server configs keep the first entry.
     """
     servers = servers or {}
     args = dict(args or {})
+    if name == 'wind' and servers:
+        if tool in WIND_TOOLS_META:
+            server = servers.get('wind_tools')
+            if not server or not str(server.get('url') or '').strip():
+                raise ValueError('尚未配置 Wind 全域工具 MCP 地址（wind_tools）')
+            return server, tool, args
+        server = servers.get('stock_data') or next(iter(servers.values()), None)
+        if not server or not str(server.get('url') or '').strip():
+            raise ValueError('尚未配置 MCP 地址')
+        return server, tool, args
     if name != 'ifind' or not servers:
         server = next(iter(servers.values()), None)
         if not server or not str(server.get('url') or '').strip():
@@ -56,13 +76,17 @@ def resolve_mcp_call(name, servers, tool, args):
     server_key = IFIND_MARKET_SERVER.get(market) or IFIND_TOOL_SERVER.get(tool)
     if server_key not in servers:
         server_key = next(iter(servers))
-    mapped = (IFIND_COMPAT_TOOLS.get(tool) or {}).get(server_key)
+    server = servers[server_key]
+    server_url = str(server.get('url') or '').strip()
+    if not server_url:
+        raise ValueError('尚未配置 MCP 地址')
+    # Aggregated iFinD host (`hexin-ifind-ds-mcp`) exposes get_security_indicators /
+    # search_securities / market_statistics natively; only rewrite for split hosts.
+    is_aggregated_ifind = server_key == 'stock_data' and server_url.rstrip('/').endswith('/hexin-ifind-ds-mcp')
+    mapped = None if is_aggregated_ifind else (IFIND_COMPAT_TOOLS.get(tool) or {}).get(server_key)
     if mapped:
         tool = mapped
         args.pop('market', None)
-    server = servers[server_key]
-    if not str(server.get('url') or '').strip():
-        raise ValueError('尚未配置 MCP 地址')
     return server, tool, args
 
 
@@ -158,6 +182,9 @@ def fetch(name,q,p,key):
     if q.get('document_call'):
         from .info import fetch_document
         return fetch_document(name,p,key,q['document_call'])
+    if q.get('native_call'):
+        from .research import fetch_native
+        return fetch_native(name,p,key,q['native_call'])
     if q.get('sdk_probe'):
         return _sdk_probe(name,q['sdk_probe'],key)
     if q.get('probe'):

@@ -118,6 +118,16 @@ MCP 端点：`http://127.0.0.1:8765/mcp`。端口冲突加 `--port 8766`。
 
 返回约定：`status` 为 `success` / `partial` / `empty` / `unavailable` / `error`，可区分「没有结果」与「源不可用」。预览只含标题、时间（`published_at`）、证券、来源、链接和短摘要；正文只在 CSV。`truncated`/`incomplete` 只表示来源或 `limit` 截断；预览少展示几行时用 `preview_omitted`/`preview_notice`，CSV 仍含本次全部行，不把预览缩短标成不完整。Tushare 专属新闻/公告/研报接口不调用；Wind/iFinD `get_stock_events` 是结构化公司行动，不是公告正文。HTTP：`POST /api/info/news|announcements|research`。
 
+**投研直答、跨源选股与核心 MCP 只读逃生舱**（独立研究口径 / 结构化数据不全时的语义兜底，与严格定量取数层隔离）
+
+| 工具 | 用途 |
+|------|------|
+| `ask_research` | 并发汇总上游 MCP 的合成投研简报、市场主线叙事（`market_narratives`）、大类资产复盘（`asset_performance`）、机构一致预期、权威信源新闻（如 iFinD `data_source="中国证监会"`）或跨实体语义计算（`fallback_qa`）；每个来源显式标注 `evidence_kind`，完整未截断正文落盘至 `markdown_path` / `result_path` |
+| `screen_securities` | 把多维自然语言选股/选基/选转债条件并发交给 Wind（`stock_screener`/`fund_screener`）、东方财富妙想（`mx_stocks_screener`）、iFinD（`search_securities`/`search_funds`）与通达信（`tdx_screener`），输出各源清单、多源共同命中的 `consensus_symbols` 与完整本地 `csv_path` |
+| `mcp_native_invoke` | 四家核心 MCP（`wind`/`choice`/`ifind`/`tdx`）只读逃生舱，对标 `fund_skill_invoke`：支持 `action="catalog"\|"search"\|"invoke"`；Wind 已接入全域 `vserver_wind_tools`（60+ 工具，如研报正文 `general_get_document`、股权穿透 `company_traverse_equity`、可转债分析 `bond_get_convertible_analytics`），网关自动包装 `market_call_tool` 并拦截写操作与 TDX UI 卡片噪声 |
+
+HTTP：`POST /api/research/ask`、`POST /api/research/screen`、`POST /api/research/native`。
+
 **基础辅助函数**（独立于单券查询的公共基础能力，多源自动路由，不锁定 Tushare）
 
 | 工具 | 用途 |
@@ -166,7 +176,7 @@ result = asyncio.run(query(Query(
 print(result["data"])
 ```
 
-HTTP：`POST /api/query`（单券）、`POST /api/market/universe|daily|returns`（跨券）、`POST /api/info/news|announcements|research`（新闻/公告/研报）。日期 `YYYY-MM-DD`，代码带 `.SH/.SZ/.BJ`。
+HTTP：`POST /api/query`（单券）、`POST /api/market/universe|daily|returns`（跨券）、`POST /api/info/news|announcements|research`（新闻/公告/研报）、`POST /api/research/ask|screen|native`（投研直答/选股筛选/只读逃生舱）。日期 `YYYY-MM-DD`，代码带 `.SH/.SZ/.BJ`。
 
 ---
 

@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from fastapi.responses import FileResponse,JSONResponse,Response
 from fastapi.staticfiles import StaticFiles
 from mcp.server.fastmcp import FastMCP
-from . import accounts,config,core,efund,fund_skills,htbr,info,yingmi
+from . import accounts,config,core,efund,fund_skills,htbr,info,research,yingmi
 from .catalog import catalog,dictionary_view
 from .dictionary import search_metrics as find_metrics,delete_user_metric
 from .exploration import ExplorationRequest,explore,save_exploration
@@ -121,6 +121,21 @@ async def search_announcements(symbol:str|None=None,keyword:str|None=None,start_
 async def search_research_reports(symbol:str|None=None,keyword:str|None=None,topic:str|None=None,start_date:str|None=None,end_date:str|None=None,provider:str='auto',limit:int=20)->dict:
     """检索券商研究报告。个股用 symbol 或 keyword。主题用 topic，不必给股票代码：策略/strategy、转债/convertible、金工/quant，以及来源稳定的 固收+/fixed_income_plus。主题路径过滤个股点评，返回报告标题/机构/日期/评级或链接。默认短摘要+本地 CSV，不含研报全文。auto 个股先 AKShare；主题则通达信与 Choice 按主题合并。盈米基金观点不能替代券商研报。"""
     return await info.search_research_reports(symbol=symbol,keyword=keyword,topic=topic,start_date=start_date,end_date=end_date,provider=provider,limit=limit)
+
+@mcp.tool()
+async def ask_research(question:str|None=None,mode:str='auto',symbol:str|None=None,topic:str|None=None,providers:list[str]|None=None,modules:list[str]|None=None,start_date:str|None=None,end_date:str|None=None,data_source:str|None=None,per_provider_timeout:int=30)->dict:
+    """投研直答与独立研究口径（可作结构化数据不全时的兜底）：并发调取上游 MCP 的合成投研简报、市场叙事、大类资产复盘、机构一致预期、权威信源新闻（如 iFinD data_source='中国证监会'）或语义计算引擎。mode 可选 auto、company_brief（个股动态综述/一致预期/财报摘要/研报，modules 可传 all）、topic_brief（行业研究/市场叙事 market_narratives/大类资产 asset_performance）、fallback_qa（把开放问题直接交给上游语义计算或检索）。返回按来源标注 evidence_kind 的预览，完整未截断正文落盘至 markdown_path 与 result_path。"""
+    return await research.ask_research(question=question,mode=mode,symbol=symbol,topic=topic,providers=providers,modules=modules,start_date=start_date,end_date=end_date,data_source=data_source,per_provider_timeout=per_provider_timeout)
+
+@mcp.tool()
+async def screen_securities(query:str,scope:str='stock',providers:list[str]|None=None,limit:int=30,per_provider_timeout:int=25)->dict:
+    """跨源自然语言选股/选基/选转债：把多维自然语言筛选条件并发交给 Wind（stock_screener/fund_screener）、东方财富妙想（mx_stocks_screener）、iFinD（search_securities/search_funds）与通达信（tdx_screener），返回各源候选清单、至少两家共同命中的 consensus_symbols，以及完整本地 csv_path 与 result_path。scope 可选 stock/fund/etf/convertible_bond/index/hk_stock/us_stock。"""
+    return await research.screen_securities(query=query,scope=scope,providers=providers,limit=limit,per_provider_timeout=per_provider_timeout)
+
+@mcp.tool()
+async def mcp_native_invoke(provider:str,action:str='invoke',tool_name:str|None=None,arguments:dict|None=None,query:str|None=None,top_k:int=8,timeout:int=35)->dict:
+    """四家核心 MCP（wind/choice/ifind/tdx）只读逃生舱（对标 fund_skill_invoke）。action='catalog' 查只读工具目录；action='search' 搜索工具与参数（Wind 走全域 vserver_wind_tools 动态检索 60+ 工具）；action='invoke' 直接调用指定只读工具（Wind 全域子工具自动包装为 market_call_tool，例如 general_get_document 读研报正文、company_traverse_equity 查股权穿透、bond_get_convertible_analytics 查转债股债性）。禁止写操作与宿主 UI 卡片工具，自动脱敏并剥离 TDX 尾部卡片噪声。"""
+    return await research.mcp_native_invoke(provider=provider,action=action,tool_name=tool_name,arguments=arguments,query=query,top_k=top_k,timeout=timeout)
 
 @mcp.tool()
 async def fund_skill_invoke(provider:str,action:str='invoke',api_id:str|None=None,path:str|None=None,tool_name:str|None=None,method:str='GET',params:dict|None=None,query:dict|None=None,body:dict|None=None)->dict:
@@ -444,6 +459,15 @@ async def info_announcements_api(request:info.InfoSearchRequest):
 @app.post('/api/info/research')
 async def info_research_api(request:info.InfoSearchRequest):
     return await info.search_information(request.model_copy(update={'kind':'research'}))
+@app.post('/api/research/ask')
+async def research_ask_api(request:research.AskResearchRequest):
+    return await research.run_ask_research(request)
+@app.post('/api/research/screen')
+async def research_screen_api(request:research.ScreenSecuritiesRequest):
+    return await research.run_screen_securities(request)
+@app.post('/api/research/native')
+async def research_native_api(request:research.NativeInvokeRequest):
+    return await research.run_mcp_native_invoke(request)
 @app.post('/api/fund-skills/invoke')
 async def fund_skills_invoke_api(request:fund_skills.FundSkillInvokeRequest):
     return await fund_skills.run_fund_skill_invoke(request)

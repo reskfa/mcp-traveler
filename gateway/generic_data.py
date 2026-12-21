@@ -126,6 +126,8 @@ async def ensure_tools(provider,refresh=False):
 
 def runnable(tool):
     name=tool.get('name','')
+    if name in {'market_search_tools','market_call_tool'}:
+        return False
     readonly=tool.get('annotations',{}).get('readOnlyHint') is True or bool(re.match(r'^(get_|search_|wenda_.*_query$|mx_|tdx_indicator_select$|tdx_screener$)',name))
     schema=tool.get('inputSchema',{});props=schema.get('properties',{})
     nl=next((k for k in ('question','query','message') if props.get(k,{}).get('type')=='string'),None)
