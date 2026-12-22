@@ -15,7 +15,7 @@ import json
 import re
 import time
 import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -49,7 +49,7 @@ from .market_provider import (
     symbol_body,
 )
 from .panel import PANEL_DEFAULT_ROUTE
-from .parsing import choice_identity, explode_wide_symbol_columns, json_objects, norm_date, normalize_exploration_rows, tables
+from .parsing import choice_identity, cn_today_iso, explode_wide_symbol_columns, json_objects, norm_date, normalize_exploration_rows, tables
 from .sdk_catalog import (
     build_akshare_params,
     build_tushare_params,
@@ -180,12 +180,15 @@ CHOICE_MAX_WIDE_SYMBOL_COLUMNS = 11
 CHOICE_MAX_CONCURRENCY = 5
 CHOICE_MAX_ISOLATION_CALLS = 40
 TUSHARE_PROBE_ROW_CAP = 6000
-TUSHARE_UPSTREAM_ROW_CAPS = (2000, 3000, 5000, 6000)
+TUSHARE_UPSTREAM_ROW_CAPS = (2000, 3000, 5000, 6000, 10000)
+SDK_ROW_DATE_KEYS = (
+    'trade_date', 'date', '日期', '交易日期', '数据日期',
+    'start_date', 'ann_date', 'end_date',
+)
 TUSHARE_NATIVE_UNITS = {
     'cb_daily': {'amount': '万元'},
     'daily_basic': {'total_mv': '万元', 'circ_mv': '万元'},
 }
-_CN_TZ = timezone(timedelta(hours=8))
 
 
 class ExploreFieldRequest(BaseModel):
@@ -662,7 +665,7 @@ def _choice_chunk_size(req: ExploreFieldRequest) -> int:
 
 
 def _cn_today_iso() -> str:
-    return datetime.now(_CN_TZ).date().isoformat()
+    return cn_today_iso()
 
 
 def _choice_cache_eligible(req: ExploreFieldRequest) -> bool:
@@ -1334,10 +1337,10 @@ def _tushare_market_row_cap(rows: list[dict], kwargs: dict) -> int | None:
     if kwargs.get('ts_code') or kwargs.get('index_code'):
         return None
     n = len(rows)
-    if n >= TUSHARE_PROBE_ROW_CAP:
-        return TUSHARE_PROBE_ROW_CAP
     if n in TUSHARE_UPSTREAM_ROW_CAPS:
         return n
+    if n >= TUSHARE_PROBE_ROW_CAP:
+        return TUSHARE_PROBE_ROW_CAP
     return None
 
 
@@ -1355,7 +1358,15 @@ def _tushare_explore_units(api_name: str, rows: list[dict]) -> dict:
 
 def _sdk_row_dates(rows: list[dict]) -> list[str]:
     from .parsing import norm_date
-    return sorted({d for row in rows if (d := norm_date(row.get('trade_date') or row.get('date') or row.get('日期')))})
+    dates = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for key in SDK_ROW_DATE_KEYS:
+            parsed = norm_date(row.get(key))
+            if parsed:
+                dates.add(parsed)
+    return sorted(dates)
 
 
 def _sdk_looks_unfiltered(req: ExploreFieldRequest, rows: list[dict], kwargs: dict) -> bool:
@@ -1382,8 +1393,7 @@ def _sdk_looks_unfiltered(req: ExploreFieldRequest, rows: list[dict], kwargs: di
 def _sdk_date_incomplete(req: ExploreFieldRequest, rows: list[dict]) -> bool:
     if not req.start_date or not req.end_date or not rows:
         return False
-    from .parsing import norm_date
-    days = sorted({d for row in rows if (d := norm_date(row.get('trade_date') or row.get('date') or row.get('日期')))})
+    days = _sdk_row_dates(rows)
     if not days:
         return False
     start_gap = (date.fromisoformat(days[0]) - date.fromisoformat(req.start_date)).days
@@ -1462,7 +1472,8 @@ async def _sdk_fetch_rows(provider: str, top: dict, req: ExploreFieldRequest, kw
         days = _sdk_row_dates(rows)
         first, last = (days[0], days[-1]) if days else (None, None)
         lost_start = bool(req.start_date and first and first > req.start_date)
-        if cap and (lost_start or not req.start_date):
+        lost_end = bool(req.end_date and last and last < req.end_date)
+        if cap and (lost_start or lost_end or not req.start_date):
             actual = f'实际 {first} 至 {last}' if first else f'返回 {len(rows)} 行'
             requested = f'请求 {req.start_date} 至 {req.end_date}' if req.start_date else ''
             window = f'（{requested}，{actual}）' if requested and first else f'（{actual}）'

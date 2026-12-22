@@ -181,6 +181,42 @@ def test_screen_securities_cross_source_consensus(home, monkeypatch):
     assert any(s['provider'] == 'ifind' and s['status'] == 'error' for s in res['sources'])
 
 
+def test_screen_securities_historical_date_is_unverified(home, monkeypatch):
+    async def fake_invoke(provider, query, timeout):
+        if provider == 'choice':
+            payload = {'data': [{'columns': ['代码', '名称', '最新价'], 'items': [['600000', '浦发银行', '1.15'], ['000001', '平安银行', '1.18']]}]}
+            return {'content': [{'type': 'text', 'text': json.dumps(payload, ensure_ascii=False)}]}
+        if provider == 'tdx':
+            md = '| 序号 | sec_code | sec_name |\n| --- | --- | --- |\n| 1 | 600000 | 浦发银行 |\n| 2 | 000001 | 平安银行 |'
+            return {'content': [{'type': 'text', 'text': md}]}
+        raise RuntimeError('筛选调用超时')
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(research.screen_securities(
+        query='2023年6月30日收盘价小于等于1.2元的A股',
+        scope='stock',
+        providers=['choice', 'ifind', 'tdx'],
+    ))
+    assert res['status'] == 'unverified'
+    assert res['status'] != 'success'
+    assert res['full_row_count'] >= 2
+    by_provider = {s['provider']: s for s in res['sources']}
+    assert by_provider['choice']['status'] == 'ok'
+    assert by_provider['tdx']['status'] == 'ok'
+    assert by_provider['ifind']['status'] == 'error'
+    assert '历史日期' in '\n'.join(res['notes'])
+    assert '未被网关核验' in '\n'.join(res['notes'])
+    assert '历史日期' in (by_provider['choice'].get('note') or '')
+    assert Path(res['csv_path']).exists()
+
+
+def test_screen_query_dates_ignore_price_numbers():
+    assert research._screen_has_unverified_historical_date('股息率大于4%的A股') is False
+    assert research._screen_has_unverified_historical_date('收盘价小于等于1.2元的A股') is False
+    assert research._screen_has_unverified_historical_date('2023年6月30日收盘价小于等于1.2元的A股') is True
+    assert research._screen_has_unverified_historical_date('2023-06-30收盘价<=1.2') is True
+
+
 def test_mcp_native_invoke_catalog_search_and_wind_autowrap(home, monkeypatch):
     seen = []
 

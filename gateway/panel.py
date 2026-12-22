@@ -34,6 +34,10 @@ from .market import (
     _settings,
 )
 from .market_provider import MARKET_FIELDS, normalize_symbol, tushare_prefers_symbol_range
+
+CROSS_SECTION_QUOTE_FIELDS = frozenset({
+    'open', 'high', 'low', 'close', 'volume', 'amount', 'pre_close', 'pct_change',
+})
 from .tabular import (
     MAX_MCP_PREVIEW_BYTES,
     PREVIEW_COL_LIMIT,
@@ -561,6 +565,9 @@ async def _fetch_panel_grid(scope, kind, symbols, start_date, end_date, trade_da
                 ok_any = True
                 res = outcome['result']
                 att['row_count'] = len(res.get('data') or [])
+                if res.get('truncated') or not res.get('complete', True):
+                    att['status'] = 'partial'
+                    att['truncated'] = bool(res.get('truncated'))
                 _merge_result(rows, provenance, res, name, dummy, allowed)
                 raws.append({'provider': name, 'query': task['call'], 'raw': res.get('raw')})
                 notes.extend(res.get('notes') or [])
@@ -580,6 +587,27 @@ async def _fetch_panel_grid(scope, kind, symbols, start_date, end_date, trade_da
     if not rows and symbols and trade_dates and any(a['status'] in {'error', 'timeout'} for a in attempts):
         raise core.QueryFailure(attempts)
     return rows, provenance, attempts, raws, notes, used_modes
+
+
+def _row_has_quote(row: dict, columns: list[str]) -> bool:
+    quote_fields = [field for field in columns if field in CROSS_SECTION_QUOTE_FIELDS]
+    if not quote_fields:
+        return any(row.get(field) is not None for field in columns)
+    return any(row.get(field) is not None for field in quote_fields)
+
+
+def _cross_section_quote_stats(records_list: list[dict], columns: list[str]) -> tuple[int, int, int]:
+    """Return quoted_symbols, no_quote_symbols, unexplained_missing_cells."""
+    quoted = 0
+    no_quote = 0
+    unexplained = 0
+    for row in records_list:
+        if _row_has_quote(row, columns):
+            quoted += 1
+            unexplained += sum(1 for field in columns if row.get(field) is None)
+        else:
+            no_quote += 1
+    return quoted, no_quote, unexplained
 
 
 async def query_market_cross_section(request: CrossSectionRequest):
@@ -646,10 +674,37 @@ async def query_market_cross_section(request: CrossSectionRequest):
     providers = list(dict.fromkeys(src for row_src in sources_list for src in row_src.values()))
     non_empty_rows = sum(1 for r in records_list if any(r.get(f) is not None for f in columns))
     missing_cells = sum(1 for r in records_list for f in columns if r.get(f) is None)
+    quoted_symbols, no_quote_symbols, unexplained_missing = _cross_section_quote_stats(records_list, columns)
     timed_out = any(a.get('status') in {'timeout', 'not_attempted'} for a in attempts)
+    kept_providers = {item['provider'] for item in used_modes}
+    quote_ok = any(
+        a.get('operation') == 'cross_section' and a.get('provider') in kept_providers and a.get('status') == 'success'
+        for a in fetch_att
+    )
+    fetch_broken = any(
+        a.get('operation') == 'cross_section'
+        and a.get('provider') in kept_providers
+        and a.get('status') in {'error', 'timeout', 'not_attempted', 'partial'}
+        for a in fetch_att
+    )
     if timed_out:
         notes.append('部分请求因时限中止，已保留已成功的数据；complete=false，不能当作完整结果')
-    complete = bool(records_list) and missing_cells == 0 and universe_info['complete'] and not timed_out
+    no_quote_only = (
+        request.scope == 'stock'
+        and quote_ok
+        and not fetch_broken
+        and not timed_out
+        and bool(universe_info['complete'])
+        and unexplained_missing == 0
+        and quoted_symbols > 0
+    )
+    if no_quote_only and no_quote_symbols:
+        notes.append(
+            f'股票池内 {no_quote_symbols} 只证券当日无行情或收盘价为空，不视为抓取失败。'
+        )
+    complete = bool(records_list) and universe_info['complete'] and not timed_out and (
+        missing_cells == 0 or no_quote_only
+    )
 
     payload = {
         'status': 'success' if complete else ('empty' if non_empty_rows == 0 else 'partial'),
@@ -673,6 +728,8 @@ async def query_market_cross_section(request: CrossSectionRequest):
             'status': 'complete' if complete else ('partial' if non_empty_rows else 'empty'),
             'expected_symbols': len(symbols),
             'returned_symbols': non_empty_rows,
+            'quoted_symbols': quoted_symbols,
+            'no_quote_symbols': no_quote_symbols,
             'missing_cells': missing_cells,
         },
         'fields': {f: {'label': FIELD_META.get(f, (f, ''))[0], 'unit': FIELD_META.get(f, (f, ''))[1]} for f in columns},

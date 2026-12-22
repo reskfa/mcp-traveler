@@ -145,6 +145,50 @@ def test_cb_day_cache_misses_when_valuation_columns_needed(tmp_path, monkeypatch
     assert json.loads(cache_path.read_text(encoding='utf-8'))[0]['cb_value'] == 85.2
 
 
+def test_tushare_daily_cache_uses_shanghai_date_not_local_today(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, 'ROOT', tmp_path)
+    monkeypatch.setattr(mp, 'cn_today_iso', lambda: '2026-12-22')
+
+    class LocalDate(date):
+        @classmethod
+        def today(cls):
+            return date(2026, 12, 21)
+
+    monkeypatch.setattr(mp, 'date', LocalDate)
+
+    calls = []
+
+    class SDK:
+        _enable_daily_cache = True
+
+        def daily(self, **kwargs):
+            calls.append(kwargs)
+            return pd.DataFrame([{
+                'ts_code': '600519.SH', 'trade_date': kwargs['trade_date'],
+                'open': 1400, 'high': 1410, 'low': 1390, 'close': 1405,
+                'pre_close': 1400, 'pct_chg': 0.36, 'vol': 10, 'amount': 2,
+            }])
+
+    past = {
+        'scope': 'stock', 'start_date': '2026-12-21', 'end_date': '2026-12-21',
+        'trade_dates': ['2026-12-21'], 'symbols': ['600519.SH'],
+        'fields': ['close'], 'adjust': 'none',
+    }
+    first = mp._tushare_daily(SDK(), 'stock', past)
+    assert first['data'][0]['close'] == 1405
+    cache_path = tmp_path / 'local/cache/tushare_daily' / 'stock_daily_2026-12-21.json'
+    assert cache_path.exists()
+    assert len(calls) == 1
+    second = mp._tushare_daily(SDK(), 'stock', past)
+    assert second['data'][0]['close'] == 1405
+    assert len(calls) == 1
+
+    today_call = {**past, 'start_date': '2026-12-22', 'end_date': '2026-12-22', 'trade_dates': ['2026-12-22']}
+    mp._tushare_daily(SDK(), 'stock', today_call)
+    assert not (tmp_path / 'local/cache/tushare_daily' / 'stock_daily_2026-12-22.json').exists()
+    assert len(calls) == 2
+
+
 def test_stock_and_etf_reject_cb_valuation_fields_and_list_allowed():
     with pytest.raises(ValueError, match='当前 scope=stock 允许') as stock_err:
         m.MarketDailyRequest(

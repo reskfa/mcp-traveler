@@ -37,7 +37,7 @@ from .market_provider import (
     is_vendor_index_symbol,
     normalize_symbol,
 )
-from .parsing import tables
+from .parsing import cn_today_iso, tables
 from .tabular import preview_notice, preview_rows_within_budget, write_csv_and_describe
 
 McpProvider = Literal['wind', 'choice', 'ifind', 'tdx']
@@ -1421,6 +1421,38 @@ def _extract_symbol_from_row(row: dict[str, Any]) -> str | None:
     return None
 
 
+_SCREEN_YMD_RE = re.compile(r'(20\d{2})年(\d{1,2})月(\d{1,2})日')
+_SCREEN_YMD_ISO_RE = re.compile(r'(20\d{2})[-/](\d{1,2})[-/](\d{1,2})')
+_SCREEN_YMD_COMPACT_RE = re.compile(r'(?<!\d)(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)')
+_SCREEN_YM_RE = re.compile(r'(20\d{2})年(\d{1,2})月(?!\d)')
+
+
+def _screen_query_dates(query: str) -> list[str]:
+    """Named calendar dates in an NL screen query. Ignores unrelated numbers such as 1.2."""
+    found: list[str] = []
+    for pattern in (_SCREEN_YMD_RE, _SCREEN_YMD_ISO_RE, _SCREEN_YMD_COMPACT_RE):
+        for match in pattern.finditer(query or ''):
+            year, month, day = int(match[1]), int(match[2]), int(match[3])
+            found.append(f'{year:04d}-{month:02d}-{day:02d}')
+    if not found:
+        for match in _SCREEN_YM_RE.finditer(query or ''):
+            year, month = int(match[1]), int(match[2])
+            found.append(f'{year:04d}-{month:02d}-01')
+    out = []
+    for value in found:
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            continue
+        out.append(value)
+    return out
+
+
+def _screen_has_unverified_historical_date(query: str) -> bool:
+    today = cn_today_iso()
+    return any(day < today for day in _screen_query_dates(query))
+
+
 def _plan_screen_task(provider: str, req: ScreenSecuritiesRequest) -> dict[str, Any] | None:
     if provider == 'wind':
         if req.scope in ('stock', 'hk_stock', 'us_stock'):
@@ -1611,6 +1643,12 @@ async def run_screen_securities(req: ScreenSecuritiesRequest) -> dict[str, Any]:
         csv_path = str(csv_file)
         full_col_count = desc.get('col_count', 0)
 
+    unverified_historical = _screen_has_unverified_historical_date(req.query)
+    unverified_note = (
+        '上游筛选按各厂商自己的口径执行，历史日期条件未被网关核验；'
+        '有返回行不代表已按请求的历史日期执行筛选。'
+    )
+
     # Compact per-source summaries for MCP payload
     source_summaries = []
     shown_total_rows = 0
@@ -1636,13 +1674,28 @@ async def run_screen_securities(req: ScreenSecuritiesRequest) -> dict[str, Any]:
             entry['reason'] = res['reason']
         if res.get('text_preview'):
             entry['text_preview'] = res['text_preview']
+        if unverified_historical and res['status'] == 'ok':
+            entry['note'] = unverified_note
         source_summaries.append(entry)
 
     succeeded = [r for r in results if r['status'] == 'ok']
+    notes = [
+        '自然语言选股由各上游厂商引擎各自解析执行，不同来源指标口径与更新时点可能存在差异。',
+        '当多家来源同时成功时，consensus_symbols 给出至少 2 家共同命中的标的，便于交叉验证。',
+    ]
+    if succeeded and unverified_historical:
+        status = 'unverified'
+        notes.append(unverified_note)
+    elif succeeded:
+        status = 'success'
+    elif any(r['status'] == 'empty' for r in results):
+        status = 'empty'
+    else:
+        status = 'failed'
     return config.redact({
         'id': rid,
         'dataset': 'screen_securities',
-        'status': 'success' if succeeded else ('empty' if any(r['status'] == 'empty' for r in results) else 'failed'),
+        'status': status,
         'query': req.query,
         'scope': req.scope,
         'csv_path': csv_path,
@@ -1655,10 +1708,7 @@ async def run_screen_securities(req: ScreenSecuritiesRequest) -> dict[str, Any]:
         'succeeded_providers': [r['provider'] for r in succeeded],
         'elapsed_seconds': round(time.monotonic() - started, 2),
         'sources': source_summaries,
-        'notes': [
-            '自然语言选股由各上游厂商引擎各自解析执行，不同来源指标口径与更新时点可能存在差异。',
-            '当多家来源同时成功时，consensus_symbols 给出至少 2 家共同命中的标的，便于交叉验证。',
-        ],
+        'notes': notes,
     })
 
 

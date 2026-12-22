@@ -27,7 +27,7 @@ OHLCV_KEYS = (
 def row_date(row):
     if not isinstance(row, dict):
         return None
-    for key in ('date', 'trade_date', '日期', '交易日期', '数据日期', 'end_date'):
+    for key in ('date', 'trade_date', '日期', '交易日期', '数据日期', 'end_date', 'start_date', 'ann_date'):
         parsed = norm_date(row.get(key))
         if parsed:
             return parsed
