@@ -272,3 +272,175 @@ def test_native_full_auto_does_not_fallback_for_suspended_stocks(home, monkeypat
     assert res['providers'] == ['tushare']
     daily_provs = [p for p, op in called_providers if op == 'daily']
     assert daily_provs == ['tushare']
+    assert res['status'] == 'success'
+    assert res['complete'] is True
+    assert res['coverage']['quoted_symbols'] == 2
+    assert res['coverage']['no_quote_symbols'] == 1
+    assert res['row_count'] == 3
+    assert 'text_preview' not in res
+    empty = next(row for row in res['data'] if row['symbol'] == '600000.SH')
+    assert empty['close'] is None
+
+
+def _panel_fake_run(universe, daily_rows, extra_daily=None):
+    async def fake_run(tasks, deadline, settings):
+        out = []
+        for t in tasks:
+            op = t['call']['operation']
+            if op == 'calendar':
+                out.append({'task': t, 'status': 'success', 'result': {'dates': ['2021-04-30'], 'raw': []}})
+            elif op == 'universe':
+                out.append({'task': t, 'status': 'success', 'result': {
+                    'data': universe, 'universe_complete': True, 'current_complete': True, 'truncated': False, 'raw': [],
+                }})
+            elif op == 'daily':
+                out.append({'task': t, 'status': 'success', 'result': {
+                    'data': daily_rows, 'raw': [], 'strategy': 'native_full', 'complete': True,
+                }})
+                if extra_daily:
+                    out.append({'task': t, **extra_daily})
+        return out
+    return fake_run
+
+
+def test_stock_cross_section_empty_close_is_success_not_partial(home, monkeypatch):
+    universe = [
+        {'symbol': '600519.SH', 'name': '贵州茅台', 'exchange': 'SH', 'list_date': '2001-08-27', 'delist_date': None, 'status': 'listed'},
+        {'symbol': '000001.SZ', 'name': '平安银行', 'exchange': 'SZ', 'list_date': '1991-04-03', 'delist_date': None, 'status': 'listed'},
+        {'symbol': '600000.SH', 'name': '停牌示例', 'exchange': 'SH', 'list_date': '1999-11-10', 'delist_date': None, 'status': 'listed'},
+    ]
+    daily = [
+        {'symbol': '600519.SH', 'date': '2021-04-30', 'close': 2000.0},
+        {'symbol': '000001.SZ', 'date': '2021-04-30', 'close': 23.0},
+    ]
+    fake_run = _panel_fake_run(universe, daily)
+    monkeypatch.setattr(panel, '_run_tasks', fake_run)
+    monkeypatch.setattr(helpers, '_run_tasks', fake_run)
+    monkeypatch.setattr(market, '_run_tasks', fake_run)
+
+    res = asyncio.run(panel.query_market_cross_section(panel.CrossSectionRequest(
+        scope='stock', date='2021-04-30', fields=['close'], adjust='none', provider='tushare',
+    )))
+    assert res['status'] == 'success'
+    assert res['complete'] is True
+    assert res['coverage']['status'] == 'complete'
+    assert res['coverage']['expected_symbols'] == 3
+    assert res['coverage']['returned_symbols'] == 2
+    assert res['coverage']['quoted_symbols'] == 2
+    assert res['coverage']['no_quote_symbols'] == 1
+    assert res['coverage']['missing_cells'] == 1
+    assert res['row_count'] == 3
+    assert [row['symbol'] for row in res['data'] if row['close'] is None] == ['600000.SH']
+    assert 'text_preview' not in res
+
+
+def test_stock_cross_section_failed_chunk_stays_partial(home, monkeypatch):
+    universe = [
+        {'symbol': '600519.SH', 'name': '贵州茅台', 'exchange': 'SH', 'list_date': '2001-08-27', 'delist_date': None, 'status': 'listed'},
+        {'symbol': '000001.SZ', 'name': '平安银行', 'exchange': 'SZ', 'list_date': '1991-04-03', 'delist_date': None, 'status': 'listed'},
+        {'symbol': '600000.SH', 'name': '停牌示例', 'exchange': 'SH', 'list_date': '1999-11-10', 'delist_date': None, 'status': 'listed'},
+    ]
+    daily = [
+        {'symbol': '600519.SH', 'date': '2021-04-30', 'close': 2000.0},
+        {'symbol': '000001.SZ', 'date': '2021-04-30', 'close': 23.0},
+    ]
+    fake_run = _panel_fake_run(universe, daily, extra_daily={'status': 'error', 'error': 'chunk timeout'})
+    monkeypatch.setattr(panel, '_run_tasks', fake_run)
+    monkeypatch.setattr(helpers, '_run_tasks', fake_run)
+    monkeypatch.setattr(market, '_run_tasks', fake_run)
+
+    res = asyncio.run(panel.query_market_cross_section(panel.CrossSectionRequest(
+        scope='stock', date='2021-04-30', fields=['close'], adjust='none', provider='tushare',
+    )))
+    assert res['status'] == 'partial'
+    assert res['complete'] is False
+    assert res['coverage']['quoted_symbols'] == 2
+    assert res['coverage']['no_quote_symbols'] == 1
+    assert 'text_preview' not in res
+
+
+def test_stock_cross_section_truncated_dump_stays_partial(home, monkeypatch):
+    universe = [
+        {'symbol': '600519.SH', 'name': '贵州茅台', 'exchange': 'SH', 'list_date': '2001-08-27', 'delist_date': None, 'status': 'listed'},
+        {'symbol': '000001.SZ', 'name': '平安银行', 'exchange': 'SZ', 'list_date': '1991-04-03', 'delist_date': None, 'status': 'listed'},
+        {'symbol': '600000.SH', 'name': '停牌示例', 'exchange': 'SH', 'list_date': '1999-11-10', 'delist_date': None, 'status': 'listed'},
+    ]
+
+    async def fake_run(tasks, deadline, settings):
+        out = []
+        for t in tasks:
+            op = t['call']['operation']
+            if op == 'calendar':
+                out.append({'task': t, 'status': 'success', 'result': {'dates': ['2021-04-30'], 'raw': []}})
+            elif op == 'universe':
+                out.append({'task': t, 'status': 'success', 'result': {
+                    'data': universe, 'universe_complete': True, 'current_complete': True, 'truncated': False, 'raw': [],
+                }})
+            elif op == 'daily':
+                rows = [
+                    {'symbol': '600519.SH', 'date': '2021-04-30', 'close': 2000.0},
+                    {'symbol': '000001.SZ', 'date': '2021-04-30', 'close': 23.0},
+                ]
+                out.append({'task': t, 'status': 'success', 'result': {
+                    'data': rows, 'raw': [], 'strategy': 'native_full', 'complete': False, 'truncated': True,
+                }})
+        return out
+
+    monkeypatch.setattr(panel, '_run_tasks', fake_run)
+    monkeypatch.setattr(helpers, '_run_tasks', fake_run)
+    monkeypatch.setattr(market, '_run_tasks', fake_run)
+
+    res = asyncio.run(panel.query_market_cross_section(panel.CrossSectionRequest(
+        scope='stock', date='2021-04-30', fields=['close'], adjust='none', provider='tushare',
+    )))
+    assert res['status'] == 'partial'
+    assert res['complete'] is False
+    assert res['coverage']['no_quote_symbols'] == 1
+
+
+def test_cb_cross_section_placeholder_empty_close_stays_partial(home, monkeypatch):
+    universe = [
+        {'symbol': '113052.SH', 'name': '兴业转债', 'list_date': '2020-01-01', 'delist_date': None, 'status': 'listed'},
+        {'symbol': '127033.SZ', 'name': '中装转2', 'list_date': '2020-01-01', 'delist_date': None, 'status': 'listed'},
+    ]
+    daily = [
+        {'symbol': '113052.SH', 'date': '2021-04-30', 'close': 124.15, 'pct_change': 0.2},
+        {'symbol': '127033.SZ', 'date': '2021-04-30', 'close': None, 'pct_change': None, 'suspend_or_placeholder': True},
+    ]
+    fake_run = _panel_fake_run(universe, daily)
+    monkeypatch.setattr(panel, '_run_tasks', fake_run)
+    monkeypatch.setattr(helpers, '_run_tasks', fake_run)
+    monkeypatch.setattr(market, '_run_tasks', fake_run)
+
+    res = asyncio.run(panel.query_market_cross_section(panel.CrossSectionRequest(
+        scope='convertible_bond', date='2021-04-30', fields=['close', 'pct_change'],
+        adjust='none', provider='tushare',
+    )))
+    assert res['status'] == 'partial'
+    assert res['complete'] is False
+    assert any(row['symbol'] == '127033.SZ' and row['close'] is None for row in res['data'])
+    assert 'text_preview' not in res
+
+
+def test_stock_cross_section_empty_turnover_on_quoted_rows_stays_partial(home, monkeypatch):
+    universe = [
+        {'symbol': '600519.SH', 'name': '贵州茅台', 'exchange': 'SH', 'list_date': '2001-08-27', 'delist_date': None, 'status': 'listed'},
+        {'symbol': '000001.SZ', 'name': '平安银行', 'exchange': 'SZ', 'list_date': '1991-04-03', 'delist_date': None, 'status': 'listed'},
+    ]
+    daily = [
+        {'symbol': '600519.SH', 'date': '2021-04-30', 'close': 2000.0, 'turnover_rate': None},
+        {'symbol': '000001.SZ', 'date': '2021-04-30', 'close': 23.0, 'turnover_rate': None},
+    ]
+    fake_run = _panel_fake_run(universe, daily)
+    monkeypatch.setattr(panel, '_run_tasks', fake_run)
+    monkeypatch.setattr(helpers, '_run_tasks', fake_run)
+    monkeypatch.setattr(market, '_run_tasks', fake_run)
+
+    res = asyncio.run(panel.query_market_cross_section(panel.CrossSectionRequest(
+        scope='stock', date='2021-04-30', fields=['close', 'turnover_rate'],
+        adjust='none', provider='tushare',
+    )))
+    assert res['status'] == 'partial'
+    assert res['complete'] is False
+    assert res['coverage']['quoted_symbols'] == 2
+    assert res['coverage']['no_quote_symbols'] == 0
