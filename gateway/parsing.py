@@ -2,7 +2,7 @@ import json
 import math
 from decimal import Decimal
 import re
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 from .dictionary import DICTIONARY
 ALIASES = {ds:{f:m['aliases'] for f,m in g['fields'].items()} for ds,g in DICTIONARY['datasets'].items()}
@@ -69,6 +69,14 @@ def norm_date(value):
     if re.match(r'^\d{8}$', s): return f'{s[:4]}-{s[4:6]}-{s[6:8]}'
     if re.match(r'^\d{4}-\d{2}-\d{2}',s): return s[:10]
     return None
+
+def cn_today_iso():
+    """Asia/Shanghai calendar date (exchange timezone), not the process-local date."""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=8))).date().isoformat()
 
 def json_objects(text):
     dec = json.JSONDecoder(); pos = 0

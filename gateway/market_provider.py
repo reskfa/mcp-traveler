@@ -15,7 +15,7 @@ from . import config
 from .acquisition import acquire, records
 from .basic_info import pick
 from .catalog import FIELDS
-from .parsing import map_rows, norm_date, number, tables
+from .parsing import cn_today_iso, map_rows, norm_date, number, tables
 
 
 CAPABILITIES = {
@@ -510,7 +510,7 @@ def _cached_day_missing_required_columns(cache_kind, cached, required_columns):
 
 def _tushare_cached_day(sdk, cache_kind, day, method, args, limit, required_columns=None):
     """Fetch a single Tushare trade_date with immutable disk cache for past dates."""
-    use_cache = _tushare_daily_cache_enabled(sdk) and day < date.today().isoformat()
+    use_cache = _tushare_daily_cache_enabled(sdk) and day < cn_today_iso()
     cache_path = config.ROOT / 'local/cache/tushare_daily' / f'{cache_kind}_{day}.json'
     if use_cache and cache_path.exists():
         try:
