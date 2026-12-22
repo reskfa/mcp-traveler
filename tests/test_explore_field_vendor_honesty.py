@@ -286,3 +286,65 @@ def test_tushare_complete_result_below_cap_is_not_truncated(home, monkeypatch):
     assert r0['status'] == 'ok'
     assert res['status'] == 'success'
     assert 'text_preview' not in r0
+
+
+def test_sdk_row_dates_use_namechange_columns_not_numeric_fields():
+    rows = [
+        {'ts_code': '000001.SZ', 'name': '平安银行', 'start_date': '20061009', 'ann_date': '20061008',
+         'vol': 19900101, 'amount': 19910101, 'change': 20000101},
+        {'ts_code': '000002.SZ', 'name': '万科A', 'start_date': '20120101', 'ann_date': '20111231',
+         'vol': 19950101, 'amount': 19960101},
+    ]
+    days = explorer._sdk_row_dates(rows)
+    assert days[0] == '2006-10-08'
+    assert days[-1] == '2012-01-01'
+    assert '1990-01-01' not in days
+    assert '1991-01-01' not in days
+    assert explorer._tushare_market_row_cap([{}] * 10000, {}) == 10000
+    assert explorer._tushare_market_row_cap([{}] * 10000, {'ts_code': '000001.SZ'}) is None
+
+
+def test_tushare_namechange_10000_cap_is_truncated(home, monkeypatch):
+    async def fake_invoke(name, query, timeout):
+        kw = query['sdk_probe']['kwargs']
+        assert 'ts_code' not in kw
+        rows = [{
+            'ts_code': f'{i:06d}.SZ',
+            'name': f'N{i}',
+            'start_date': '20061009',
+            'ann_date': '20061008',
+        } for i in range(10000)]
+        return {'rows': rows, 'columns': ['ts_code', 'name', 'start_date', 'ann_date'], 'row_count': 10000}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request='证券曾用名', scope='stock',
+        start_date='1990-01-01', end_date='2026-12-22',
+        providers=['tushare'], tool_overrides={'tushare': 'namechange'},
+    )))
+    r0 = res['results'][0]
+    assert r0['row_count'] == 10000
+    assert r0.get('truncated') is True
+    assert r0['status'] == 'truncated'
+    assert r0['coverage'].get('truncated') is True
+    assert r0['coverage'].get('range_mismatch') is True
+    assert r0['coverage'].get('upstream_row_limit') == 10000
+    assert res['status'] != 'success'
+    assert 'text_preview' not in r0
+
+
+def test_tushare_10000_covering_trade_dates_is_not_truncated(home, monkeypatch):
+    async def fake_invoke(name, query, timeout):
+        rows = [{'ts_code': f'{i:06d}.TI', 'trade_date': '20261218', 'close': 1.0} for i in range(10000)]
+        return {'rows': rows, 'columns': ['ts_code', 'trade_date', 'close'], 'row_count': 10000}
+
+    monkeypatch.setattr(core, 'invoke', fake_invoke)
+    res = asyncio.run(explorer.explore_field(explorer.ExploreFieldRequest(
+        request='同花顺板块指数日线', scope='index',
+        start_date='2026-12-18', end_date='2026-12-18',
+        providers=['tushare'], tool_overrides={'tushare': 'ths_daily'},
+    )))
+    r0 = res['results'][0]
+    assert r0['row_count'] == 10000
+    assert r0.get('truncated') is not True
+    assert r0['status'] == 'ok'
