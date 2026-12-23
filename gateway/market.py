@@ -17,7 +17,7 @@ from .market_provider import (
     CAPABILITIES, CB_PLACEHOLDER_FLAG, INDEX_SYMBOL_RE,
     OPTIONAL_UNRETURNED_FIELDS, STOCK_SYMBOL_RE,
     is_cb_symbol, is_etf_symbol, is_index_symbol, market_fields_for,
-    normalize_symbol, tushare_prefers_symbol_range,
+    normalize_symbol, pack_missing_dates, tushare_prefers_symbol_range,
 )
 
 
@@ -644,7 +644,8 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
                 if result.get('truncated') or not result.get('complete', True):
                     attempt['status'] = 'partial'
                 attempt['row_count'] = len(result.get('data', []))
-                for key in ('missing_symbols', 'missing_fields', 'missing_dates', 'skipped_rows'):
+                for key in ('missing_symbols', 'missing_fields', 'missing_dates', 'missing_dates_count',
+                            'missing_dates_range', 'missing_dates_omitted', 'missing_dates_note', 'skipped_rows'):
                     if result.get(key):
                         attempt[key] = result[key]
                 _merge_result(rows, provenance, result, name, request, allowed_symbols)
@@ -696,8 +697,10 @@ async def _daily_data(request, c, deadline, settings, only_dates=None):
             status = 'partial'
         else:
             status = 'success'
+        dates_pack = pack_missing_dates(missing_dates)
         per_symbol[symbol] = {'status': status, 'expected_rows': len(expected_dates), 'returned_rows': len(symbol_rows),
-                              'missing_dates': missing_dates, 'missing_fields': missing_fields, 'errors': list(dict.fromkeys(filter(None, errors)))}
+                              'missing_fields': missing_fields, 'errors': list(dict.fromkeys(filter(None, errors))),
+                              **dates_pack}
     failed_tasks = any(outcome['status'] != 'success' or not outcome['result'].get('complete', True) for outcome in task_outcomes)
     truncated = any(outcome['status'] == 'success' and outcome['result'].get('truncated') for outcome in task_outcomes)
     missing_cells = any(

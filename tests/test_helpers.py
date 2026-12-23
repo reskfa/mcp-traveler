@@ -100,6 +100,24 @@ def test_akshare_calendar_and_universe():
     assert cb_uni['current_complete'] is True
 
 
+def test_akshare_cb_list_probes_new_names_and_raises_controlled_error():
+    class NewAk:
+        def bond_cb_list_em(self):
+            return pd.DataFrame([
+                {'债券代码': '113050', '债券简称': '南银转债', '上市时间': '2021-07-01'},
+            ])
+
+    uni = mp._akshare_universe(NewAk(), 'convertible_bond', {'include_delisted': False})
+    assert uni['data'][0]['symbol'] == '113050.SH'
+    assert 'bond_cb_list_em' in uni['upstream']
+
+    class EmptyAk:
+        pass
+
+    with pytest.raises(mp.MarketUnsupported, match='无可用可转债列表'):
+        mp._akshare_universe(EmptyAk(), 'convertible_bond', {})
+
+
 def test_mcp_provider_calendars_including_ifind_weekend_filter():
     # Wind
     wind_remote = FakeRemote(lambda tool, args: {

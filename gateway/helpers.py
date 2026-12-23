@@ -118,8 +118,8 @@ HELPER_CAPABILITIES = {
                 'akshare': {
                     'support': 'full_current',
                     'tier': 0,
-                    'tool': 'bond_zh_cov / bond_zh_cov_info_ths',
-                    'summary': '覆盖千余只发行与在市可转债（含上市日期，无摘牌日期）',
+                    'tool': 'bond_zh_cov / bond_zh_cov_info_ths / bond_cb_list_em / bond_cb_list_ths',
+                    'summary': '覆盖千余只发行与在市可转债（含上市日期，无摘牌日期）；按 hasattr 探测新旧接口名',
                 },
                 'ifind': {
                     'support': 'unsupported',
@@ -199,7 +199,7 @@ HELPER_CAPABILITIES = {
             'akshare': {
                 'support': 'native',
                 'tier': 0,
-                'tool': 'stock_info_a_code_name / bond_zh_cov',
+                'tool': 'stock_info_a_code_name / bond_zh_cov|bond_cb_list_*',
                 'summary': '免额度全量股票与可转债双向检索，支持含沪深退市股票',
             },
             'wind': {

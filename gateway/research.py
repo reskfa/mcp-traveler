@@ -152,6 +152,17 @@ _COMPUTED_DATA_TOOL_RE = re.compile(
 )
 _EMPTY_VENDOR_PHRASES = frozenset({'没找到数据', '查询结果为空'})
 _NULLISH_VALUES = frozenset({'', 'null', 'none', 'nan', 'n/a', 'na', '-', '--', '—', '无'})
+_QUOTA_ERROR_RE = re.compile(
+    r'当前账户.{0,16}(?:MCP)?请求用量已耗尽|请求用量已耗尽|用量已耗尽|配额已用尽|'
+    r'积分余额不足|积分已用完|quota[_\s-]?exceeded|'
+    r'HTTP\s*error\s*:\s*429|\b429\s*(?:Too Many|too many)',
+    re.I,
+)
+_WIND_UPDATE_CONTENT_KEYS = (
+    'recentEvent', 'announcement', 'news', 'research',
+    'investorRelation', 'investor', 'report', 'reports',
+    'content', '正文',
+)
 
 _NARRATIVE_TOPICS = {'market_narratives', 'narratives', '市场叙事', '市场主线', '主线', '叙事'}
 _ASSET_TOPICS = {'asset_performance', 'assets', '大类资产', '资产表现', '宏观复盘', '大类资产复盘'}
@@ -244,7 +255,7 @@ def _render_readable_text(provider: str, tool: str, text: str, parsed: Any) -> s
     """Extract the most human-readable analytical text from vendor payloads."""
     if parsed is None:
         return text
-    # Wind stock_get_company_updates -> recentEvent[].content
+    # Wind stock_get_company_updates -> recentEvent[].content plus sibling lists
     if isinstance(parsed, dict) and isinstance(parsed.get('recentEvent'), list):
         blocks = []
         for item in parsed['recentEvent']:
@@ -256,6 +267,12 @@ def _render_readable_text(provider: str, tool: str, text: str, parsed: Any) -> s
                 blocks.append(f'> 摘要：{head}\n\n{body}')
             elif body or head:
                 blocks.append(body or head)
+        for key, label in (('announcement', '公告'), ('news', '新闻'), ('research', '研究')):
+            items = parsed.get(key)
+            if isinstance(items, list) and items:
+                formatted = _format_news_list(items)
+                if formatted:
+                    blocks.append(f'### {label}\n{formatted}')
         if blocks:
             return '\n\n---\n\n'.join(blocks)
     # Wind stock_get_industry_research -> [{abstract, content}, ...]
@@ -345,11 +362,11 @@ def _format_news_list(items: list[Any]) -> str:
     for item in items:
         if not isinstance(item, dict):
             continue
-        title = item.get('资讯标题') or item.get('title') or ''
-        dt = item.get('日期') or item.get('published_at') or ''
-        src = item.get('新闻来源') or item.get('信息来源') or item.get('source') or ''
-        body = item.get('资讯内容') or item.get('content') or ''
-        url = item.get('URL') or item.get('url') or ''
+        title = item.get('资讯标题') or item.get('title') or item.get('标题') or item.get('公告标题') or ''
+        dt = item.get('日期') or item.get('published_at') or item.get('发布时间') or item.get('公告日期') or ''
+        src = item.get('新闻来源') or item.get('信息来源') or item.get('source') or item.get('来源') or ''
+        body = item.get('资讯内容') or item.get('content') or item.get('摘要') or item.get('正文') or ''
+        url = item.get('URL') or item.get('url') or item.get('链接') or ''
         line = f'- **{title}**（{dt} | {src}）'
         if url:
             line += f'\n  链接：{url}'
@@ -450,6 +467,50 @@ def _has_nonempty_data_payload(parsed: Any) -> bool:
     return False
 
 
+def _wind_updates_has_content(parsed: dict) -> bool:
+    for key in _WIND_UPDATE_CONTENT_KEYS:
+        val = parsed.get(key)
+        if isinstance(val, list) and val:
+            return True
+        if isinstance(val, str) and val.strip() and not _is_exact_empty_phrase(val):
+            return True
+        if isinstance(val, dict) and val:
+            return True
+    return False
+
+
+def _vendor_quota_error(text: str, parsed: Any) -> str | None:
+    """Vendor quota/rate-limit errors, not research prose about 额度/限额."""
+    if isinstance(parsed, dict) and _wind_updates_has_content(parsed):
+        return None
+    blobs: list[str] = []
+    s = (text or '').strip()
+    if s:
+        blobs.append(s)
+    if isinstance(parsed, dict):
+        for key in ('message', 'msg', 'error', 'errmsg', 'answer', '正文'):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                blobs.append(val.strip())
+        data = parsed.get('data')
+        if isinstance(data, str) and data.strip():
+            blobs.append(data.strip())
+        elif isinstance(data, dict):
+            for key in ('message', 'msg', 'error', 'answer', '正文'):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    blobs.append(val.strip())
+    for blob in blobs:
+        match = _QUOTA_ERROR_RE.search(blob)
+        if not match:
+            continue
+        if len(blob) > 500 and match.start() > 200:
+            continue
+        line = next((ln.strip() for ln in blob.splitlines() if _QUOTA_ERROR_RE.search(ln)), blob)
+        return line[:240]
+    return None
+
+
 def _is_empty_vendor_text(text: str, parsed: Any) -> bool:
     s = (text or '').strip()
     if not s or s in ('{}', '[]', 'null'):
@@ -466,8 +527,8 @@ def _is_empty_vendor_text(text: str, parsed: Any) -> bool:
             return True
         if isinstance(parsed.get('总数量'), int) and parsed['总数量'] == 0:
             return True
-        if isinstance(parsed.get('recentEvent'), list) and not parsed['recentEvent']:
-            return True
+        if isinstance(parsed.get('recentEvent'), list):
+            return not _wind_updates_has_content(parsed)
     if isinstance(parsed, list) and not parsed:
         return True
     return False
@@ -1224,6 +1285,15 @@ async def _run_research_task(
         raw_text = _extract_raw_text(raw)
         parsed = _try_parse_json(raw_text)
         readable = _render_readable_text(provider, tool, raw_text, parsed)
+        quota = _vendor_quota_error(raw_text, parsed)
+        if quota:
+            core.record(provider, False, quota)
+            meta = {
+                'provider': provider, 'module': module, 'tool': tool,
+                'evidence_kind': evidence_kind, 'status': 'error', 'error': quota,
+                'elapsed_seconds': elapsed, 'full_chars': 0, 'truncated': False, 'preview': '',
+            }
+            return meta, {**meta, 'full_text': ''}
         if _is_empty_vendor_text(raw_text, parsed):
             shown = (readable or '').strip() or raw_text
             preview, truncated = _preview_text(shown, MAX_PREVIEW_CHARS)
@@ -1863,11 +1933,26 @@ async def run_mcp_native_invoke(req: NativeInvokeRequest) -> dict[str, Any]:
     tick = time.monotonic()
     raw = await _call_native(prov, tool_name, req.arguments or {}, float(req.timeout))
     elapsed = round(time.monotonic() - tick, 2)
-    core.record(prov, True)
 
     raw_text = _extract_raw_text(raw)
     parsed = _try_parse_json(raw_text)
     readable = _render_readable_text(prov, tool_name, raw_text, parsed)
+    quota = _vendor_quota_error(raw_text, parsed)
+    if quota:
+        core.record(prov, False, quota)
+        return config.redact({
+            'provider': prov,
+            'action': 'invoke',
+            'tool_name': tool_name,
+            'evidence_kind': 'native_raw',
+            'status': 'error',
+            'error': quota,
+            'elapsed_seconds': elapsed,
+            'full_chars': 0,
+            'truncated': False,
+            'preview': '',
+        })
+    core.record(prov, True)
     empty = _is_empty_vendor_text(raw_text, parsed)
     extra: dict[str, Any] = {}
     if empty:

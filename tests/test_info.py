@@ -90,7 +90,7 @@ def test_choice_parse_strips_html_and_ignores_internal_code():
     parsed = info._parse_choice_rows(raw)
     row = info._normalize_row(parsed[0], kind='announcement', provider='choice',
                               tool='mx_finance_search_notice', symbol='600519.SH')
-    assert row['symbol'] == '600519.SH'
+    assert row['symbol'] is None
     assert '<' not in row['summary']
     assert '每股现金红利' in row['summary']
     assert len(row['summary']) <= info.SUMMARY_MAX + 1
@@ -768,6 +768,9 @@ def test_choice_announcements_limit_page_is_not_source_truncation(home, monkeypa
     monkeypatch.setattr(info, 'ensure_tools', fake_ensure)
     monkeypatch.setattr(info, 'cached_tools', lambda name: [{'name': 'mx_finance_search_notice'}])
     monkeypatch.setattr(info, '_invoke_document', fake_invoke)
+    async def fake_name(symbol):
+        return '贵州茅台'
+    monkeypatch.setattr(info, '_lookup_stock_name', fake_name)
     answer = asyncio.run(info.search_announcements(symbol='600519.SH', provider='choice', limit=10))
     assert answer['row_count'] == 10
     assert answer['truncated'] is False
@@ -1539,3 +1542,79 @@ def test_strategy_duplicate_not_counted_as_complete_coverage(home, monkeypatch):
     assert answer['row_count'] == 3
     assert answer['truncated'] is False
     assert 'text_preview' not in answer
+
+
+def test_announcement_does_not_stamp_request_symbol_without_evidence():
+    row = info._normalize_row(
+        {'标题': '中国交建：日常关联交易公告', '摘要': '无关公司', '时间': '2026-12-22'},
+        kind='announcement', provider='tdx', tool='wenda_notice_query', symbol='128100.SZ',
+        accepted=['128100.SZ'],
+    )
+    assert row['symbol'] is None
+    assert not info._announcement_matches(row, ['128100.SZ', '601800.SH'], ['某转债', '某正股'])
+    news = info._normalize_row(
+        {'标题': '茅台新闻', '摘要': '短摘要', '时间': '2026-12-11'},
+        kind='news', provider='tdx', tool='wenda_news_query', symbol='600519.SH',
+    )
+    assert news['symbol'] == '600519.SH'
+
+
+def test_announcement_keeps_name_match_without_digit_code():
+    row = info._normalize_row(
+        {'标题': '贵州茅台：2025年年度报告', '摘要': '董事会决议', '时间': '2026-03-31', '证券简称': '贵州茅台'},
+        kind='announcement', provider='tdx', tool='wenda_notice_query', symbol='600519.SH',
+        accepted=['600519.SH'],
+    )
+    assert row['symbol'] is None
+    assert info._announcement_matches(row, ['600519.SH'], ['贵州茅台'])
+    finished = info._finish_announcements(
+        'tdx', 'wenda_notice_query', [row],
+        info.InfoSearchRequest(kind='announcement', symbol='600519.SH'),
+        elapsed=0, plan={'accepted': ['600519.SH'], 'searched': ['600519.SH'], 'names': ['贵州茅台']},
+    )
+    assert finished['status'] == 'ok'
+    assert finished['rows'][0]['symbol'] == '600519.SH'
+    assert 'text_preview' not in finished
+
+
+def test_announcement_unrelated_rows_are_empty(home):
+    rows = [
+        info._normalize_row(
+            {'标题': '某基金今日净值公告', '摘要': '与北交所代码无关', '时间': '2026-12-22', '代码': '159919'},
+            kind='announcement', provider='choice', tool='mx_finance_search_notice',
+            symbol='404002.BJ', accepted=['404002.BJ'],
+        )
+    ]
+    finished = info._finish_announcements(
+        'choice', 'mx_finance_search_notice', rows,
+        info.InfoSearchRequest(kind='announcement', symbol='404002.BJ'),
+        elapsed=0, plan={'accepted': ['404002.BJ'], 'searched': ['404002.BJ'], 'names': []},
+    )
+    assert finished['status'] == 'empty'
+    assert finished['row_count'] == 0
+    assert '不一致' in (finished['reason'] or '')
+
+
+def test_announcement_keyword_filters_unrelated_latest_list(home):
+    rows = [
+        info._normalize_row(
+            {'标题': '某基金今日净值公告', '摘要': '最新披露', '时间': '2026-12-22'},
+            kind='announcement', provider='choice', tool='mx_finance_search_notice', symbol=None,
+        ),
+        info._normalize_row(
+            {'标题': '可转债赎回实施公告', '摘要': '触发赎回', '时间': '2026-12-22'},
+            kind='announcement', provider='choice', tool='mx_finance_search_notice', symbol=None,
+        ),
+    ]
+    req = info.InfoSearchRequest(kind='announcement', keyword='可转债 赎回')
+    finished = info._finish_announcements('choice', 'mx_finance_search_notice', rows, req, elapsed=0)
+    assert finished['status'] == 'ok'
+    assert finished['row_count'] == 1
+    assert '赎回' in finished['rows'][0]['title']
+    empty = info._finish_announcements(
+        'choice', 'mx_finance_search_notice', rows[:1],
+        info.InfoSearchRequest(kind='announcement', keyword='可转债'),
+        elapsed=0,
+    )
+    assert empty['status'] == 'empty'
+    assert '关键词' in (empty['reason'] or '')

@@ -14,14 +14,19 @@ from .dictionary import plan,reload_dictionary,fields as dictionary_fields
 
 def now():return datetime.now(timezone.utc).isoformat()
 
+def _empty_reports_missing(dataset):
+    return bool(dataset and (str(dataset).startswith('cb_') or dataset=='basic_info'))
+
+
 def missing_fields(fields, data, dataset=None):
     """A field is missing only when no returned row has a non-null value.
 
-    Empty non-CB tables keep the historical empty-success behaviour; an empty
-    convertible-bond table still reports every requested field as missing.
+    Empty convertible-bond and basic_info tables report every requested field
+    as missing. Other empty non-CB tables keep the historical empty-success
+    behaviour.
     """
     if not data:
-        return list(fields) if dataset and str(dataset).startswith('cb_') else []
+        return list(fields) if _empty_reports_missing(dataset) else []
     return [field for field in fields if all(row.get(field) is None for row in data)]
 
 
@@ -162,7 +167,7 @@ async def query(request:Query):
             rows=result['data'];raws.append({'provider':name,'query':subquery,'raw':result['raw']})
             notes.extend(name+'：'+note for note in result.get('notes',[]))
             record(name,True);filled=0
-            if data is None or (not data and q['dataset'].startswith('cb_')):
+            if data is None or (not data and _empty_reports_missing(q['dataset'])):
                 data=[{'symbol':r['symbol'],'date':r.get('date'),**({'event_id':r['event_id']} if 'event_id' in r else {}),**{f:r.get(f) for f in request.fields},**({'suspend_or_placeholder':True} if r.get('suspend_or_placeholder') else {})} for r in rows]
                 provenance=[{f:name for f in request.fields if r.get(f) is not None} for r in data]
                 filled=sum(len(p) for p in provenance)
@@ -181,10 +186,10 @@ async def query(request:Query):
                         row.pop('suspend_or_placeholder', None)
             if filled or not contributors:
                 contributors.append(name);upstreams.append(result.get('upstream',name))
-            missing=[f for f in request.fields if (not data and q['dataset'].startswith('cb_')) or any(r.get(f) is None for r in data)]
+            missing=[f for f in request.fields if (not data and _empty_reports_missing(q['dataset'])) or any(r.get(f) is None for r in data)]
             accounted=missing_fields(request.fields,data,q['dataset'])
             attempts.append({'provider':name,'status':'partial' if missing else 'success','requested_fields':subquery['fields'],'filled_cells':filled,'missing_fields':accounted,'seconds':round(time.monotonic()-tick,2)})
-            if request.provider!='auto' or (not data and not q['dataset'].startswith('cb_')) or not missing:break
+            if request.provider!='auto' or (not data and not _empty_reports_missing(q['dataset'])) or not missing:break
         except Exception as exc:
             msg=config.redact(str(exc) or '请求超时')
             attempts.append({'provider':name,'status':'error','error':msg,'requested_fields':subquery['fields'],'seconds':round(time.monotonic()-tick,2)})
@@ -223,12 +228,15 @@ async def query(request:Query):
     csv_path,desc=write_csv_and_describe(data,folder/f'{rid}.csv',csv_cols)
     index_empty=bool(is_index_symbol(q.get('symbol')) and q.get('dataset')=='daily_prices' and not data)
     cb_empty=bool(not data and str(q.get('dataset') or '').startswith('cb_'))
+    basic_empty=bool(not data and q.get('dataset')=='basic_info')
     if index_empty:
         notes.append('上游未返回该指数日线，不能视为取数成功或完整。')
     if cb_empty:
         notes.append('该区间没有返回行情。' if q['dataset']=='cb_daily' else '当前查询没有返回记录。')
-    complete=not missing and data_coverage['status'] not in {'partial','empty'} and not index_empty and not cb_empty and not data_coverage.get('truncated')
-    status=('unsupported' if unsupported else ('empty' if index_empty or cb_empty else 'success'))
+    if basic_empty:
+        notes.append('上游没有匹配的基本信息，不能视为取数成功。')
+    complete=not missing and data_coverage['status'] not in {'partial','empty'} and not index_empty and not cb_empty and not basic_empty and not data_coverage.get('truncated')
+    status=('unsupported' if unsupported else ('empty' if index_empty or cb_empty or basic_empty else 'success'))
     answer={'status':status,'requested_provider':request.provider,'alternatives':[{'dataset':'cb_basic','fields':['call_clause','put_clause','reset_clause'],'description':'当前合同条款原文（非历史公告）','provider':'auto'}] if unsupported else [],'coverage':data_coverage,'id':rid,'dataset':q['dataset'],'provider':contributors[0] if len(contributors)==1 else ('mixed' if contributors else None),'providers':contributors,'upstream':' + '.join(upstreams),'query':q,'fetched_at':now(),'elapsed_seconds':round(time.monotonic()-start,2),'row_count':len(data),'csv_path':csv_path,'data':data[:100],'field_sources':provenance[:100],'missing_fields':missing,'complete':complete,'fields':{f:{'label':FIELDS[q['dataset']][f],'unit':UNITS[q['dataset']][f],'source_definitions':source_definitions(q['dataset'],f,contributors),**{k:v for k,v in dictionary_fields(q['dataset'])[f].items() if k in ['data_type','group','record_schema']}} for f in request.fields},'notes':notes,'attempts':attempts,'raw_path':str(folder/f'{rid}.raw.json'),'data_path':str(folder/f'{rid}.json'),'download_url':f'/api/results/{rid}/csv','raw_url':f'/api/results/{rid}/raw',**{k:v for k,v in queried_meta.items() if v}}
     config.write_json(folder/f'{rid}.json',config.redact({**answer,'data':data,'field_sources':provenance}))
     redacted=config.redact(answer)

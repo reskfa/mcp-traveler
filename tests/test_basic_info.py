@@ -17,7 +17,9 @@ def q(fields=None,provider='auto'):
 def mapped(provider,fields,rows,units=None):
     result={}
     for _,recipe,bindings in plan(provider,'basic_info',fields):
-        result.update(map_basic([(r,units or {}) for r in rows],bindings,{**q(),'fields':fields},recipe)[0])
+        mapped_rows=map_basic([(r,units or {}) for r in rows],bindings,{**q(),'fields':fields},recipe)
+        if mapped_rows:
+            result.update(mapped_rows[0])
     return result
 
 def test_identity_and_typed_values():
@@ -27,7 +29,7 @@ def test_identity_and_typed_values():
     assert r['listing_date']=='2012-04-10'
     assert r['former_names']==[{'name':'中际装备'}]
     assert r['cninfo_indexes']==[{'system':'巨潮','name':'沪深300'},{'system':'巨潮','name':'创业板指'}]
-    assert mapped('wind',['company_name'],[{'公司中文名称':'未知证券'}])['company_name'] is None
+    assert mapped('wind',['company_name'],[{'公司中文名称':'未知证券'}])=={}
 
 def test_ownership_not_enterprise_size_and_controller_type():
     r=mapped('ifind',['ownership_type','ifind_enterprise_type','controller_type'],[{'证券代码':'300308.SZ','企业类型':'大型企业','实际控制人类型':'个人'}])
@@ -97,6 +99,35 @@ def test_route_fills_undated_fields_and_retains_lists(monkeypatch,tmp_path):
     assert calls==[('ifind',['company_name','ownership_type','former_names']),('wind',['ownership_type'])]
     assert r['field_sources'][0]['ownership_type']=='wind' and r['complete']
     assert r['fields']['former_names']['data_type']=='records'
+
+def test_empty_shell_basic_info_is_not_success():
+    from gateway.dictionary import plan as plan_basic
+    recipe=next(r for _,r,_ in plan_basic('wind','basic_info',['company_name']))
+    bindings=next(b for _,_,b in plan_basic('wind','basic_info',['company_name']))
+    assert map_basic([],bindings,q(['company_name']),recipe)==[]
+    assert map_basic([({'公司中文名称':'未知证券'}, {})],bindings,q(['company_name']),recipe)==[]
+    listed=[{'A股代码':'300308','公司名称':'中际旭创股份有限公司','上市日期':'20120410','曾用简称':'--'}]
+    row=mapped('akshare',['company_name','listing_date','delisting_date','former_names'],listed)
+    assert row['company_name']=='中际旭创股份有限公司'
+    assert row['listing_date']=='2012-04-10'
+    assert row.get('delisting_date') is None
+    assert row.get('former_names') is None
+
+
+def test_query_basic_info_empty_status(monkeypatch,tmp_path):
+    monkeypatch.setattr(config,'ROOT',tmp_path)
+    monkeypatch.setattr(config,'load',lambda:{'routes':{'basic_info':['wind']},'providers':{'wind':{}}})
+    monkeypatch.setattr(core,'available',lambda *args:True)
+    monkeypatch.setattr(core,'record',lambda *args:None)
+    async def invoke(provider,request,timeout):
+        return {'data':[],'raw':[],'notes':['上游没有匹配的基本信息记录']}
+    monkeypatch.setattr(core,'invoke',invoke)
+    r=asyncio.run(core.query(core.Query(**q(['company_name']))))
+    assert r['status']=='empty'
+    assert r['row_count']==0
+    assert r['complete'] is False
+    assert r['data']==[]
+
 
 def test_mcp_and_catalog_expose_basic_info():
     from gateway.app import mcp
