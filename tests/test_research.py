@@ -625,3 +625,41 @@ def test_partial_success_and_time_header_preserved(home, monkeypatch):
     assert '| 时间 |' in readable
     assert '时间' in Path(res['markdown_path']).read_text()
     assert 'text_preview' not in res
+
+
+def test_quota_exhaustion_is_error_not_ok():
+    text = '当前账户MCP请求用量已耗尽，请明日再试。'
+    assert research._vendor_quota_error(text, None)
+    assert research._vendor_quota_error('宁德时代提升银行授信额度与限额，不影响经营。', None) is None
+    assert research._vendor_quota_error('公司讨论配额管理制度与429专项债发行。', None) is None
+
+
+def test_run_research_task_marks_quota_error(home, monkeypatch):
+    recorded = []
+    monkeypatch.setattr(core, 'record', lambda *args: recorded.append(args))
+
+    async def fake_call(provider, tool, arguments, timeout):
+        return {'content': [{'type': 'text', 'text': '当前账户MCP请求用量已耗尽，请升级套餐。'}]}
+
+    monkeypatch.setattr(research, '_call_native', fake_call)
+    monkeypatch.setattr(research, '_provider_available', lambda *a, **k: (True, None))
+    meta, _full = asyncio.run(research._run_research_task(
+        {}, {'provider': 'ifind', 'module': 'qa', 'tool': 'get_security_indicators',
+             'arguments': {'query': 'x'}, 'evidence_kind': 'computed_query'},
+        5, None,
+    ))
+    assert meta['status'] == 'error'
+    assert '用量已耗尽' in meta['error']
+    assert recorded and recorded[-1][1] is False
+
+
+def test_wind_updates_announcement_only_is_not_empty():
+    parsed = {'recentEvent': [], 'announcement': [
+        {'title': '关于召开股东大会的公告', 'content': '会议将于下月举行'},
+    ]}
+    text = json.dumps(parsed, ensure_ascii=False)
+    assert research._is_empty_vendor_text(text, parsed) is False
+    empty = {'recentEvent': [], 'announcement': [], 'news': []}
+    assert research._is_empty_vendor_text(json.dumps(empty, ensure_ascii=False), empty) is True
+    readable = research._render_readable_text('wind', 'stock_get_company_updates', text, parsed)
+    assert '股东大会' in readable

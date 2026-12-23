@@ -360,16 +360,21 @@ def tables(obj):
                 result.extend((row,{}) for row in explode_wide_symbol_columns(rows));return
             if is_choice_sheet(x):
                 result.extend((row,{}) for row in unpivot_choice_sheet(x));return
-            if isinstance(x.get('columns'),list) and isinstance(x.get('rows'),list):
-                cols=x['columns']; units={c['name']:c.get('unit','') for c in cols}
-                for k,v in x.get('indicator_units',{}).items(): units[k.split(' ')[0]]=v
-                mapped=[dict(zip([c['name'] for c in cols],r)) for r in x['rows']]
+            if isinstance(x.get('columns'),list) and 'rows' in x:
+                if not isinstance(x.get('rows'),list):
+                    return
+                cols=x['columns']; units={c['name']:c.get('unit','') for c in cols if isinstance(c,dict) and c.get('name')}
+                indicator_units=x.get('indicator_units')
+                if isinstance(indicator_units,dict):
+                    for k,v in indicator_units.items(): units[str(k).split(' ')[0]]=v
+                col_names=[c['name'] if isinstance(c,dict) else c for c in cols]
+                mapped=[dict(zip(col_names,r)) for r in x['rows'] if isinstance(r,(list,tuple))]
                 result.extend((row,units) for row in explode_wide_symbol_columns(mapped));return
             if 'Rows' in x and isinstance(x['Rows'],list):
                 result.extend((r,{}) for r in explode_wide_symbol_columns([r for r in x['Rows'] if isinstance(r,dict)]));return
             if 'rows' in x and isinstance(x['rows'],list) and all(isinstance(r,dict) for r in x['rows']):
                 result.extend((r,{}) for r in explode_wide_symbol_columns(x['rows']));return
-            if isinstance(x.get('answer'),str): result.extend((r,{'__indicator_params__':x.get('indicators_params',{})}) for r in markdown_rows(x['answer']));return
+            if isinstance(x.get('answer'),str): result.extend((r,{'__indicator_params__':x.get('indicators_params') or {}}) for r in markdown_rows(x['answer']));return
             if isinstance(x.get('answer'),dict):
                 for key,val in x['answer'].items():
                     if isinstance(val,str) and '|' in val:
@@ -441,7 +446,7 @@ def map_rows(table_rows, fields, symbol, category, requested_date=None, bindings
                 if exact and (bindings is not None or not any(x in clean for x in ['同比','增长','报表类型','单季度'])):
                     if column_day:row['date']=column_day
                     if require_indicator_date:
-                        params=units.get('__indicator_params__',{})
+                        params=units.get('__indicator_params__') if isinstance(units.get('__indicator_params__'),dict) else {}
                         own=[v for k,v in params.items() if clean==compact(k) or clean.startswith(compact(k)+'单位')]
                         dates={norm_date(v) for p in own if isinstance(p,dict) for k,v in p.items() if any(w in k for w in ['日期','报告期']) and norm_date(v)}
                         if not (prefer_row_date and d==expected_date) and dates!={expected_date}:continue

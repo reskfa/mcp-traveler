@@ -476,3 +476,75 @@ def test_ifind_cb_universe_auto_skips_failed_ifind_without_merging_rows(home, mo
     assert 'ifind' not in (response.get('providers') or [])
     assert any(a.get('provider') == 'ifind' and a.get('status') == 'error' for a in response['attempts'])
     assert any(a.get('provider') == 'tushare' and a.get('status') == 'empty' for a in response['attempts'])
+
+
+def test_wind_scalar_none_indicator_units_is_not_attribute_error():
+    from gateway.parsing import tables
+    raw = {'content': [{'type': 'text', 'text': json.dumps({
+        'data': {
+            'columns': [{'name': 'WINDCODE'}, {'name': 'TIME'}, {'name': 'MATCH'}],
+            'rows': None,
+            'indicator_units': None,
+        }
+    })}]}
+    assert tables(raw) == []
+    raw_empty = {'content': [{'type': 'text', 'text': json.dumps({
+        'data': {
+            'columns': [{'name': 'WINDCODE'}, {'name': 'TIME'}, {'name': 'MATCH'}],
+            'rows': [],
+            'indicator_units': None,
+        }
+    })}]}
+    assert tables(raw_empty) == []
+
+    class Remote:
+        def call(self, tool, args):
+            return raw
+
+    from gateway.acquisition import acquire
+    from gateway.core import Query
+    q = Query(dataset='daily_prices', symbol='404002.BJ', start_date='2026-01-01',
+              end_date='2026-01-10', fields=['close'], provider='wind').model_dump()
+    result = acquire('wind', q, remote=Remote())
+    assert result['data'] == []
+    scalar = mp._scalar_daily('wind', 'stock', {
+        'symbols': ['404002.BJ'], 'start_date': '2026-01-01', 'end_date': '2026-01-10',
+        'fields': ['close'], 'adjust': 'none',
+    }, remote=Remote())
+    assert scalar['data'] == []
+    assert scalar['complete'] is False
+
+
+def test_missing_dates_are_compacted_for_failed_symbols(home, monkeypatch):
+    calendar = [f'2025-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}' for i in range(40)]
+    # 40 synthetic dates; pack_missing_dates previews 8.
+
+    def daily(name, call):
+        symbols = call.get('symbols') or ['600519.SH']
+        if '600519.SH' in symbols:
+            return result([{'symbol': '600519.SH', 'date': calendar[-1], 'close': 1400}])
+        return result([])
+
+    install_market_fake(
+        monkeypatch, calendar,
+        ['600519.SH', '404002.BJ', '404003.BJ'], daily,
+        universe=[
+            {'symbol': '600519.SH', 'name': '贵州茅台', 'list_date': '2001-08-27', 'delist_date': None},
+            {'symbol': '404002.BJ', 'name': '老三板A', 'list_date': '2000-01-01', 'delist_date': None},
+            {'symbol': '404003.BJ', 'name': '老三板B', 'list_date': '2000-01-01', 'delist_date': None},
+        ],
+    )
+    response = asyncio.run(m.query_market_daily(m.MarketDailyRequest(
+        scope='stock', symbols=['600519.SH', '404002.BJ', '404003.BJ'],
+        start_date=calendar[0], end_date=calendar[-1], provider='tushare', fields=['close'],
+    )))
+    assert response['status'] == 'partial'
+    failed = response['coverage']['symbols']['404002.BJ']
+    assert failed['missing_dates_count'] == len(calendar)
+    assert len(failed['missing_dates']) <= mp.MISSING_DATES_PREVIEW
+    assert failed['missing_dates_count'] > len(failed['missing_dates'])
+    dumped = json.dumps(response, ensure_ascii=False)
+    assert dumped.count(calendar[10]) <= 2
+    listed = response['coverage']['symbols']['600519.SH']
+    assert listed['status'] in {'partial', 'success'}
+    assert listed['missing_dates_count'] == listed['expected_rows'] - listed['returned_rows']

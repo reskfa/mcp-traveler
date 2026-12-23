@@ -77,6 +77,24 @@ class MarketUnsupported(RuntimeError):
     pass
 
 
+MISSING_DATES_PREVIEW = 8
+
+
+def pack_missing_dates(dates):
+    """Keep a short preview of missing dates so large windows do not explode the payload.
+
+    complete/partial still use the original set size via missing_dates_count.
+    """
+    ordered = sorted({d for d in (dates or []) if d})
+    n = len(ordered)
+    packed = {'missing_dates': ordered[:MISSING_DATES_PREVIEW], 'missing_dates_count': n}
+    if n > MISSING_DATES_PREVIEW:
+        packed['missing_dates_range'] = [ordered[0], ordered[-1]]
+        packed['missing_dates_omitted'] = n - MISSING_DATES_PREVIEW
+        packed['missing_dates_note'] = f'另有 {n - MISSING_DATES_PREVIEW} 个缺失日期未展开'
+    return packed
+
+
 def market_fields_for(scope):
     if scope == 'convertible_bond':
         return MARKET_FIELDS + CB_VALUATION_FIELDS
@@ -976,8 +994,9 @@ def _choice_daily(remote, scope, call):
     count_mismatch = reported is not None and reported != len(data)
     complete = not skipped and not missing_symbols and not missing_fields and not missing_dates and not count_mismatch and cov['status'] != 'partial'
     strategy = 'native_full' if not call.get('symbols') else 'native_batch'
+    dates_pack = pack_missing_dates(missing_dates)
     return _result(data, raw, strategy, complete, truncated=cov['status'] == 'partial' or count_mismatch, skipped_rows=skipped,
-                   missing_symbols=missing_symbols, missing_fields=missing_fields, missing_dates=missing_dates,
+                   missing_symbols=missing_symbols, missing_fields=missing_fields, **dates_pack,
                    source_reported_rows=reported, upstream='东方财富妙想 MCP', actual_trade_dates=sorted(actual_dates))
 
 
@@ -1149,6 +1168,59 @@ def _choice_universe(remote, scope, call):
                    source_reported_rows=reported, universe_complete=complete, conflicts=[], upstream='东方财富妙想证券筛选')
 
 
+_AKSHARE_CB_LIST_APIS = (
+    ('bond_zh_cov', ('债券代码', '转债代码', '代码', 'bond_code'),
+     ('债券简称', '转债简称', '简称', '名称', 'bond_name'),
+     ('上市时间', '上市日期', 'list_date')),
+    ('bond_zh_cov_info_ths', ('债券代码', '转债代码', '代码', 'bond_code'),
+     ('债券简称', '转债简称', '简称', '名称', 'bond_name'),
+     ('上市日期', '上市时间', 'list_date')),
+    ('bond_cb_list_em', ('债券代码', '转债代码', '代码', 'bond_code'),
+     ('债券简称', '转债简称', '简称', '名称', 'bond_name'),
+     ('上市时间', '上市日期', 'list_date')),
+    ('bond_cb_list_ths', ('债券代码', '转债代码', '代码', 'bond_code'),
+     ('债券简称', '转债简称', '简称', '名称', 'bond_name'),
+     ('上市日期', '上市时间', 'list_date')),
+)
+
+
+def _akshare_cb_list(sdk):
+    """Return (rows, function_name, code_col, name_col, date_col, notes).
+
+    Probe current and legacy AKShare convertible-bond list APIs. Raise a
+    controlled MarketUnsupported when none exist, never AttributeError.
+    """
+    tried = []
+    notes = []
+    last_exc = None
+    for name, code_cols, name_cols, date_cols in _AKSHARE_CB_LIST_APIS:
+        fn = getattr(sdk, name, None)
+        if not callable(fn):
+            tried.append(f'{name}(missing)')
+            continue
+        try:
+            part = records(fn())
+        except Exception as exc:
+            last_exc = exc
+            tried.append(f'{name}({type(exc).__name__}: {exc})')
+            notes.append(f'AKShare {name} 拉取失败（{exc}），已尝试下一接口。')
+            continue
+        if not part:
+            tried.append(f'{name}(empty)')
+            continue
+        sample = next((row for row in part if isinstance(row, dict)), {})
+        code_col = next((col for col in code_cols if col in sample), None)
+        if not code_col:
+            tried.append(f'{name}(no code column)')
+            continue
+        name_col = next((col for col in name_cols if col in sample), None)
+        date_col = next((col for col in date_cols if col in sample), None)
+        return part, name, code_col, name_col, date_col, notes
+    detail = '；'.join(tried) or '无候选接口'
+    extra = f'；最后错误：{last_exc}' if last_exc else ''
+    raise MarketUnsupported(f'AKShare 当前版本无可用可转债列表接口（已探测 {detail}{extra}）')
+
+
 def _akshare_universe(sdk, scope, call):
     include_delisted = call.get('include_delisted', True)
     merged = {}
@@ -1227,25 +1299,17 @@ def _akshare_universe(sdk, scope, call):
                        universe_complete=False, current_complete=bool(data),
                        conflicts=[], notes=notes, upstream='AKShare fund_etf_category_sina')
 
-    # Convertible bonds
-    upstream = 'AKShare bond_zh_cov'
-    try:
-        part = records(sdk.bond_zh_cov())
-        raw['bond_zh_cov'] = {'count': len(part), 'sample': part[:3]}
-        for item in part:
-            add_row(item.get('债券代码'), item.get('债券简称'), item.get('上市时间'))
-    except Exception as exc_em:
-        notes.append(f'东方财富转债列表拉取失败（{exc_em}），已切换同花顺备用接口 bond_zh_cov_info_ths。')
-        upstream = 'AKShare bond_zh_cov_info_ths'
-        part = records(sdk.bond_zh_cov_info_ths())
-        raw['bond_zh_cov_info_ths'] = {'count': len(part), 'sample': part[:3]}
-        for item in part:
-            add_row(item.get('债券代码'), item.get('债券简称'), item.get('上市日期'))
+    # Convertible bonds — probe current and legacy AKShare list APIs.
+    part, fn_name, code_col, name_col, date_col, probe_notes = _akshare_cb_list(sdk)
+    notes.extend(probe_notes)
+    raw[fn_name] = {'count': len(part), 'sample': part[:3]}
+    for item in part:
+        add_row(item.get(code_col), item.get(name_col), item.get(date_col) if date_col else None)
     notes.append('AKShare 可转债列表包含发行与在市转债，但未提供摘牌日期，不适用于精确历史时点过滤。')
     data = sorted(merged.values(), key=lambda row: row['symbol'])
     return _result(data, raw, 'native_full', bool(data), truncated=False,
                    universe_complete=False, current_complete=bool(data),
-                   conflicts=[], notes=notes, upstream=upstream)
+                   conflicts=[], notes=notes, upstream=f'AKShare {fn_name}')
 
 
 def _tdx_universe(remote, scope, call):
@@ -1585,7 +1649,7 @@ def _akshare_search_securities(sdk, scope, call):
             notes.extend(uni.get('notes') or [])
     matched, total = _filter_search_candidates(candidates, query, scope, limit)
     return _result(matched, raw, 'directory_search', True, total_matches=total, notes=notes,
-                   upstream='AKShare stock_info_a_code_name / bond_zh_cov / fund_etf_category_sina')
+                   upstream='AKShare stock_info_a_code_name / bond_zh_cov|bond_cb_list_* / fund_etf_category_sina')
 
 
 def _wind_search_securities(remote, scope, call):
@@ -1777,9 +1841,16 @@ def _scalar_daily(name, scope, call, sdk=None, remote=None):
     from .core import Query
     query = Query(dataset=dataset, symbol=symbols[0], start_date=call['start_date'], end_date=call['end_date'],
                   fields=supported, adjust=call.get('adjust', 'none')).model_dump()
-    result = acquire(name, query, sdk=sdk, remote=remote)
-    return _result(result['data'], result['raw'], 'scalar', True, notes=result.get('notes', []),
-                   upstream=result.get('upstream', name), actual_trade_dates=sorted({row['date'] for row in result['data'] if row.get('date')}))
+    try:
+        result = acquire(name, query, sdk=sdk, remote=remote)
+    except (AttributeError, TypeError) as exc:
+        raise RuntimeError(
+            f'{name} 行情解析失败：上游返回空值或非表格结构（{type(exc).__name__}: {exc}）'
+        ) from exc
+    data = result.get('data') or []
+    return _result(data, result.get('raw'), 'scalar', bool(data), notes=result.get('notes', []),
+                   upstream=result.get('upstream', name),
+                   actual_trade_dates=sorted({row['date'] for row in data if row.get('date')}))
 
 
 def fetch(name, p, key, call):

@@ -389,7 +389,7 @@ def _accepted_code6(accepted: list[str] | None) -> set[str]:
 
 def _row_symbol_from_upstream(raw_symbol, title: str, *, kind: str, request_symbol: str | None,
                               accepted: list[str] | None) -> str | None:
-    """Keep upstream identity. Never stamp the request code onto a mismatched item."""
+    """Keep upstream identity. Announcements never inherit the request code without evidence."""
     extracted = None
     if raw_symbol and _CODE6_RE.fullmatch(str(raw_symbol).strip()):
         extracted = normalize_symbol(raw_symbol) or str(raw_symbol).strip().upper()
@@ -403,54 +403,111 @@ def _row_symbol_from_upstream(raw_symbol, title: str, *, kind: str, request_symb
         return normalize_symbol(foreign[0]) or foreign[0]
     if extracted:
         return extracted
+    if kind == 'announcement':
+        return None
     return request_symbol
 
 
-def _announcement_matches(row: dict, accepted: list[str]) -> bool:
-    if not accepted:
+def _announcement_matches(row: dict, accepted: list[str], names: list[str] | None = None) -> bool:
+    if not accepted and not names:
         return True
     accepted6 = _accepted_code6(accepted)
     row6 = _code6(row.get('symbol'))
     if row6 and row6 in accepted6:
         return True
-    blob = f"{row.get('title') or ''} {row.get('summary') or ''}"
-    return bool(set(_codes_in_text(blob)) & accepted6)
+    blob = f"{row.get('title') or ''} {row.get('summary') or ''} {row.get('_entity_name') or ''}"
+    if accepted6 and set(_codes_in_text(blob)) & accepted6:
+        return True
+    for name in names or []:
+        text = str(name or '').strip()
+        if len(text) >= 2 and text in blob:
+            return True
+    return False
 
 
-async def _lookup_cb_underlying(symbol: str) -> str | None:
-    if not is_cb_symbol(symbol):
-        return None
+def _tushare_ready() -> dict | None:
     try:
         c = config.load()
         tushare = c.get('providers', {}).get('tushare') or {}
-        if not core.available('tushare', tushare):
-            return None
-        raw = await core.invoke(
-            'tushare',
-            {'sdk_probe': {'api_name': 'cb_basic', 'kwargs': {
-                'ts_code': symbol, 'fields': 'ts_code,stk_code,stk_short_name'}}},
-            15,
-        )
-        rows = raw.get('rows') if isinstance(raw, dict) else []
-        for row in rows or []:
-            ns = normalize_symbol(row.get('stk_code'))
-            if ns and ns != symbol:
-                return ns
+        if core.available('tushare', tushare):
+            return tushare
     except Exception:
         return None
     return None
 
 
+async def _lookup_cb_info(symbol: str) -> dict:
+    out = {'underlying': None, 'names': []}
+    if not is_cb_symbol(symbol) or not _tushare_ready():
+        return out
+    try:
+        raw = await core.invoke(
+            'tushare',
+            {'sdk_probe': {'api_name': 'cb_basic', 'kwargs': {
+                'ts_code': symbol, 'fields': 'ts_code,bond_short_name,stk_code,stk_short_name'}}},
+            15,
+        )
+        rows = raw.get('rows') if isinstance(raw, dict) else []
+        for row in rows or []:
+            for key in ('bond_short_name', 'stk_short_name'):
+                name = str(row.get(key) or '').strip()
+                if len(name) >= 2 and name not in out['names']:
+                    out['names'].append(name)
+            ns = normalize_symbol(row.get('stk_code'))
+            if ns and ns != symbol:
+                out['underlying'] = ns
+                break
+    except Exception:
+        return out
+    return out
+
+
+async def _lookup_stock_name(symbol: str) -> str | None:
+    if not symbol or is_cb_symbol(symbol) or not _tushare_ready():
+        return None
+    try:
+        raw = await core.invoke(
+            'tushare',
+            {'sdk_probe': {'api_name': 'stock_basic', 'kwargs': {
+                'ts_code': symbol, 'fields': 'ts_code,name'}}},
+            15,
+        )
+        rows = raw.get('rows') if isinstance(raw, dict) else []
+        for row in rows or []:
+            name = str(row.get('name') or '').strip()
+            if len(name) >= 2:
+                return name
+    except Exception:
+        return None
+    return None
+
+
+async def _lookup_cb_underlying(symbol: str) -> str | None:
+    info = await _lookup_cb_info(symbol)
+    return info.get('underlying')
+
+
 async def _announcement_plan(req: InfoSearchRequest) -> dict:
     searched = [req.symbol] if req.symbol else []
     accepted = list(searched)
+    names: list[str] = []
     underlying = None
-    if req.kind == 'announcement' and req.symbol and is_cb_symbol(req.symbol):
-        underlying = await _lookup_cb_underlying(req.symbol)
-        if underlying:
-            searched.append(underlying)
-            accepted.append(underlying)
-    return {'searched': searched, 'accepted': accepted, 'underlying': underlying}
+    if req.kind == 'announcement' and req.symbol:
+        if is_cb_symbol(req.symbol):
+            info = await _lookup_cb_info(req.symbol)
+            names.extend(info.get('names') or [])
+            underlying = info.get('underlying') or await _lookup_cb_underlying(req.symbol)
+            if underlying:
+                searched.append(underlying)
+                accepted.append(underlying)
+                stock_name = await _lookup_stock_name(underlying)
+                if stock_name and stock_name not in names:
+                    names.append(stock_name)
+        else:
+            stock_name = await _lookup_stock_name(req.symbol)
+            if stock_name:
+                names.append(stock_name)
+    return {'searched': searched, 'accepted': accepted, 'underlying': underlying, 'names': names}
 
 
 def _mismatch_reason(req: InfoSearchRequest, mismatched: list[dict], plan: dict | None) -> str:
@@ -473,15 +530,36 @@ def _mismatch_reason(req: InfoSearchRequest, mismatched: list[dict], plan: dict 
     return reason
 
 
+def _keyword_empty_reason(req: InfoSearchRequest, n_raw: int) -> str:
+    return (
+        f'上游返回了 {n_raw} 条公告，但标题/摘要均不含关键词「{req.keyword}」，没有匹配结果。'
+    )
+
+
 def _finish_announcements(provider: str, tool: str, parsed: list[dict | None], req: InfoSearchRequest, *,
                           elapsed: float, extra_truncated: bool = False, raw_n: int | None = None,
                           plan: dict | None = None) -> dict:
-    rows = _filter_rows([r for r in parsed if r], req)
+    usable = [r for r in parsed if r]
+    start, end = _local_window(req)
+    dated = [r for r in usable if _in_window(r.get('published_at'), start, end)]
+    rows = _filter_rows(usable, req)
+    if req.keyword and dated and not rows:
+        return _source_result(
+            provider, status='empty', tool=tool, rows=[], truncated=False, elapsed=elapsed,
+            reason=_keyword_empty_reason(req, len(dated)),
+        )
     accepted = (plan or {}).get('accepted') or ([req.symbol] if req.symbol else [])
+    names = (plan or {}).get('names') or []
     mismatched: list[dict] = []
     if req.symbol:
-        matched = [r for r in rows if _announcement_matches(r, accepted)]
-        mismatched = [r for r in rows if r not in matched]
+        matched = []
+        for row in rows:
+            if not _announcement_matches(row, accepted, names):
+                mismatched.append(row)
+                continue
+            if not row.get('symbol'):
+                row = {**row, 'symbol': req.symbol}
+            matched.append(row)
         if not matched:
             return _source_result(
                 provider, status='empty', tool=tool, rows=[], truncated=False, elapsed=elapsed,
@@ -509,6 +587,7 @@ def _normalize_row(raw_row: dict, *, kind: str, provider: str, tool: str, symbol
     if published is not None:
         published_at = norm_date(published) or _plain(published, 32)
     raw_symbol = _pick(raw_row, ('symbol', '证券代码', '股票代码', '代码'))
+    entity_name = _plain(_pick(raw_row, ('证券简称', '股票简称', '债券简称', '公告简称')), 40)
     row_symbol = _row_symbol_from_upstream(
         raw_symbol, title, kind=kind, request_symbol=symbol, accepted=accepted,
     )
@@ -539,6 +618,7 @@ def _normalize_row(raw_row: dict, *, kind: str, provider: str, tool: str, symbol
         'institution': institution or None,
         'body_truncated': body_truncated,
         '_src_type': src_type or None,
+        '_entity_name': entity_name or None,
     }
 
 
@@ -914,6 +994,8 @@ def _filter_rows(rows: list[dict], req: InfoSearchRequest) -> list[dict]:
     out = []
     for row in rows:
         if not _in_window(row.get('published_at'), start, end):
+            continue
+        if req.kind == 'announcement' and req.keyword and not _keyword_in_news(row, req.keyword):
             continue
         out.append(row)
     return out

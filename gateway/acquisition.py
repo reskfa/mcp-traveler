@@ -197,7 +197,10 @@ def execute_recipe(rid,recipe,bindings,q,sdk,remote):
         if table and not matched:raise RuntimeError(f'{rid}: 返回有内容，但没有识别到字典配置的字段')
     if not table and kind.startswith('mcp'):
         txt=json.dumps(raw,ensure_ascii=False)
-        if not any(t in txt for t in ['无数据','暂无','无结果','rows": []','Rows": []']):raise RuntimeError(f'{rid}: 无法解析上游结果')
+        plain=txt.replace('\\"','"')
+        empty_marks=('无数据','暂无','无结果','rows": []','Rows": []','rows": null','rows":null','Rows": null')
+        if not any(t in txt or t in plain for t in empty_marks):
+            raise RuntimeError(f'{rid}: 无法解析上游结果')
     if q['dataset']=='daily_prices':
         if any(not r['date'] for r in data):raise RuntimeError('行情缺少日期')
         data=[r for r in data if q['start_date']<=r['date']<=q['end_date']]
@@ -276,5 +279,10 @@ def acquire(provider,q,sdk=None,remote=None):
                 target[CB_PLACEHOLDER_FLAG]=True
             elif target.get('close') is not None:
                 target.pop(CB_PLACEHOLDER_FLAG, None)
-    if q['dataset']=='basic_info' and not merged:raise RuntimeError('基本信息取数方案均失败：'+'；'.join(notes))
+    if q['dataset']=='basic_info' and not merged:
+        recipe_ok=any(isinstance(item,dict) and item.get('recipe') and 'error' not in item for item in raw)
+        if not recipe_ok:
+            raise RuntimeError('基本信息取数方案均失败：'+'；'.join(notes))
+        if not notes:
+            notes.append('上游没有匹配的基本信息记录')
     return {'data':list(merged.values()),'raw':raw,'notes':list(dict.fromkeys(notes)),'upstream':' + '.join(dict.fromkeys(upstreams))}

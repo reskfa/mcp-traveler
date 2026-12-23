@@ -78,6 +78,10 @@ def map_basic(table,bindings,q,recipe):
                     unique.append(item);seen.add(key)
             value=unique
         out[field]=value
+    # No identity match → no placeholder row. Identity-matched listed names keep
+    # the row even when some requested fields (delisting_date, former_names, …) are None.
+    if not selected:
+        return []
     return [out]
 
 def fetch(recipe,bindings,q,sdk=None,remote=None):
